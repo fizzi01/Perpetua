@@ -42,6 +42,10 @@ class PeerInfo(msgspec.Struct):
     hostname: str
     role: str
     added_at: float
+    # Runtime memory, not settings: where the peer last answered.
+    last_connected: float = 0.0
+    last_address: str = ""
+    last_port: int = 0
 
 
 def is_device_id(value: str) -> bool:
@@ -102,6 +106,18 @@ class TrustStore:
             )
         except (OSError, msgspec.DecodeError):
             return PeerInfo(hostname="", role="", added_at=0.0)
+
+    def mark_connected(self, device_id: str, address: str, port: int) -> None:
+        """Remember when and where a paired peer last answered."""
+        info = self.get(device_id)
+        if info is None:
+            return
+        info.last_connected = time.time()
+        info.last_address = address
+        info.last_port = port
+        atomic_write_bytes(
+            self._info_path(device_id), msgspec.json.encode(info), mode=0o644
+        )
 
     def device_ids(self) -> list[str]:
         return sorted(p.stem for p in self._dir.glob("*.pem") if is_device_id(p.stem))

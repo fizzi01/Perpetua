@@ -144,6 +144,31 @@ def test_renamed_file_is_not_trusted(tmp_path, peer_pem):
     assert store.all_pems() == []
 
 
+def test_last_connection_is_remembered(tmp_path, peer_pem):
+    store = TrustStore(tmp_path)
+    device_id = store.add(peer_pem, "peer", ROLE_SERVER)
+    assert store.get(device_id).last_connected == 0.0
+
+    store.mark_connected(device_id, "10.0.0.7", 55655)
+    info = TrustStore(tmp_path).get(device_id)
+    assert (info.last_address, info.last_port) == ("10.0.0.7", 55655)
+    assert info.last_connected > 0
+    assert info.hostname == "peer"
+
+    store.mark_connected("A" * 52, "10.0.0.8", 1)  # not paired: nothing written
+    assert store.device_ids() == [device_id]
+
+
+def test_records_without_the_new_fields_still_load(tmp_path, peer_pem):
+    store = TrustStore(tmp_path)
+    device_id = store.add(peer_pem, "peer", ROLE_SERVER)
+    (tmp_path / "peers" / f"{device_id}.json").write_text(
+        '{"hostname": "old", "role": "server", "added_at": 1.0}'
+    )
+    info = store.get(device_id)
+    assert (info.hostname, info.last_address, info.last_port) == ("old", "", 0)
+
+
 def test_subject_of_another_device_is_refused(tmp_path, peer_pem):
     store = TrustStore(tmp_path / "store")
     store.add(peer_pem, "peer", ROLE_SERVER)
