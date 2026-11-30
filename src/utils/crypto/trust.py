@@ -1,0 +1,121 @@
+#  Perpetua - open-source and cross-platform KVM software.
+#  Copyright (c) 2026 Federico Izzi.
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
+"""Paired devices: one pinned certificate per device, ``peers/<device_id>.pem``."""
+
+import re
+import time
+from pathlib import Path
+from typing import Optional
+
+import msgspec
+
+from utils.crypto.identity import device_id_from_pem
+from utils.fs import atomic_write_bytes
+from utils.logging import get_logger
+
+PEERS_DIR = "peers"
+ROLE_CLIENT = "client"
+ROLE_SERVER = "server"
+
+# Base32 of a SHA-256 digest without padding. Also keeps ids safe as file names.
+_DEVICE_ID_RE = re.compile(r"^[A-Z2-7]{52}$")
+
+
+class PeerInfo(msgspec.Struct):
+    hostname: str
+    role: str
+    added_at: float
+
+
+def is_device_id(value: str) -> bool:
+    return bool(_DEVICE_ID_RE.match(value or ""))
+
+
+class TrustStore:
+    """Certificates of the paired devices."""
+
+    def __init__(self, cert_dir: str | Path):
+        self._dir = Path(cert_dir) / PEERS_DIR
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._dir.chmod(0o700)
+        self._logger = get_logger(self.__class__.__name__)
+
+    def add(self, cert_pem: bytes, hostname: str, role: str) -> str:
+        """Pin a peer certificate and return its device id."""
+        device_id = device_id_from_pem(cert_pem)  # raises before anything is written
+        info = PeerInfo(hostname=hostname, role=role, added_at=time.time())
+        atomic_write_bytes(self._pem_path(device_id), cert_pem, mode=0o644)
+        atomic_write_bytes(
+            self._info_path(device_id), msgspec.json.encode(info), mode=0o644
+        )
+        return device_id
+
+    def remove(self, device_id: str) -> bool:
+        if not is_device_id(device_id):
+            return False
+        removed = False
+        for path in (self._pem_path(device_id), self._info_path(device_id)):
+            try:
+                path.unlink()
+                removed = True
+            except FileNotFoundError:
+                pass
+        return removed
+
+    def contains(self, device_id: str) -> bool:
+        return is_device_id(device_id) and self._pem_path(device_id).exists()
+
+    def get(self, device_id: str) -> Optional[PeerInfo]:
+        if not self.contains(device_id):
+            return None
+        try:
+            return msgspec.json.decode(
+                self._info_path(device_id).read_bytes(), type=PeerInfo
+            )
+        except (OSError, msgspec.DecodeError):
+            return PeerInfo(hostname="", role="", added_at=0.0)
+
+    def device_ids(self) -> list[str]:
+        return sorted(p.stem for p in self._dir.glob("*.pem") if is_device_id(p.stem))
+
+    def all_pems(self) -> list[bytes]:
+        """Certificates to load as trust anchors.
+
+        A file whose name is not the hash of its content is skipped, so the
+        listed devices are exactly the trusted ones.
+        """
+        pems = []
+        for device_id in self.device_ids():
+            data = self._pem_path(device_id).read_bytes()
+            try:
+                valid = device_id_from_pem(data) == device_id
+            except ValueError:
+                valid = False
+            if valid:
+                pems.append(data)
+            else:
+                self._logger.warning(
+                    "Skipping invalid peer certificate", file=device_id
+                )
+        return pems
+
+    def _pem_path(self, device_id: str) -> Path:
+        return self._dir / f"{device_id}.pem"
+
+    def _info_path(self, device_id: str) -> Path:
+        return self._dir / f"{device_id}.json"

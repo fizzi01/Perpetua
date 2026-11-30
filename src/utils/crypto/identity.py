@@ -1,0 +1,130 @@
+#  Perpetua - open-source and cross-platform KVM software.
+#  Copyright (c) 2026 Federico Izzi.
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
+"""Device identity: one key pair and self-signed certificate per machine.
+
+The identity is the SHA-256 of the certificate, not its subject.
+"""
+
+import base64
+import datetime
+import hashlib
+import ssl
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+from utils.fs import atomic_write_bytes
+from utils.logging import get_logger
+
+DEVICE_CERT_FILE = "device.crt"
+DEVICE_KEY_FILE = "device.key"
+DEFAULT_COMMON_NAME = "perpetua"
+
+# RFC 5280 4.1.2.5: no well-defined expiration date. Trust ends when the peer
+# is removed from the trust store, not at a date.
+_NOT_AFTER = datetime.datetime(9999, 12, 31, 23, 59, 59, tzinfo=datetime.timezone.utc)
+_BACKDATE = datetime.timedelta(days=1)
+_COMMON_NAME_MAX_LEN = 64
+
+
+def device_id_from_der(der: bytes) -> str:
+    """Return the device id of a DER encoded certificate."""
+    digest = hashlib.sha256(der).digest()
+    return base64.b32encode(digest).decode("ascii").rstrip("=")
+
+
+def device_id_from_pem(pem: bytes) -> str:
+    """Return the device id of a PEM encoded certificate."""
+    cert = x509.load_pem_x509_certificate(pem)
+    return device_id_from_der(cert.public_bytes(serialization.Encoding.DER))
+
+
+class DeviceIdentity:
+    """This machine's key pair and self-signed certificate."""
+
+    def __init__(self, cert_dir: str | Path):
+        cert_dir = Path(cert_dir)
+        self.cert_path = cert_dir / DEVICE_CERT_FILE
+        self.key_path = cert_dir / DEVICE_KEY_FILE
+        self._logger = get_logger(self.__class__.__name__)
+
+    @property
+    def cert_pem(self) -> bytes:
+        return self.cert_path.read_bytes()
+
+    @property
+    def device_id(self) -> str:
+        return device_id_from_pem(self.cert_pem)
+
+    def ensure(self, common_name: str = DEFAULT_COMMON_NAME) -> bool:
+        """Create the identity if it is missing or unusable.
+
+        Returns True when a new identity was created.
+        """
+        if self.cert_path.exists() and self.key_path.exists():
+            if self._is_valid_pair():
+                return False
+            self._logger.warning("Device certificate and key do not match, replacing")
+        elif self.cert_path.exists() or self.key_path.exists():
+            self._logger.warning("Incomplete device identity, replacing")
+        self._generate(common_name)
+        self._logger.info("Device identity created", device_id=self.device_id)
+        return True
+
+    def _is_valid_pair(self) -> bool:
+        # OSError (unreadable file) propagates: replacing would lose a good key.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        try:
+            context.load_cert_chain(self.cert_path, self.key_path)
+        except ssl.SSLError:
+            return False
+        return True
+
+    def _generate(self, common_name: str) -> None:
+        self.cert_path.parent.mkdir(parents=True, exist_ok=True)
+        key = ec.generate_private_key(ec.SECP256R1())
+        cn = (common_name or DEFAULT_COMMON_NAME)[:_COMMON_NAME_MAX_LEN]
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - _BACKDATE)
+            .not_valid_after(_NOT_AFTER)
+            .add_extension(
+                x509.BasicConstraints(ca=False, path_length=None), critical=True
+            )
+            .sign(key, hashes.SHA256())
+        )
+        key_pem = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        # Key first: an interrupted run leaves a key without certificate,
+        # which ensure() replaces on the next start.
+        atomic_write_bytes(self.key_path, key_pem, mode=0o600)
+        atomic_write_bytes(
+            self.cert_path, cert.public_bytes(serialization.Encoding.PEM), mode=0o644
+        )
