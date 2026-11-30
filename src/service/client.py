@@ -449,11 +449,6 @@ class Client:
         if server_id is None:
             raise CertificateSharingError(f"Pairing failed: {error}")
         self._target_id = server_id
-
-        # The paired device is the server from now on.
-        if server_id != self.config.get_server_uid():
-            self.config.set_server_connection(uid=server_id)
-            self._bg_tasks.spawn(self.config.save(), name="config_save_paired_server")
         self.config.enable_ssl()
         return True
 
@@ -486,6 +481,7 @@ class Client:
     def _connection_info_payload(self) -> Dict[str, object]:
         """Connection data sent to GUI events, without private key material."""
         info = self.config.server_info.to_dict()
+        info["uid"] = self._target_id or ""
         if self._target:
             info["host"], info["port"] = self._target
         return {**info, "security_info": self.get_security_info()}
@@ -676,7 +672,14 @@ class Client:
 
     def _server_id(self) -> str:
         """Device id of the server in use, else of the last one used."""
-        return self._target_id or self.config.get_server_uid() or ""
+        if self._target_id:
+            return self._target_id
+        servers = [
+            (info.last_connected, device_id)
+            for device_id in self._trust.device_ids()
+            if (info := self._trust.get(device_id)) and info.role == ROLE_SERVER
+        ]
+        return max(servers)[1] if servers else ""
 
     def get_target(self) -> Optional[Tuple[str, int]]:
         """Address the client connects to, or None before one is chosen."""
@@ -1885,17 +1888,12 @@ class Client:
         )
 
     async def _on_server_changed(self, server_id: str) -> None:
-        """Another paired server answered: remember it as the last one used.
+        """Another paired server answered: it is the server in use now.
 
-        The server address in the settings belongs to the user and is left
-        untouched.
+        Nothing is written to the settings; the last connection is recorded in
+        the peer record once the handshake completes.
         """
         self._target_id = server_id
-        self.config.set_server_connection(uid=server_id)
-        try:
-            await self.config.save()
-        except Exception as e:
-            self._logger.warning("Could not persist the server change", error=str(e))
 
     async def _on_rejected_by_server(self, client) -> None:
         """Tell the user the server may not have paired this device."""

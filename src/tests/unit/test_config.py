@@ -195,6 +195,13 @@ class TestServerConfigClientManagement:
 # ============================================================================
 
 
+def test_server_uid_is_no_longer_a_setting():
+    """Old files still carry it: it is read without error and not written back."""
+    info = ServerInfo.from_dict({"uid": "OLD", "host": "10.0.0.9", "port": 55655})
+    assert info.host == "10.0.0.9"
+    assert "uid" not in info.to_dict()
+
+
 class TestServerConfigSerialization:
     """Test ServerConfig serialization."""
 
@@ -520,7 +527,6 @@ class TestServerInfoSerialization:
     def test_server_info_roundtrip(self):
         """Test ServerInfo to_dict and from_dict roundtrip."""
         server_info = ServerInfo(
-            uid="server-123",
             host="10.0.0.1",
             port=8080,
             heartbeat_interval=5,
@@ -530,7 +536,6 @@ class TestServerInfoSerialization:
         data = server_info.to_dict()
         new_info = ServerInfo.from_dict(data)
 
-        assert new_info.uid == "server-123"
         assert new_info.host == "10.0.0.1"
         assert new_info.port == 8080
         assert new_info.heartbeat_interval == 5

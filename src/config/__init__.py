@@ -792,7 +792,6 @@ class ClientConfig:
     """
 
     # Default values
-    DEFAULT_UID: str = ""
     DEFAULT_SERVER_HOST = ""
     DEFAULT_SERVER_PORT = ApplicationConfig.DEFAULT_PORT
     DEFAULT_HEARTBEAT_INTERVAL: int = 1
@@ -817,7 +816,6 @@ class ClientConfig:
 
         # Server connection information
         self.server_info = ServerInfo(
-            uid=self.DEFAULT_UID,
             host=self.DEFAULT_SERVER_HOST,
             port=self.DEFAULT_SERVER_PORT,
             heartbeat_interval=self.DEFAULT_HEARTBEAT_INTERVAL,
@@ -876,7 +874,6 @@ class ClientConfig:
 
     def set_server_connection(
         self,
-        uid: Optional[str] = None,
         host: Optional[str] = None,
         hostname: Optional[str] = None,
         port: Optional[int] = None,
@@ -886,8 +883,6 @@ class ClientConfig:
         additional_params: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Update server connection parameters"""
-        if uid is not None:
-            self.server_info.uid = uid
         if host is not None:
             self.server_info.host = host
         if hostname is not None:
@@ -902,10 +897,6 @@ class ClientConfig:
             self.server_info.ssl = ssl
         if additional_params is not None:
             self.server_info.additional_params.update(additional_params)
-
-    def get_server_uid(self) -> str:
-        """Get server UID"""
-        return self.server_info.uid
 
     def get_server_host(self) -> str:
         """Get server host"""
@@ -1098,7 +1089,6 @@ class ServerInfo:
 
     def __init__(
         self,
-        uid: str = "",
         host: str = "",
         hostname: Optional[str] = None,
         port: int = ClientConfig.DEFAULT_SERVER_PORT,
@@ -1107,7 +1097,6 @@ class ServerInfo:
         ssl: bool = True,
         additional_params: Optional[Dict[str, Any]] = None,
     ):
-        self.uid = uid
         self.host = host
         self.hostname = hostname
         self.port = port
@@ -1119,7 +1108,6 @@ class ServerInfo:
     def to_dict(self) -> Dict[str, Any]:
         """Convert ServerInfo to dictionary"""
         return {
-            "uid": self.uid,
             "host": self.host,
             "hostname": self.hostname,
             "port": self.port,
@@ -1133,7 +1121,6 @@ class ServerInfo:
     def from_dict(cls, data: Dict[str, Any]) -> "ServerInfo":
         """Create ServerInfo from dictionary"""
         return cls(
-            uid=data.get("uid", ""),
             host=data.get("host", ClientConfig.DEFAULT_SERVER_HOST),
             hostname=data.get("hostname"),
             port=data.get("port", ClientConfig.DEFAULT_SERVER_PORT),

@@ -88,7 +88,8 @@ async def test_client_pins_the_server_and_uses_its_device_id(services):
     assert client._needs_pairing() is True
 
     assert await pair(server, client) is True
-    assert client.config.get_server_uid() == server._identity.device_id
+    assert client._target_id == server._identity.device_id
+    assert "uid" not in client.config.server_info.to_dict()
     assert client.has_certificate() and not client._needs_pairing()
     assert client.config.get_uid() == client._identity.device_id
     assert server._trust.device_ids() == [client._identity.device_id]
@@ -124,7 +125,7 @@ async def test_server_change_leaves_the_address_settings_alone(services, host):
 
     await client._on_server_changed(server_id)
 
-    assert client.config.get_server_uid() == server_id
+    assert client._target_id == server_id
     assert client.config.get_server_host() == host
     assert client.config.get_server_hostname() == ""
     assert client.config.get_server_port() == 55655

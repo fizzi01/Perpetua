@@ -1734,16 +1734,11 @@ class Daemon:
                     "server_hostname", self._client_config.get_server_hostname()
                 )
                 port = params.get("server_port", self._client_config.get_server_port())
-                uid = params.get("server_uid", self._client_config.get_server_uid())
                 auto_reconnect = params.get(
                     "auto_reconnect", self._client_config.do_auto_reconnect()
                 )
 
-                if host == "" and hostname == "":
-                    uid = ""
-
                 self._client_config.set_server_connection(
-                    uid=uid,
                     host=host,
                     hostname=hostname,
                     port=port,
