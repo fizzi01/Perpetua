@@ -31,8 +31,14 @@ from pathlib import Path
 
 import pytest
 
-if not os.environ.get("PERPETUA_WAYLAND_LEVEL"):
+LEVEL = int(os.environ.get("PERPETUA_WAYLAND_LEVEL") or 0)
+if LEVEL == 0:
     collect_ignore_glob = ["*"]
+elif LEVEL == 1:
+    collect_ignore_glob = ["test_gnome_*.py"]
+else:
+    # Level 2 forwards to gnome-shell: the recording EIS server is not there.
+    collect_ignore_glob = ["test_remote_desktop_portal.py"]
 
 HERE = Path(__file__).parent
 FAKE_PORTAL = HERE / "fake_portal.py"
@@ -76,7 +82,7 @@ def portal():
     """The fake backend behind the session's real xdg-desktop-portal."""
     import dbus
 
-    proc = start_fake_portal()
+    proc = start_fake_portal(*(["--mutter"] if LEVEL >= 2 else []))
     bus = dbus.SessionBus()
     obj = bus.get_object(
         "org.freedesktop.impl.portal.PerpetuaTest", "/org/freedesktop/portal/desktop"
@@ -126,3 +132,53 @@ def wait_for(predicate, timeout=5.0):
             return True
         time.sleep(0.05)
     return False
+
+
+def shell_pointer() -> tuple[int, int]:
+    """Where gnome-shell has the cursor (level 2, --unsafe-mode)."""
+    import dbus
+
+    shell = dbus.Interface(
+        dbus.SessionBus().get_object("org.gnome.Shell", "/org/gnome/Shell"),
+        "org.gnome.Shell",
+    )
+    ok, value = shell.Eval("global.get_pointer()")
+    assert ok, value
+    x, y, _mods = json.loads(str(value))
+    return x, y
+
+
+class CompositorPointer:
+    """A RemoteDesktop session straight on Mutter: the user's own mouse."""
+
+    def __init__(self):
+        import dbus
+
+        bus = dbus.SessionBus()
+        rd = dbus.Interface(
+            bus.get_object(
+                "org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop"
+            ),
+            "org.gnome.Mutter.RemoteDesktop",
+        )
+        path = rd.CreateSession()
+        self._session = dbus.Interface(
+            bus.get_object("org.gnome.Mutter.RemoteDesktop", path),
+            "org.gnome.Mutter.RemoteDesktop.Session",
+        )
+        self._session.Start()
+
+    def move(self, dx: float, dy: float, steps: int = 1, pause: float = 0.01):
+        for _ in range(steps):
+            self._session.NotifyPointerMotionRelative(float(dx), float(dy))
+            time.sleep(pause)
+
+    def close(self):
+        self._session.Stop()
+
+
+@pytest.fixture
+def compositor_pointer():
+    pointer = CompositorPointer()
+    yield pointer
+    pointer.close()

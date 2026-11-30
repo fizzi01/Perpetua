@@ -23,14 +23,20 @@ answered according to the configured behaviour, one with valid data is a
 silent restore. ``ConnectToEIS`` hands out a client fd of a real libeis server
 that offers a relative and an absolute pointer and records what it receives.
 
+With ``--mutter`` (level 2) it is what xdg-desktop-portal-gnome is minus the
+dialogs: RemoteDesktop and InputCapture are forwarded to a running
+gnome-shell's ``org.gnome.Mutter.*`` sessions, so the EIS fds, the barriers
+and the cursor are the compositor's own.
+
 The test drives and inspects it through ``org.perpetua.Test`` on the same
 object. Runs on the system Python (dbus-python, GLib, snegg).
 
-    python3 fake_portal.py [--rd-version N]
+    python3 fake_portal.py [--rd-version N] [--mutter]
 """
 
 import argparse
 import json
+import os
 import socket
 import sys
 import uuid
@@ -43,6 +49,8 @@ from gi.repository import GLib
 BUS_NAME = "org.freedesktop.impl.portal.PerpetuaTest"
 MAIN_OBJ = "/org/freedesktop/portal/desktop"
 RD_IFACE = "org.freedesktop.impl.portal.RemoteDesktop"
+IC_IFACE = "org.freedesktop.impl.portal.InputCapture"
+MUTTER = "org.gnome.Mutter"
 REQUEST_IFACE = "org.freedesktop.impl.portal.Request"
 SESSION_IFACE = "org.freedesktop.impl.portal.Session"
 TEST_IFACE = "org.perpetua.Test"
@@ -76,11 +84,19 @@ class Session(dbus.service.Object):
         self.app_id = app_id
         self.restore_data = None
         self.persist_mode = 0
+        # --mutter: the compositor session this portal session forwards to.
+        self.mutter = None
+        self.barrier_ids: dict[int, int] = {}  # mutter id -> portal id
 
     @dbus.service.method(SESSION_IFACE)
     def Close(self):
         self.backend.stats["sessions_closed"] += 1
         self.backend.sessions.pop(self.path, None)
+        if self.mutter is not None:
+            try:
+                self.mutter.Close() if self.backend.is_ic(self) else self.mutter.Stop()
+            except dbus.exceptions.DBusException:
+                pass
         self.remove_from_connection()
 
     @dbus.service.signal(SESSION_IFACE, signature="a{sv}")
@@ -180,11 +196,157 @@ class Eis:
         self.devices = getattr(self, "devices", []) + [rel, absolute]
 
 
-class Backend(dbus.service.Object):
-    def __init__(self, bus, rd_version):
+class InputCapture(dbus.service.Object):
+    """impl InputCapture, forwarded to Mutter (--mutter only).
+
+    A base class of ``Backend`` because RemoteDesktop has members of the same
+    name: dbus-python looks a method up by attribute name along the MRO and
+    skips one annotated for another interface.
+    """
+
+    @dbus.service.method(
+        IC_IFACE,
+        in_signature="oossa{sv}",
+        out_signature="ua{sv}",
+        async_callbacks=("reply", "error"),
+    )
+    def CreateSession(
+        self, handle, session_handle, app_id, parent_window, options, reply, error
+    ):
+        session = Session(self, self.bus, session_handle, str(app_id))
+        self.sessions[str(session_handle)] = session
+        self.ic_sessions.add(str(session_handle))
+        self.stats["app_ids"].append(str(app_id))
+        # InputCapture v1 has no persistence: every session is a dialog.
+        self.stats["ic_dialogs"] += 1
+        if self.behavior == DENY:
+            return reply(dbus.UInt32(1), {})
+        if self.behavior == IGNORE:
+            Request(self.bus, handle, on_close=lambda: reply(dbus.UInt32(2), {}))
+            return None
+        ic = dbus.Interface(
+            self.bus.get_object(
+                MUTTER + ".InputCapture", "/org/gnome/Mutter/InputCapture"
+            ),
+            MUTTER + ".InputCapture",
+        )
+        caps = int(options.get("capabilities", POINTER))
+        path = ic.CreateSession(dbus.UInt32(caps))
+        obj = self.bus.get_object(MUTTER + ".InputCapture", path)
+        session.mutter = dbus.Interface(obj, MUTTER + ".InputCapture.Session")
+        sh = str(session_handle)
+        obj.connect_to_signal(
+            "Activated",
+            lambda bid, aid, pos: self._on_activated(sh, bid, aid, pos),
+            dbus_interface=MUTTER + ".InputCapture.Session",
+        )
+        obj.connect_to_signal(
+            "Deactivated",
+            lambda aid: self.Deactivated(sh, {"activation_id": dbus.UInt32(aid)}),
+            dbus_interface=MUTTER + ".InputCapture.Session",
+        )
+        obj.connect_to_signal(
+            "Disabled",
+            lambda: self.Disabled(sh, {}),
+            dbus_interface=MUTTER + ".InputCapture.Session",
+        )
+        obj.connect_to_signal(
+            "ZonesChanged",
+            lambda: self.ZonesChanged(sh, {}),
+            dbus_interface=MUTTER + ".InputCapture.Session",
+        )
+        return reply(dbus.UInt32(0), {"capabilities": dbus.UInt32(caps & POINTER)})
+
+    def _on_activated(self, session_handle, mutter_barrier, activation_id, pos):
+        self.stats["ic_activations"] += 1
+        session = self.sessions.get(session_handle)
+        barrier = session.barrier_ids.get(int(mutter_barrier), 0) if session else 0
+        self.Activated(
+            session_handle,
+            {
+                "activation_id": dbus.UInt32(activation_id),
+                "cursor_position": dbus.Struct(
+                    (dbus.Double(pos[0]), dbus.Double(pos[1])), signature="dd"
+                ),
+                "barrier_id": dbus.UInt32(barrier),
+            },
+        )
+
+    @dbus.service.method(IC_IFACE, in_signature="oosa{sv}", out_signature="ua{sv}")
+    def GetZones(self, handle, session_handle, app_id, options):
+        session = self.sessions[str(session_handle)]
+        serial, zones = session.mutter.GetZones()
+        return dbus.UInt32(0), {
+            "zones": dbus.Array(zones, signature="(uuii)"),
+            "zone_set": dbus.UInt32(serial),
+        }
+
+    @dbus.service.method(
+        IC_IFACE, in_signature="oosa{sv}aa{sv}u", out_signature="ua{sv}"
+    )
+    def SetPointerBarriers(
+        self, handle, session_handle, app_id, options, barriers, zone_set
+    ):
+        session = self.sessions[str(session_handle)]
+        session.mutter.ClearBarriers()
+        session.barrier_ids.clear()
+        failed = []
+        for barrier in barriers:
+            bid = int(barrier["barrier_id"])
+            pos = tuple(int(v) for v in barrier["position"])
+            self.stats["ic_barriers"].append([bid, *pos])
+            try:
+                mid = session.mutter.AddBarrier(
+                    dbus.UInt32(zone_set), dbus.Struct(pos, signature="iiii")
+                )
+                session.barrier_ids[int(mid)] = bid
+            except dbus.exceptions.DBusException:
+                failed.append(dbus.UInt32(bid))
+        return dbus.UInt32(0), {"failed_barriers": dbus.Array(failed, signature="u")}
+
+    @dbus.service.method(IC_IFACE, in_signature="osa{sv}", out_signature="ua{sv}")
+    def Enable(self, session_handle, app_id, options):
+        self.sessions[str(session_handle)].mutter.Enable()
+        return dbus.UInt32(0), {}
+
+    @dbus.service.method(IC_IFACE, in_signature="osa{sv}", out_signature="ua{sv}")
+    def Disable(self, session_handle, app_id, options):
+        self.sessions[str(session_handle)].mutter.Disable()
+        return dbus.UInt32(0), {}
+
+    @dbus.service.method(IC_IFACE, in_signature="osa{sv}", out_signature="ua{sv}")
+    def Release(self, session_handle, app_id, options):
+        self.sessions[str(session_handle)].mutter.Release(options)
+        return dbus.UInt32(0), {}
+
+    @dbus.service.method(IC_IFACE, in_signature="osa{sv}", out_signature="h")
+    def ConnectToEIS(self, session_handle, app_id, options):
+        return self._pass_fd(self.sessions[str(session_handle)].mutter.ConnectToEIS())
+
+    @dbus.service.signal(IC_IFACE, signature="oa{sv}")
+    def Activated(self, session_handle, options):
+        pass
+
+    @dbus.service.signal(IC_IFACE, signature="oa{sv}")
+    def Deactivated(self, session_handle, options):
+        pass
+
+    @dbus.service.signal(IC_IFACE, signature="oa{sv}")
+    def Disabled(self, session_handle, options):
+        pass
+
+    @dbus.service.signal(IC_IFACE, signature="oa{sv}")
+    def ZonesChanged(self, session_handle, options):
+        pass
+
+
+class Backend(InputCapture):
+    def __init__(self, bus, rd_version, mutter=False):
         super().__init__(bus, MAIN_OBJ)
         self.bus = bus
         self.rd_version = rd_version
+        self.use_mutter = mutter
+        self.ic_sessions: set[str] = set()
         self.behavior = APPROVE
         self.eis_fails = False
         self.sessions: dict[str, Session] = {}
@@ -202,6 +364,9 @@ class Backend(dbus.service.Object):
             "sessions_closed": 0,
             "connect_to_eis": 0,
             "events": [],
+            "ic_dialogs": 0,
+            "ic_barriers": [],
+            "ic_activations": 0,
         }
 
     def record(self, kind, **fields):
@@ -220,7 +385,24 @@ class Backend(dbus.service.Object):
                 "version": dbus.UInt32(self.rd_version),
                 "AvailableDeviceTypes": dbus.UInt32(POINTER),
             }
+        if iface == IC_IFACE:
+            return {
+                "version": dbus.UInt32(1),
+                "SupportedCapabilities": dbus.UInt32(POINTER),
+            }
         return {}
+
+    def is_ic(self, session) -> bool:
+        return session.path in self.ic_sessions
+
+    @staticmethod
+    def _pass_fd(fd_obj):
+        """Hand a received fd on; the reply object owns a dup."""
+        fd = fd_obj.take()
+        try:
+            return dbus.types.UnixFd(fd)
+        finally:
+            os.close(fd)
 
     # -- org.freedesktop.impl.portal.RemoteDesktop ------------------------
 
@@ -258,6 +440,7 @@ class Backend(dbus.service.Object):
         restored = self._restorable(session)
         if restored:
             self.stats["restores"] += 1
+            self._start_mutter_rd(session)
             return reply(dbus.UInt32(0), self._granted(session, restored))
 
         # No valid restore data: this is where a real backend shows its dialog.
@@ -267,7 +450,24 @@ class Backend(dbus.service.Object):
         if self.behavior == IGNORE:
             Request(self.bus, handle, on_close=lambda: reply(dbus.UInt32(2), {}))
             return None
+        self._start_mutter_rd(session)
         return reply(dbus.UInt32(0), self._granted(session, None))
+
+    def _start_mutter_rd(self, session):
+        if not self.use_mutter:
+            return
+        rd = dbus.Interface(
+            self.bus.get_object(
+                MUTTER + ".RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop"
+            ),
+            MUTTER + ".RemoteDesktop",
+        )
+        path = rd.CreateSession()
+        session.mutter = dbus.Interface(
+            self.bus.get_object(MUTTER + ".RemoteDesktop", path),
+            MUTTER + ".RemoteDesktop.Session",
+        )
+        session.mutter.Start()
 
     @dbus.service.method(RD_IFACE, in_signature="osa{sv}", out_signature="h")
     def ConnectToEIS(self, session_handle, app_id, options):
@@ -279,6 +479,11 @@ class Backend(dbus.service.Object):
             raise dbus.exceptions.DBusException(
                 "ConnectToEIS not supported",
                 name="org.freedesktop.DBus.Error.UnknownMethod",
+            )
+        session = self.sessions[str(session_handle)]
+        if session.mutter is not None:
+            return self._pass_fd(
+                session.mutter.ConnectToEIS({"device-types": dbus.UInt32(POINTER)})
             )
         if self.eis is None:
             self.eis = Eis(self.record)
@@ -339,11 +544,12 @@ class Backend(dbus.service.Object):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rd-version", type=int, default=2)
+    parser.add_argument("--mutter", action="store_true")
     args = parser.parse_args()
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
-    backend = Backend(bus, args.rd_version)
+    backend = Backend(bus, args.rd_version, mutter=args.mutter)
     name = dbus.service.BusName(BUS_NAME, bus, do_not_queue=True)
     print("ready", flush=True)
     loop = GLib.MainLoop()

@@ -21,7 +21,11 @@ The app id is registered per D-Bus connection, so every "daemon start" is a
 fresh process. Prints one JSON object on stdout.
 
     python perpetua_side.py connect [--consent-timeout S] [--move]
+    python perpetua_side.py capture [--edge right] [--duration S]
     python perpetua_side.py probe
+
+``capture`` prints ``READY`` once the InputCapture session is armed, so the
+caller can start pushing the pointer.
 """
 
 import argparse
@@ -66,6 +70,7 @@ def _connect(consent_timeout: float, move: bool) -> dict:
     regions = _libei.remote_desktop_regions()
     if move and link.state is _libei._LinkState.ACTIVE:
         controller.position = (123, 456)
+        controller.position = (500, 300)
         controller.move(7, -3)
         controller.press(_libei.Button.left)
         controller.release(_libei.Button.left)
@@ -87,17 +92,52 @@ def _connect(consent_timeout: float, move: bool) -> dict:
     return result
 
 
+def _capture(edge: str, duration: float) -> dict:
+    from input.mouse import backend
+    from input.mouse.backend import _libei
+
+    events, states = [], []
+    listener = _libei.MouseListener(
+        on_move=lambda dx, dy: events.append(["move", dx, dy]),
+        on_click=lambda button, pressed: events.append(["click", str(button), pressed]),
+        on_barrier=lambda e, x, y: events.append(["barrier", e, x, y]),
+        on_state=lambda healthy, reason: states.append([healthy, reason]),
+    )
+    listener.start()
+    # A client connecting on that edge: the production trigger for capture.
+    listener.update_clients({edge: True}, requested=True)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not listener._has_session:
+        time.sleep(0.05)
+    ready = listener._has_session
+    print("READY" if ready else "NOT_READY", flush=True)
+    if ready:
+        time.sleep(duration)
+    listener.stop()
+    return {
+        "backend": backend.BACKEND,
+        "ready": ready,
+        "events": events,
+        "states": states,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("connect")
     c.add_argument("--consent-timeout", type=float, default=20.0)
     c.add_argument("--move", action="store_true")
+    k = sub.add_parser("capture")
+    k.add_argument("--edge", default="right")
+    k.add_argument("--duration", type=float, default=6.0)
     sub.add_parser("probe")
     args = parser.parse_args()
 
     if args.cmd == "probe":
         out = _probe()
+    elif args.cmd == "capture":
+        out = _capture(args.edge, args.duration)
     else:
         out = _connect(args.consent_timeout, args.move)
     print("RESULT " + json.dumps(out), flush=True)
