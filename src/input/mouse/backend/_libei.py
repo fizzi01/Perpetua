@@ -677,6 +677,9 @@ class _RemoteDesktopLink:
             )
             return
         except Exception as exc:
+            # FIXME: a ConnectToEIS failure after an accepted dialog loses the
+            # grant's token, so each retry asks again (up to the cap). Needs
+            # setup() to hand the token back with the error.
             _close_quietly(conn)
             with self._lock:
                 if generation != self._generation:

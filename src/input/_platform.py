@@ -73,7 +73,11 @@ def portal_versions() -> dict[str, int]:
 
 
 def remote_desktop_available() -> bool:
-    """Whether input can be emulated through libei (RemoteDesktop >= 2, ConnectToEIS)."""
+    """Whether a RemoteDesktop backend exists behind a frontend with ConnectToEIS.
+
+    The version is the frontend's: a backend without ConnectToEIS still reads
+    as available and fails at connect time instead.
+    """
     return portal_versions().get("remote_desktop", 0) >= 2
 
 
