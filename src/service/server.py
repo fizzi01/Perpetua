@@ -73,14 +73,11 @@ from input.clipboard import ClipboardListener, ClipboardController
 
 from utils import BackgroundTasks, UIDGenerator
 from utils.metrics import PerformanceMonitor
-from utils.net import (
-    MissingIpError,
-    get_local_ip,
-    invalidate_local_ip_cache,
-    list_local_interfaces_async,
-)
+from utils.net import list_local_interfaces_async
 from utils.crypto import CertificateManager
+from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import CertificateSharing
+from utils.crypto.trust import TrustStore
 
 from utils.logging import get_logger
 
@@ -134,6 +131,8 @@ class Server:
         self._cert_manager = CertificateManager(
             cert_dir=self.app_config.get_certificate_path()
         )
+        self._identity = DeviceIdentity(self.app_config.get_certificate_path())
+        self._trust = TrustStore(self.app_config.get_certificate_path())
         self._cert_sharing: Optional[CertificateSharing] = None
         # UIDs already handed out at pairing but not yet in the allowlist (the
         # client is added at connection-approval time). Guards uniqueness across
@@ -149,15 +148,13 @@ class Server:
         self._advertised_addresses: List[str] = []
         self._advertise_watch_task: Optional[asyncio.Task] = None
 
-        self.certfile, self.keyfile = None, None
         if self.config.ssl_enabled:
             try:
-                self.certfile, self.keyfile = self._setup_certificates()
-            except Exception as e:
+                self._identity.ensure(socket.gethostname())
+            except OSError as e:
                 # Construction must never fail
                 self._logger.error(
-                    "Deferring SSL certificate setup to server start",
-                    error=str(e),
+                    "Deferring device identity setup to server start", error=str(e)
                 )
 
         self.event_bus = AsyncEventBus()
@@ -262,10 +259,12 @@ class Server:
     def enable_ssl(self) -> bool:
         """Enable SSL on next start. Caller must save config manually."""
         try:
-            self.certfile, self.keyfile = self._setup_certificates()
-        except Exception:
+            self._identity.ensure(socket.gethostname())
+        except OSError:
             self.config.disable_ssl()
-            self._logger.error("Failed to setup SSL certificates, cannot enable SSL")
+            self._logger.error(
+                "Failed to set up the device identity, cannot enable SSL"
+            )
             return False
 
         self.config.enable_ssl()
@@ -274,115 +273,8 @@ class Server:
 
     def disable_ssl(self) -> None:
         """Disable SSL on next start. Caller must save config manually."""
-        self.certfile = None
-        self.keyfile = None
         self.config.disable_ssl()
         self._logger.info("SSL disabled for server connections")
-
-    def _setup_certificates(self) -> Tuple[str, str]:
-        try:
-            if not self._cert_manager.certificates_exist():
-                self._logger.warning(
-                    "SSL certificates not found, generating new ones..."
-                )
-                hostname = socket.gethostname()
-                addresses = self.config.get_advertise_addresses(self._iface_snapshot)
-                if not addresses:
-                    # get_advertise_addresses never raises, so this is the only
-                    # path left that can surface MissingIpError - and callers
-                    # (and tests) rely on that exception to distinguish "the
-                    # machine is offline" from "certificates are broken".
-                    addresses = [get_local_ip()]
-
-                if not self._cert_manager.generate_ca():
-                    raise RuntimeError("Failed to generate CA certificate")
-                if not self._cert_manager.generate_server_certificate(
-                    hostname, [*addresses, "localhost", "127.0.0.1"]
-                ):
-                    raise RuntimeError("Failed to generate server SSL certificate")
-
-                certfile, keyfile = self._cert_manager.get_server_credentials()
-                if not certfile or not keyfile:
-                    raise RuntimeError("Failed to generate SSL certificates")
-
-                self._logger.info("SSL certificates generated successfully")
-                return certfile, keyfile
-            else:
-                # Certificates already exist. The leaf cert bakes the machine's
-                # IP into its SAN; if the IP changed (e.g. DHCP rebind, network
-                # switch) the old SAN no longer matches and clients fail TLS
-                # verification with "IP address mismatch". Re-issue ONLY the leaf
-                # (signed by the same, unchanged CA) so already-paired clients
-                # keep trusting us with no re-pairing required.
-                self._reissue_server_cert_if_ip_changed()
-
-                certfile, keyfile = self._cert_manager.get_server_credentials()
-                if not certfile or not keyfile:
-                    raise RuntimeError("SSL certificates found but failed to load")
-
-                self._logger.info("SSL certificates found and loaded")
-                return certfile, keyfile
-        except Exception as e:
-            self._logger.error("Error setting up SSL certificates", error=str(e))
-            raise
-
-    def _reissue_server_cert_if_ip_changed(self) -> None:
-        """Re-issue the server leaf cert when an advertised IP left its SAN.
-
-        Keeps the CA intact (clients stay paired) and unions the advertised
-        addresses with the SANs already present, so a client still dialing the
-        old IP mid-reconnect keeps validating until mDNS retargets it.
-
-        The test is set containment, not "is the default-route IP present": on
-        a multi-homed host that one address is already in the SAN, so a
-        single-value check would never fire and the address the admin actually
-        selected would never be covered.
-        """
-        # Force a fresh lookup: the 30s TTL cache may still hold the pre-change
-        # IP right after a network event.
-        invalidate_local_ip_cache()
-        addresses = self.config.get_advertise_addresses(self._iface_snapshot)
-        if not addresses:
-            try:
-                addresses = [get_local_ip(force_refresh=True)]
-            except MissingIpError as e:
-                # No usable address right now (machine offline). The existing
-                # certificates stay valid for whenever the network comes back —
-                # never discard them over a failed probe.
-                self._logger.warning(
-                    "Skipping certificate SAN check, local IP unavailable",
-                    error=str(e),
-                )
-                return
-
-        san_ips, san_dns = self._cert_manager.get_server_cert_san()
-        missing = [ip for ip in addresses if ip not in san_ips]
-        if not missing:
-            return
-
-        hostname = socket.gethostname()
-        # Preserve existing SAN entries (old IPs + any DNS names) and add the
-        # advertised addresses and localhost, de-duplicated while keeping order.
-        # generate_server_certificate() always re-adds ``hostname`` as a DNS
-        # name, and classifies each remaining entry as an IP or, on failure, a
-        # DNS name (so preserved hostnames stay valid).
-        extra_names: list[str] = []
-        for name in [*san_ips, *san_dns, *addresses, "localhost", "127.0.0.1"]:
-            if name != hostname and name not in extra_names:
-                extra_names.append(name)
-
-        self._logger.warning(
-            "Advertised address not covered by certificate SAN, re-issuing leaf",
-            missing_ips=missing,
-            advertised=addresses,
-            previous_san_ips=san_ips,
-            new_san_names=extra_names,
-        )
-
-        if not self._cert_manager.generate_server_certificate(
-            hostname, extra_names, force=True
-        ):
-            self._logger.error("Failed to re-issue server certificate after IP change")
 
     def _generate_unique_client_uid(self) -> str:
         """Mint a client UID not used by any authorized or just-issued client.
@@ -1417,29 +1309,13 @@ class Server:
                 host=self.config.host,
             )
 
-        # Certificate setup deferred from __init__. Retry now that the user explicitly asked
-        # for a start, and report the reason if it still fails.
-        if self.config.ssl_enabled and not self.certfile:
+        if self.config.ssl_enabled:
             try:
-                self.certfile, self.keyfile = self._setup_certificates()
-            except MissingIpError as e:
-                error_msg = (
-                    "Cannot issue TLS certificates: no local network address "
-                    "available. Connect to a network and try again."
-                )
-                self._logger.error(error_msg, error=str(e))
-                raise ServerStartError(error_msg, reason="no_local_ip") from e
-            except Exception as e:
-                error_msg = f"Cannot set up TLS certificates: {e}"
+                self._identity.ensure(socket.gethostname())
+            except OSError as e:
+                error_msg = f"Cannot set up the device identity: {e}"
                 self._logger.error(error_msg)
                 raise ServerStartError(error_msg, reason="ssl_setup_failed") from e
-        elif self.config.ssl_enabled:
-            # Certificates were loaded back in __init__, i.e. at SERVICE_CHOICE
-            # time. The address set can have changed since (a cable plugged in
-            # between choosing the service and pressing Start), and the guard
-            # above would skip the SAN check entirely - leaving us about to
-            # advertise an address the leaf does not cover.
-            self._reissue_server_cert_if_ip_changed()
 
         try:
             await self._initialize_streams()
@@ -1456,13 +1332,8 @@ class Server:
             port=self.config.port,
             heartbeat_interval=self.config.heartbeat_interval,
             allowlist=self.clients_manager,
-            certfile=self.certfile,
-            keyfile=self.keyfile,
-            ca_certfile=(
-                self._cert_manager.get_ca_cert_path()
-                if self.config.ssl_enabled
-                else None
-            ),
+            identity=self._identity,
+            trust=self._trust,
             ssl_enabled=self.config.ssl_enabled,
             approval_callback=self._request_client_approval,
             rejected_callback=self._on_client_rejected,
@@ -1618,12 +1489,7 @@ class Server:
                 self._logger.warning("Advertise refresh failed", error=str(e))
 
     async def refresh_advertisement(self, force: bool = False) -> None:
-        """Re-resolve the advertised addresses; re-issue the SAN, then re-announce.
-
-        Ordering is load-bearing: the certificate must cover an address
-        *before* any client is pointed at it, or every already-paired client
-        that retargets fails the handshake on an IP the leaf does not carry.
-        """
+        """Re-resolve the advertised addresses and re-announce them."""
         interfaces = await list_local_interfaces_async(include_unusable=True)
         addresses = self.config.get_advertise_addresses(interfaces)
         if not addresses:
@@ -1633,17 +1499,6 @@ class Server:
             return
 
         self._iface_snapshot = interfaces
-        loop = asyncio.get_running_loop()
-
-        if self.config.ssl_enabled:
-            # Synchronous and does RSA keygen when it actually re-issues.
-            await loop.run_in_executor(None, self._reissue_server_cert_if_ip_changed)
-            if self.connection_handler is not None:
-                # The listener caches its SSLContext on file paths, which do
-                # not change when the leaf is rewritten in place: without this
-                # the re-issued certificate would not reach the wire until the
-                # server was restarted.
-                self.connection_handler.invalidate_ssl_context()
 
         actual_pairing = self.get_pairing_actual_port()
         advertised_pairing = (

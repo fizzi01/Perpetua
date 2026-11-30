@@ -33,15 +33,14 @@ from model.monitor import MonitorInfo
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from network.protocol.message import MessageType, ProtocolMessage
 from network.stream import StreamType
+from utils.crypto.identity import DeviceIdentity
+from utils.crypto.tls import build_context
+from utils.crypto.trust import TrustStore
 from utils.logging import Logger, get_logger
 from utils.net import set_socket_nodelay
 
-from .handler import (
-    CallbackError,
-    BaseConnectionHandler,
-    apply_skew_tolerant_time_policy,
-    peer_cert_is_expired,
-)
+from .handler import CallbackError, BaseConnectionHandler
+from .listener import TlsListener
 
 
 class ConnectionHandler(BaseConnectionHandler):
@@ -59,8 +58,8 @@ class ConnectionHandler(BaseConnectionHandler):
         port (int): Server port.
         heartbeat_interval (int): Interval for heartbeat checks.
         allowlist (ClientsManager): Shared Manager for clients.
-        certfile (str): SSL certificate file path.
-        keyfile (str): SSL key file path.
+        identity (DeviceIdentity): This device's TLS identity.
+        trust (TrustStore): Certificates of the paired clients.
     """
 
     HANDSHAKE_DELAY = 0.2  # sec
@@ -80,9 +79,8 @@ class ConnectionHandler(BaseConnectionHandler):
         port: int = 5001,
         heartbeat_interval: int = 2,
         allowlist: Optional[ClientsManager] = None,
-        certfile: Optional[str] = None,
-        keyfile: Optional[str] = None,
-        ca_certfile: Optional[str] = None,
+        identity: Optional[DeviceIdentity] = None,
+        trust: Optional[TrustStore] = None,
         ssl_enabled: bool = False,
         approval_callback: Optional[
             Callable[[str, str, str], Awaitable[Optional["ClientObj"]]]
@@ -90,15 +88,14 @@ class ConnectionHandler(BaseConnectionHandler):
         rejected_callback: Optional[Callable[[str, str, str, str], Any]] = None,
         server_uid: Optional[str] = None,
     ):
-        self.certfile = certfile
-        self.keyfile = keyfile
-        # CA used to verify client certificates for mutual TLS. When set (and
-        # ssl_enabled), the listener requires a CA-signed client cert.
-        self.ca_certfile = ca_certfile
+        self.identity = identity
+        self.trust = trust
         # Server-side TLS policy. When True, the whole connection (handshake,
         # COMMAND, and all streams) is wrapped in mutual TLS from accept; the
         # decision is the server's, not dictated by the client handshake flag.
         self.ssl_enabled = ssl_enabled
+        if ssl_enabled and (identity is None or trust is None):
+            raise ValueError("SSL is enabled but no device identity provided")
         # Sent to clients in the handshake ack so they can persist a stable
         # identifier for this server (used as the cert mapping key). Without
         # this, manual-config clients never learn the UID and their cert
@@ -125,6 +122,8 @@ class ConnectionHandler(BaseConnectionHandler):
         self.heartbeat_interval = heartbeat_interval
 
         self.server = None
+        self._listener: Optional[TlsListener] = None
+        self._ssl_context: Optional[ssl.SSLContext] = None
         self._running = False
         self._heartbeat_task = None
         self._server_task = None
@@ -187,25 +186,23 @@ class ConnectionHandler(BaseConnectionHandler):
         try:
             self._running = True
 
-            # TLS is a server-side policy decision: when enabled (and certs are
-            # present) the listener is wrapped in mutual TLS, so the handshake,
-            # COMMAND channel, and every additional stream are encrypted and the
-            # client must present a CA-signed certificate. When disabled the
-            # listener stays plaintext (best-effort, documented-insecure mode).
-            ssl_context = self._get_ssl_context() if self.ssl_enabled else None
-
-            # Crea il server asyncio
-            self.server = await asyncio.start_server(
-                self._handle_client,
-                self.host,
-                self.port,
-                ssl=ssl_context,
-            )
-            # Serve forever in background
-            self._server_task = asyncio.create_task(self._serve_forever())
+            if self.ssl_enabled:
+                self._listener = TlsListener(
+                    self.host,
+                    self.port,
+                    self._get_ssl_context(),
+                    on_connection=self._on_tls_connection,
+                    on_rejected=self._on_tls_rejected,
+                )
+                await self._listener.start()
+            else:
+                self.server = await asyncio.start_server(
+                    self._handle_client, self.host, self.port
+                )
+                self._server_task = asyncio.create_task(self._serve_forever())
 
             self._logger.info(
-                "Started", host=self.host, port=self.port, tls=ssl_context is not None
+                "Started", host=self.host, port=self.port, tls=self.ssl_enabled
             )
 
             # Start heartbeat task
@@ -244,6 +241,10 @@ class ConnectionHandler(BaseConnectionHandler):
         # Disconnetti tutti i client
         for client in self.clients.get_clients():
             await self.force_disconnect_client(client)
+
+        if self._listener is not None:
+            await self._listener.stop()
+            self._listener = None
 
         # Cancella server task
         if self._server_task and not self._server_task.done():
@@ -320,7 +321,11 @@ class ConnectionHandler(BaseConnectionHandler):
                 self._logger.error("Error in disconnected callback", error=str(e))
 
     async def _check_pending_streams(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, address: str
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        address: str,
+        peer_id: Optional[str] = None,
     ) -> bool:
         """
         Checks for pending streams associated with a specific address and handles their
@@ -350,6 +355,18 @@ class ConnectionHandler(BaseConnectionHandler):
                 # Get the first pending stream (there should be only one per type)
                 pending = self._pending_streams[address]
                 if pending:
+                    if self.ssl_enabled and not self._owns_pending_stream(
+                        address, peer_id
+                    ):
+                        # A stream belongs to the device that proved its
+                        # identity, not to whoever shares its IP address.
+                        self._logger.warning(
+                            "Stream from another device rejected",
+                            address=address,
+                            peer=peer_id,
+                        )
+                        await self._clean_on_connection_lost(writer)
+                        return True
                     stream_type = next(iter(pending.keys()))
                     future = pending[stream_type]
 
@@ -376,8 +393,27 @@ class ConnectionHandler(BaseConnectionHandler):
 
         return False
 
+    def _owns_pending_stream(self, address: str, peer_id: Optional[str]) -> bool:
+        owner = self.clients.get_client(ip_address=address)
+        return peer_id is not None and owner is not None and owner.uid == peer_id
+
+    async def _on_tls_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        peer_id: Optional[str],
+        addr: tuple,
+    ) -> None:
+        await self._handle_client(reader, writer, peer_id)
+
+    async def _on_tls_rejected(self, addr: tuple, reason: str) -> None:
+        await self._notify_rejection(addr[0], None, None, reason)
+
     async def _handle_client(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        peer_id: Optional[str] = None,
     ):
         """Gestisce una nuova connessione client (handshake o stream aggiuntivo)"""
         set_socket_nodelay(writer)
@@ -387,7 +423,7 @@ class ConnectionHandler(BaseConnectionHandler):
         try:
             client_obj = self.clients.get_client(ip_address=addr[0])
             if await self._check_pending_streams(
-                reader=reader, writer=writer, address=addr[0]
+                reader=reader, writer=writer, address=addr[0], peer_id=peer_id
             ):
                 return  # Pending stream accepted let the handshake handler manage it
 
@@ -403,7 +439,7 @@ class ConnectionHandler(BaseConnectionHandler):
             # Handshake. _handshake() logs the specific failure reason
             # (timeout, allowlist miss, uid/hostname mismatch, probe, ...);
             # we only need to ensure the socket is cleaned up here.
-            if not await self._handshake(reader, writer, addr[0], client_obj):
+            if not await self._handshake(reader, writer, addr[0], client_obj, peer_id):
                 await self._clean_on_connection_lost(writer)
                 return
 
@@ -430,28 +466,6 @@ class ConnectionHandler(BaseConnectionHandler):
         against the list of known IP addresses.
         """
         return client_obj.has_ip(address)
-
-    @staticmethod
-    def _peer_cert_cn(writer: asyncio.StreamWriter) -> Optional[str]:
-        """Return the Common Name of the verified peer (client) certificate.
-
-        Only meaningful under mutual TLS (verify_mode=CERT_REQUIRED); returns
-        None when there is no TLS layer or the cert carries no CN.
-        """
-        ssl_object = writer.get_extra_info("ssl_object")
-        if ssl_object is None:
-            return None
-        try:
-            peer_cert = ssl_object.getpeercert()
-        except Exception:
-            return None
-        if not peer_cert:
-            return None
-        for rdn in peer_cert.get("subject", ()):
-            for key, value in rdn:
-                if key == "commonName":
-                    return value
-        return None
 
     @staticmethod
     def _is_identity_confirmed(
@@ -588,6 +602,7 @@ class ConnectionHandler(BaseConnectionHandler):
         writer: asyncio.StreamWriter,
         client_addr,
         client: Optional[ClientObj],
+        peer_id: Optional[str] = None,
     ) -> bool:
         """
         Esegue l'handshake con il client usando MessageExchange asyncio.
@@ -703,49 +718,22 @@ class ConnectionHandler(BaseConnectionHandler):
                         await cur_stream.close()
                         return False
 
-                # --- TLS identity binding (mutual-TLS mode only) ---
-                # CERT_REQUIRED already guaranteed the peer holds a CA-signed
-                # certificate. Bind that certificate to the claimed identity:
-                # the cert Common Name must equal the UID asserted in the
-                # handshake. This is what makes the UID unforgeable — a stolen
-                # UID string is useless without the matching private key.
-                if self.ssl_enabled:
-                    # Clock-skew tolerance disables the built-in validity-window
-                    # check, so re-enforce expiry here: an expired client cert
-                    # must still be refused (notBefore stays intentionally
-                    # ignored so a behind-the-clock client can connect).
-                    if peer_cert_is_expired(writer.get_extra_info("ssl_object")):
-                        self._logger.log(
-                            f"Client certificate from {client_addr} has expired. "
-                            f"Rejecting handshake.",
-                            Logger.WARNING,
-                        )
-                        await self._notify_rejection(
-                            client_addr,
-                            tmp_host_name,
-                            tmp_uid,
-                            "expired certificate",
-                        )
-                        await client_msg_exchange.stop()
-                        await cur_stream.close()
-                        return False
-                    cert_cn = self._peer_cert_cn(writer)
-                    if cert_cn is None or cert_cn != tmp_uid:
-                        self._logger.log(
-                            f"Client certificate CN '{cert_cn}' does not match "
-                            f"claimed UID '{tmp_uid}' from {client_addr}. "
-                            f"Rejecting handshake.",
-                            Logger.WARNING,
-                        )
-                        await self._notify_rejection(
-                            client_addr,
-                            tmp_host_name,
-                            tmp_uid,
-                            "certificate identity mismatch",
-                        )
-                        await client_msg_exchange.stop()
-                        await cur_stream.close()
-                        return False
+                # --- TLS identity binding ---
+                # peer_id comes from the certificate used in the handshake, so
+                # the declared uid cannot be borrowed from another device.
+                if self.ssl_enabled and (peer_id is None or peer_id != tmp_uid):
+                    self._logger.warning(
+                        "Declared uid does not match the device certificate",
+                        address=client_addr,
+                        uid=tmp_uid,
+                        peer=peer_id,
+                    )
+                    await self._notify_rejection(
+                        client_addr, tmp_host_name, tmp_uid, "device identity mismatch"
+                    )
+                    await client_msg_exchange.stop()
+                    await cur_stream.close()
+                    return False
 
                 # --- UID consistency check ---
                 # If the client already has a saved uid, verify it matches the received one
@@ -1255,56 +1243,15 @@ class ConnectionHandler(BaseConnectionHandler):
             self._logger.log("Heartbeat loop cancelled.", Logger.INFO)
             await self.stop()
 
-    def set_ssl_files(self, certfile: str, keyfile: str):
-        """
-        Set SSL certificate and key files.
-        """
-        self.certfile = certfile
-        self.keyfile = keyfile
+    def reload_trust(self) -> None:
+        """Apply trust store changes (pairing, removal) to the next handshakes."""
+        self._ssl_context = None
+        if self._listener is not None:
+            self._listener.set_ssl_context(self._get_ssl_context())
 
-    def invalidate_ssl_context(self) -> None:
-        """Drop the cached context so the next handshake re-reads the files.
-
-        The cache is keyed on file *paths*, and a re-issued leaf certificate is
-        written back to the same path. Without this, a listener that is already
-        running keeps serving the old certificate - so widening the SAN to
-        cover a newly advertised address would have no effect until restart.
-        """
-        self._ssl_context_cache = None
-
-    def _get_ssl_context(self) -> Optional[ssl.SSLContext]:
-        """
-        Create SSL context if certfile and keyfile are provided.
-        Cached: certificate parsing happens once per (certfile, keyfile) pair.
-        """
-        if not self.certfile or not self.keyfile:
-            return None
-
-        cache_key = (self.certfile, self.keyfile, self.ca_certfile)
-        cached = getattr(self, "_ssl_context_cache", None)
-        if cached is not None and cached[0] == cache_key:
-            return cached[1]
-
-        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-        context.load_cert_chain(certfile=self.certfile, keyfile=self.keyfile)
-        # Mutual TLS: require and verify a CA-signed client certificate. This is
-        # what cryptographically authenticates the client — the UID claimed in
-        # the handshake is only trusted once it matches the verified cert (see
-        # the CN binding check in _handshake).
-        if self.ca_certfile:
-            context.load_verify_locations(cafile=self.ca_certfile)
-            context.verify_mode = ssl.CERT_REQUIRED
-            # Tolerate clock skew: don't reject a client whose clock differs
-            # from ours as "not yet valid". Chain/signature/CERT_REQUIRED checks
-            # stay intact; expiry is re-enforced at handshake CN-binding time.
-            apply_skew_tolerant_time_policy(context)
-        self._ssl_context_cache = (cache_key, context)
-        return context
-
-    def _ssl_wrap(self, client_socket):
-        """Wrap del socket con SSL"""
-        context = self._get_ssl_context()
-        if context is None:
-            return client_socket
-        ssl_socket = context.wrap_socket(client_socket, server_side=True)
-        return ssl_socket
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            self._ssl_context = build_context(
+                ssl.Purpose.CLIENT_AUTH, self.identity, self.trust
+            )
+        return self._ssl_context

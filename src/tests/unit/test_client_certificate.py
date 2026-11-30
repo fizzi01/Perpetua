@@ -15,15 +15,7 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-"""Tests for per-client certificate issuance and the mutual-TLS identity binding.
-
-These cover the anti-UID-theft mechanism: the server signs a client CSR into a
-CA-verifiable leaf cert whose Common Name it forces to the client UID, and the
-server connection handler binds that verified cert's CN to the UID claimed in
-the handshake.
-"""
-
-import ssl
+"""Tests for per-client certificate issuance at pairing."""
 
 import pytest
 from cryptography import x509
@@ -31,7 +23,6 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.x509.oid import NameOID
 
 from utils.crypto import CertificateManager
-from network.connection.server import ConnectionHandler
 
 
 # ---------------------------------------------------------------------------
@@ -179,82 +170,3 @@ def test_security_info_handles_unreadable_certificate(issuance_setup):
     assert not info["mutual_tls_available"]
     assert not info["server_ca"]["present"]
     assert info["server_ca"]["error"] == "unreadable"
-
-
-# ---------------------------------------------------------------------------
-# Server mutual-TLS context
-# ---------------------------------------------------------------------------
-@pytest.fixture
-def server_tls_setup(tmp_path):
-    """A server CertificateManager with a minted CA + server certificate."""
-    server_dir = tmp_path / "server"
-    server_dir.mkdir()
-    cm = CertificateManager(server_dir)
-    cm.generate_ca()
-    cm.generate_server_certificate(ip_addresses=["127.0.0.1"], hostname="test.local")
-    certfile, keyfile = cm.get_server_credentials()
-    return cm, certfile, keyfile
-
-
-def test_context_requires_client_cert_when_ca_present(server_tls_setup):
-    cm, certfile, keyfile = server_tls_setup
-    handler = ConnectionHandler(
-        certfile=certfile,
-        keyfile=keyfile,
-        ca_certfile=cm.get_ca_cert_path(),
-        ssl_enabled=True,
-    )
-    ctx = handler._get_ssl_context()
-    assert ctx is not None
-    assert ctx.verify_mode == ssl.CERT_REQUIRED
-
-
-def test_context_without_ca_does_not_require_client_cert(server_tls_setup):
-    _cm, certfile, keyfile = server_tls_setup
-    handler = ConnectionHandler(
-        certfile=certfile,
-        keyfile=keyfile,
-        ca_certfile=None,
-        ssl_enabled=True,
-    )
-    ctx = handler._get_ssl_context()
-    assert ctx is not None
-    assert ctx.verify_mode == ssl.CERT_NONE
-
-
-# ---------------------------------------------------------------------------
-# Peer certificate CN extraction
-# ---------------------------------------------------------------------------
-class _FakeSSLObject:
-    def __init__(self, peercert):
-        self._peercert = peercert
-
-    def getpeercert(self):
-        return self._peercert
-
-
-class _FakeWriter:
-    def __init__(self, ssl_object):
-        self._ssl_object = ssl_object
-
-    def get_extra_info(self, key):
-        if key == "ssl_object":
-            return self._ssl_object
-        return None
-
-
-def test_extracts_common_name():
-    peercert = {"subject": ((("commonName", "my-uid"),),)}
-    writer = _FakeWriter(_FakeSSLObject(peercert))
-    assert ConnectionHandler._peer_cert_cn(writer) == "my-uid"
-
-
-def test_none_without_tls():
-    writer = _FakeWriter(None)
-    assert ConnectionHandler._peer_cert_cn(writer) is None
-
-
-def test_none_when_no_cn():
-    peercert = {"subject": ((("organizationName", "Perpetua"),),)}
-    writer = _FakeWriter(_FakeSSLObject(peercert))
-    assert ConnectionHandler._peer_cert_cn(writer) is None

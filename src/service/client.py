@@ -67,6 +67,8 @@ from input.keyboard import ClientKeyboardController
 from input.clipboard import ClipboardListener, ClipboardController
 from service import ServiceDiscovery, Service
 from utils.crypto import CertificateManager
+from utils.crypto.identity import DeviceIdentity
+from utils.crypto.trust import TrustStore
 from utils.crypto.sharing import (
     CertificateReceiver,
     OTP_LENGTH,
@@ -118,6 +120,8 @@ class Client:
         self._cert_manager = CertificateManager(
             cert_dir=self.app_config.get_certificate_path()
         )
+        self._identity = DeviceIdentity(self.app_config.get_certificate_path())
+        self._trust = TrustStore(self.app_config.get_certificate_path())
         self._cert_receiver: Optional[CertificateReceiver] = None
 
         # Load certificate if available and SSL is enabled
@@ -1652,8 +1656,9 @@ class Client:
                     enabled_streams = self._get_enabled_stream_types()
 
                 async with self._guarded_handler():
-                    # Get certificate path if SSL is enabled
-                    certfile = await self._handle_certificate_check()
+                    if self.config.ssl_enabled:
+                        self._identity.ensure(self.config.get_hostname())
+                    await self._handle_certificate_check()
 
                 async with self._guarded_handler():
                     # Initialize connection handler
@@ -1663,7 +1668,7 @@ class Client:
                         reconnected_callback=self._on_streams_reconnected,
                         connecting_callback=self._on_connecting,
                         stale_cert_callback=self._on_stale_certificate,
-                        cert_mismatch_callback=self._on_certificate_address_mismatch,
+                        rejected_callback=self._on_rejected_by_server,
                         server_uid_callback=self._on_server_uid_received,
                         host=self.config.get_server_host(),
                         port=self.config.get_server_port(),
@@ -1672,17 +1677,8 @@ class Client:
                         open_streams=enabled_streams,
                         auto_reconnect=self.config.do_auto_reconnect(),
                         use_ssl=self.config.ssl_enabled,
-                        certfile=certfile,
-                        client_certfile=(
-                            self._cert_manager.get_client_credentials()[0]
-                            if self.config.ssl_enabled
-                            else None
-                        ),
-                        client_keyfile=(
-                            self._cert_manager.get_client_credentials()[1]
-                            if self.config.ssl_enabled
-                            else None
-                        ),
+                        identity=self._identity,
+                        trust=self._trust,
                     )
 
                     # Connect to server
@@ -2292,34 +2288,16 @@ class Client:
         except Exception as e:
             self._logger.warning("Could not persist updated server UID", error=str(e))
 
-    async def _on_certificate_address_mismatch(
-        self, host: str, port: int, detail: str
-    ) -> None:
-        """Tell the user the server's certificate does not cover this address.
-
-        The CA still trusts the chain, so this is *not* a stale certificate and
-        must not purge anything - the connection layer keeps retrying. But
-        retrying silently is what made the multi-homing bug so opaque: the
-        client sat in "connecting" forever with the real cause only in a log
-        line nobody reads. The server fixes this by re-issuing its leaf, which
-        it does automatically once it advertises the address.
-        """
-        self._logger.warning(
-            "Server certificate does not cover the address we dialed",
-            host=host,
-            port=port,
-        )
+    async def _on_rejected_by_server(self, client) -> None:
+        """Tell the user the server may not have paired this device."""
         await self._send_notification(
             WarningEvent(
                 warning=(
-                    f"The server's certificate does not cover {host}. "
-                    f"It should re-issue it automatically; if this persists, "
-                    f"restart the server."
+                    "The server closed the connection: this device may not be "
+                    "paired with it. Pair again with a new OTP."
                 ),
-                context="tls_address_mismatch",
-                host=host,
-                port=port,
-                detail=detail,
+                context="tls_not_paired",
+                host=self.config.get_server_host(),
             )
         )
 

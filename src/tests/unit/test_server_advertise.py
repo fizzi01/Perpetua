@@ -269,34 +269,6 @@ class TestStartWiring:
         assert kwargs["interface_addresses"] == ["192.168.1.20", "10.0.0.1"]
         assert kwargs["extra_props"]["addresses"] == "192.168.1.20,10.0.0.1"
 
-    @pytest.mark.anyio
-    async def test_san_is_rechecked_at_start_even_with_certs_loaded(
-        self, app_config, server_config, monkeypatch
-    ):
-        """Certificates are set up in __init__, i.e. at SERVICE_CHOICE time.
-
-        The address set can change before Start (a cable plugged in meanwhile),
-        and the ``not self.certfile`` guard skips the whole certificate block -
-        so without an explicit re-check the server would advertise an address
-        its leaf does not cover.
-        """
-        _stub_start(monkeypatch)
-        server_config.enable_ssl()
-        server = _make_server(app_config, server_config)
-        server_config.enable_ssl()
-        server.certfile, server.keyfile = "cert.pem", "key.pem"  # already loaded
-
-        checked = []
-        monkeypatch.setattr(
-            Server,
-            "_reissue_server_cert_if_ip_changed",
-            lambda self: checked.append(True),
-        )
-
-        await server.start()
-
-        assert checked, "SAN check skipped at start"
-
 
 class TestRefreshAdvertisement:
     @pytest.mark.anyio
@@ -448,9 +420,6 @@ def _stub_start(monkeypatch, handler_starts: bool = False, bind_result=None) -> 
 
         def set_server_uid(self, uid):
             captured["handler_uid"] = uid
-
-        def invalidate_ssl_context(self):
-            captured["ssl_invalidated"] = True
 
         async def stop(self, *a, **k):
             return None
