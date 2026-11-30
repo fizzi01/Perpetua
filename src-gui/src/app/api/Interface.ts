@@ -389,6 +389,8 @@ export interface ClientStatus {
     streams_enabled: number[];
     ssl_enabled: boolean;
     server_info: ClientConnectionInfo;
+    // The server in use, while running. server_info holds only the settings.
+    connection?: ClientConnectionInfo;
     security_info?: ClientSecurityInfo;
 }
 

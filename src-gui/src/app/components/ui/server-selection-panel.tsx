@@ -309,7 +309,7 @@ function ServerCard({server, index, isSelected, isProcessing, onSelect}: ServerC
             </span>
                     </div>
 
-                    {/* Server UID Badge */}
+                    {/* Server Device ID Badge */}
                     <div className="flex items-center gap-2 mt-2">
                         <Hash
                             size={14}
@@ -322,7 +322,7 @@ function ServerCard({server, index, isSelected, isProcessing, onSelect}: ServerC
                                 fullText={server.uid}
                                 displayText={abbreviateText(server.uid, 6, 4)}
                                 label=""
-                                titleText={`Server UID: ${server.uid}`}
+                                titleText={`Device ID: ${server.uid}`}
                                 style={{
                                     backgroundColor: isSelected
                                         ? 'rgba(255, 255, 255, 0.2)'

@@ -759,16 +759,13 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     const handleClientRejected = (info: ClientRejected) => {
         const who = info.hostname || info.peer_ip;
-        // A UID/certificate mismatch is the classic "re-paired client" case:
-        // the client holds a fresh identity the server never learned. Point the
-        // admin at the fix (remove & re-pair) instead of a bare reason string.
-        const isIdentityMismatch =
-            info.reason.includes('UID') ||
-            info.reason.includes('certificate') ||
-            info.reason.includes('hostname');
-        const detail = isIdentityMismatch
-            ? `${info.reason} - remove this client and pair it again to trust its new identity`
-            : info.reason;
+        // An unpaired device needs the OTP; one presenting another identity
+        // has to be removed and paired again.
+        const detail = info.reason === 'untrusted device'
+            ? 'this device is not paired - pair it with the OTP first'
+            : info.reason === 'device identity mismatch'
+                ? `${info.reason} - remove this client and pair it again`
+                : info.reason;
         addNotification(
             'error',
             `Connection from ${who} rejected`,
@@ -1381,7 +1378,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                                     fullText={client.uid}
                                                     displayText={abbreviateText(client.uid, 4, 4)}
                                                     label=""
-                                                    titleText={`Click to copy Client UID: ${client.uid}`}
+                                                    titleText={`Click to copy the client Device ID: ${client.uid}`}
                                                     style={
                                                         {
                                                             width: "100%",

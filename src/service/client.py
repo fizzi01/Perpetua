@@ -478,7 +478,7 @@ class Client:
             "private_key_present": private_key_present,
         }
 
-    def _connection_info_payload(self) -> Dict[str, object]:
+    def connection_info(self) -> Dict[str, object]:
         """Connection data sent to GUI events, without private key material."""
         info = self.config.server_info.to_dict()
         info["uid"] = self._target_id or ""
@@ -1721,7 +1721,7 @@ class Client:
         try:
             await self._send_notification(
                 ConnectingEvent(
-                    connection_data=self._connection_info_payload(),
+                    connection_data=self.connection_info(),
                 )
             )
         except Exception as e:
@@ -1769,7 +1769,7 @@ class Client:
         # Send connection notification
         await self._send_notification(
             ConnectedEvent(
-                connection_data=self._connection_info_payload(),
+                connection_data=self.connection_info(),
             )
         )
         return None
@@ -1875,7 +1875,7 @@ class Client:
 
         # Send disconnection notification
         await self._send_notification(
-            DisconnectedEvent(connection_data=self._connection_info_payload())
+            DisconnectedEvent(connection_data=self.connection_info())
         )
         return None
 

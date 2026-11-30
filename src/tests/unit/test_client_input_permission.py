@@ -151,7 +151,7 @@ async def test_a_dialog_before_the_connection_is_reported_once_connected():
     client.save_config = AsyncMock()
     client.is_stream_enabled = MagicMock(return_value=False)
     client.event_bus = MagicMock(dispatch=AsyncMock())
-    client._connection_info_payload = MagicMock(return_value={})
+    client.connection_info = MagicMock(return_value={})
     await client._on_connected(MagicMock())
 
     (cmd,) = _sent(stream)

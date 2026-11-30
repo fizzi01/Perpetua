@@ -21,6 +21,7 @@ import {useEffect, useState} from 'react';
 import {motion} from 'motion/react';
 import {Check, UserPlus, X} from 'lucide-react';
 import {ClientApprovalRequest} from '../../api/Interface';
+import {abbreviateText} from './copyable-badge';
 
 interface PendingApprovalCardProps {
     request: ClientApprovalRequest;
@@ -81,6 +82,7 @@ export function PendingApprovalCard({request, onApprove, onDeny}: PendingApprova
                         {request.hostname
                             ? `${request.peer_ip} wants to connect`
                             : 'wants to connect'}
+                        {request.uid && ` · Device ${abbreviateText(request.uid, 6, 4)}`}
                         {remaining > 0 && ` · ${remaining}s left`}
                     </p>
                 </div>

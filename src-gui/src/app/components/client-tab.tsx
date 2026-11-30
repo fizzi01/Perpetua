@@ -260,7 +260,7 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
         switchTrayIcon(state.connected);
         setIsConnected(state.connected);
 
-        setCurrentConnection(state.server_info);
+        setCurrentConnection(state.connection ?? state.server_info);
         setClientHostname(state.client_hostname || '');
 
         setHost(state.server_info.host || '');
@@ -304,9 +304,9 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                 const newlyConnected = !connectedRef.current;
                 connectedRef.current = true;
                 let res = event.data as ClientConnectionInfo;
+                // The address in use goes to the status area, never into the
+                // settings fields: those belong to the user.
                 setCurrentConnection(res);
-                setHost(res.host);
-                setPort(res.port.toString());
                 setIsConnected(true);
                 setIsConnecting(false);
                 switchTrayIcon(true);
@@ -846,7 +846,7 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                     fullText={currentConnection.uid}
                     displayText={abbreviateText(currentConnection.uid, 5, 4)}
                     label=""
-                    titleText={`Click to copy Server UID: ${currentConnection.uid}`}
+                    titleText={`Click to copy the server Device ID: ${currentConnection.uid}`}
                   />
                 </div>
               )}
@@ -903,7 +903,7 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                                     <div className="text-sm font-bold" style={{color: 'var(--app-text-primary)'}}>
                                         {currentConnection ? `${currentConnection.host}:${currentConnection.port}` : 'Unknown'}
                                     </div>
-                                    {/* Server UID Badge */}
+                                    {/* Server Device ID Badge */}
                                     {currentConnection?.uid && (
                                         <div className="flex justify-center pt-1">
                                             <CopyableBadge
@@ -911,7 +911,7 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                                                 fullText={currentConnection.uid}
                                                 displayText={abbreviateText(currentConnection.uid, 5, 4)}
                                                 label=""
-                                                titleText={`Click to copy Server UID: ${currentConnection.uid}`}
+                                                titleText={`Click to copy the server Device ID: ${currentConnection.uid}`}
                                             />
                                         </div>
                                     )}

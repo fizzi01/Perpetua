@@ -1587,6 +1587,8 @@ class Daemon:
                 "otp_needed": await self._client.otp_needed(),
                 "service_choice_needed": await self._client.server_choice_needed(),
                 "security_info": client_security_info,
+                # The server in use; server_info holds only the settings.
+                "connection": self._client.connection_info(),
             }  # ty:ignore[invalid-assignment]
             status["client_info"]["server_info"]["security_info"] = (  # ty:ignore[index]
                 client_security_info

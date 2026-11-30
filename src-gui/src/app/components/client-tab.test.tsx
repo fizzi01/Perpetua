@@ -340,3 +340,21 @@ describe('Client lifecycle regression scenarios', () => {
         expect(stopClient).toHaveBeenCalledTimes(2);
     });
 });
+
+describe('server address settings', () => {
+    it('keeps the address in use out of the settings fields', async () => {
+        await renderClientTab(clientState({
+            running: true,
+            server_info: {uid: '', host: '', hostname: '', port: 0, ssl: true, auto_reconnect: true},
+        }));
+        expect(generalListeners.get(EventType.Connected)).toBeDefined();
+        act(() => generalListeners.get(EventType.Connected)?.({
+            data: {host: '10.0.0.5', port: 55655, start_time: 't', enabled_streams: []},
+        }));
+        fireEvent.click(screen.getByRole('button', {name: /options/i}));
+
+        const [host, port] = screen.getAllByPlaceholderText('Auto-detect') as HTMLInputElement[];
+        expect(host.value).toBe('');
+        expect(port.value).toBe('');
+    });
+});
