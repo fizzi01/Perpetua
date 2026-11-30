@@ -383,17 +383,8 @@ class ClientsManager:
         self.clients.append(client)
         return self
 
-    def remove_client(
-        self, client: Optional["ClientObj"], position: Optional[str] = None
-    ) -> "ClientsManager":
-        if client:
-            self.clients = [c for c in self.clients if c != client]
-        elif position:
-            self.clients = [c for c in self.clients if c.screen_position != position]
-        else:
-            raise ValueError(
-                "Either client or position must be provided to remove a client."
-            )
+    def remove_client(self, client: "ClientObj") -> "ClientsManager":
+        self.clients = [c for c in self.clients if c is not client]
         return self
 
     def clear(self):
@@ -402,33 +393,10 @@ class ClientsManager:
     def get_clients(self) -> list["ClientObj"]:
         return self.clients
 
-    def get_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-    ) -> Optional["ClientObj"]:
-        """Look up a client by UID (preferred), hostname, IP, or screen_position.
-
-        In client mode returns the sole client regardless of filter.
-        """
+    def get_client(self, uid: Optional[str] = None) -> Optional["ClientObj"]:
+        """Look up a client by uid. In client mode returns the sole client."""
         if self._is_client_main:
             return self.clients[0] if self.clients else None
-
-        for client in self.clients:
-            if uid:
-                if client.uid == uid:
-                    return client
-                continue
-            if hostname:
-                if client.host_name and client.host_name == hostname:
-                    return client
-
-            if ip_address:
-                if client.has_ip(ip_address):
-                    return client
-            elif screen_position:
-                if client.screen_position == screen_position:
-                    return client
-        return None
+        if not uid:
+            return None
+        return next((c for c in self.clients if c.uid == uid), None)

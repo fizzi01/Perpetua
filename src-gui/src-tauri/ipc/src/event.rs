@@ -187,7 +187,6 @@ pub enum CommandType {
     GetStreams,
 
     // Client management (server only)
-    AddClient,
     RemoveClient,
     EditClient,
     ListClients,

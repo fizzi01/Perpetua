@@ -64,7 +64,6 @@ const listNetworkInterfaces = vi.fn(() => Promise.resolve());
 const getLocalIpAddress = vi.fn(() => Promise.resolve('192.168.1.60'));
 
 vi.mock('../api/Sender', () => ({
-    addClient: vi.fn(() => Promise.resolve()),
     approveClient: vi.fn(() => Promise.resolve()),
     denyClient: vi.fn(() => Promise.resolve()),
     listNetworkInterfaces: (...a: unknown[]) => listNetworkInterfaces(...(a as [])),

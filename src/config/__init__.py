@@ -35,7 +35,7 @@ from os import path
 
 import aiofiles
 
-from model.client import ClientObj, ClientsManager, ScreenPosition
+from model.client import ClientObj, ClientsManager
 from utils.logging import Logger
 
 # Track whether the one-shot Linux ``~/.perpetua`` -> XDG migration has been
@@ -599,83 +599,18 @@ class ServerConfig:
             self.log_level = level
 
     # Client Management through ClientsManager
-    def add_client(
-        self,
-        client: Optional[ClientObj] = None,
-        ip_addresses: Optional[list[str] | str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-    ) -> ClientObj:
-        """Add a client to the authorized list. ``screen_position`` None
-        creates an unplaced client; legacy directional values still feed
-        ClientObj.get_effective_placements."""
-        if client is None:
-            client = ClientObj(
-                ip_addresses=ip_addresses,
-                hostname=hostname,
-                screen_position=screen_position or ScreenPosition.CENTER,
-            )
-
+    def add_client(self, client: ClientObj) -> ClientObj:
+        """Add a client to the authorized list."""
         self.clients_manager.add_client(client)
         return client
 
-    def remove_client(
-        self,
-        client: Optional[ClientObj] = None,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-    ) -> bool:
-        """
-        Remove a client from the authorized list.
+    def remove_client(self, client: ClientObj) -> None:
+        """Remove a client from the authorized list."""
+        self.clients_manager.remove_client(client)
 
-        Args:
-            client: ClientObj instance to remove
-            ip_address: IP address of the client
-            hostname: Hostname of the client
-            screen_position: Screen position of the client
-
-        Returns:
-            True if client was removed, False if not found
-        """
-        if client is None:
-            client = self.clients_manager.get_client(
-                ip_address=ip_address,
-                hostname=hostname,
-                screen_position=screen_position,
-            )
-
-        if client:
-            self.clients_manager.remove_client(client)
-            return True
-        return False
-
-    def get_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-    ) -> Optional[ClientObj]:
-        """
-        Get a specific client.
-
-        Args:
-            ip_address: IP address of the client
-            hostname: Hostname of the client
-            screen_position: Screen position of the client
-            uid: Stable client UID (preferred lookup key for the GUI,
-                which has it from the status payload)
-
-        Returns:
-            ClientObj if found, None otherwise
-        """
-        return self.clients_manager.get_client(
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=screen_position,
-            uid=uid,
-        )
+    def get_client(self, uid: str) -> Optional[ClientObj]:
+        """The client with this device id, if any."""
+        return self.clients_manager.get_client(uid=uid)
 
     def get_clients(self) -> List[ClientObj]:
         """

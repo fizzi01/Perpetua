@@ -110,7 +110,6 @@ class DaemonCommand(StrEnum):
     GET_STREAMS = "get_streams"
 
     # Client management (server only)
-    ADD_CLIENT = "add_client"
     REMOVE_CLIENT = "remove_client"
     EDIT_CLIENT = "edit_client"
     LIST_CLIENTS = "list_clients"
@@ -2138,58 +2137,9 @@ class Daemon:
             command, f"Streams info for {service_name}", result_data=result_data
         )
 
-    @CommandHandler.register(DaemonCommand.ADD_CLIENT)
-    async def _handle_add_client(self, params: Dict[str, Any]) -> None:
-        """Add a client to the server allowlist."""
-        command = DaemonCommand.ADD_CLIENT.value
-
-        if not self._server:
-            await self._notification_manager.notify_command_error(
-                command, "Server is not running"
-            )
-            return
-
-        try:
-            hostname = params.get("hostname")
-            # Back-compat: legacy ``ip_address`` (str) vs ``ip_addresses`` (list).
-            ip_addresses = params.get("ip_addresses", params.get("ip_address"))
-            screen_position = params.get("screen_position")
-
-            if not hostname and not ip_addresses:
-                await self._notification_manager.notify_command_error(
-                    command, "Must provide either hostname or ip_addresses"
-                )
-                return
-
-            # No screen_position = unplaced; admin runs the Layout Editor
-            # to position monitors. Legacy callers still hit the synthesis
-            # fallback in :meth:`ClientObj.get_effective_placements`.
-            await self._server.add_client(
-                hostname=hostname,
-                ip_addresses=ip_addresses,
-                screen_position=screen_position,
-            )
-
-            placement_hint = (
-                f"at position {screen_position}"
-                if screen_position
-                else "(unplaced - open the Layout Editor to place its monitors)"
-            )
-            await self._notification_manager.notify_command_success(
-                command,
-                f"Client added {placement_hint}",
-                result_data={
-                    "hostname": hostname,
-                    "ip_addresses": ip_addresses,
-                    "screen_position": screen_position,
-                },
-            )
-        except Exception as e:
-            await self._notification_manager.notify_command_error(command, f"{str(e)}")
-
     @CommandHandler.register(DaemonCommand.REMOVE_CLIENT)
     async def _handle_remove_client(self, params: Dict[str, Any]) -> None:
-        """Remove a client from the server allowlist."""
+        """Remove a client: its pinned certificate and its configuration."""
         command = DaemonCommand.REMOVE_CLIENT.value
 
         if not self._server:
@@ -2200,27 +2150,22 @@ class Daemon:
 
         try:
             client_uid = params.get("client_uid")
-            hostname = params.get("hostname")
-            ip_address = params.get("ip_address")
-
-            if not client_uid and not hostname and not ip_address:
+            if not client_uid:
                 await self._notification_manager.notify_command_error(
-                    command, "Must provide client_uid, hostname or ip_address"
+                    command, "Must provide client_uid"
                 )
                 return
 
-            await self._server.remove_client(
-                uid=client_uid, hostname=hostname, ip_address=ip_address
-            )
+            if not await self._server.remove_client(uid=client_uid):
+                await self._notification_manager.notify_command_error(
+                    command, f"Client {client_uid} not found"
+                )
+                return
 
             await self._notification_manager.notify_command_success(
                 command,
                 "Client removed",
-                result_data={
-                    "client_uid": client_uid,
-                    "hostname": hostname,
-                    "ip_address": ip_address,
-                },
+                result_data={"client_uid": client_uid},
             )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
@@ -2323,7 +2268,7 @@ class Daemon:
 
     @CommandHandler.register(DaemonCommand.EDIT_CLIENT)
     async def _handle_edit_client(self, params: Dict[str, Any]) -> None:
-        """Edit a client configuration."""
+        """Change the legacy screen position of a client."""
         command = DaemonCommand.EDIT_CLIENT.value
 
         if not self._server:
@@ -2334,29 +2279,15 @@ class Daemon:
 
         try:
             client_uid = params.get("client_uid")
-            hostname = params.get("hostname")
-            ip_address = params.get("ip_address")
             new_screen_position = params.get("new_screen_position")
-            new_ip_addresses = params.get("new_ip_addresses")
-
-            if not client_uid and not hostname and not ip_address:
+            if not client_uid or not new_screen_position:
                 await self._notification_manager.notify_command_error(
-                    command, "Must provide client_uid, hostname or ip_address"
-                )
-                return
-
-            if not new_screen_position and new_ip_addresses is None:
-                await self._notification_manager.notify_command_error(
-                    command, "Must provide new_screen_position or new_ip_addresses"
+                    command, "Must provide client_uid and new_screen_position"
                 )
                 return
 
             await self._server.edit_client(
-                uid=client_uid,
-                hostname=hostname,
-                ip_address=ip_address,
-                new_screen_position=new_screen_position,
-                new_ip_addresses=new_ip_addresses,
+                uid=client_uid, new_screen_position=new_screen_position
             )
 
             await self._notification_manager.notify_command_success(
@@ -2364,10 +2295,7 @@ class Daemon:
                 "Client updated",
                 result_data={
                     "client_uid": client_uid,
-                    "hostname": hostname,
-                    "ip_address": ip_address,
                     "new_screen_position": new_screen_position,
-                    "new_ip_addresses": new_ip_addresses,
                 },
             )
         except Exception as e:
@@ -2377,8 +2305,7 @@ class Daemon:
     async def _handle_set_client_layout(self, params: Dict[str, Any]) -> None:
         """Persist the workspace placements of one client.
 
-        Params: ``client_uid`` / ``hostname`` / ``ip_address`` (lookup),
-        ``placements`` (list of
+        Params: ``client_uid``, ``placements`` (list of
         ``{client_monitor_id, workspace_x, workspace_y, width, height}``).
         """
         command = DaemonCommand.SET_CLIENT_LAYOUT.value
@@ -2392,20 +2319,14 @@ class Daemon:
         try:
             placements = params.get("placements", []) or []
             client_uid = params.get("client_uid")
-            hostname = params.get("hostname")
-            ip_address = params.get("ip_address")
-            if not (client_uid or hostname or ip_address):
+            if not client_uid:
                 await self._notification_manager.notify_command_error(
-                    command,
-                    "Must provide client_uid, hostname, or ip_address",
+                    command, "Must provide client_uid"
                 )
                 return
 
             updated = await self._server.set_client_layout(
-                placements=placements,
-                uid=client_uid,
-                hostname=hostname,
-                ip_address=ip_address,
+                uid=client_uid, placements=placements
             )
 
             await self._notification_manager.notify_command_success(
@@ -2438,6 +2359,7 @@ class Daemon:
             for client in clients:
                 clients_data.append(
                     {
+                        "uid": client.uid,
                         "net_id": client.get_net_id(),
                         "hostname": client.host_name,
                         "ip_addresses": list(client.ip_addresses),

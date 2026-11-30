@@ -448,102 +448,38 @@ class Server:
     def is_cert_sharing_active(self) -> bool:
         return self._cert_sharing is not None and self._cert_sharing.is_sharing_active()
 
-    async def add_client(
-        self,
-        ip_addresses: Optional[list[str] | str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        auto_save: bool = True,
-    ) -> ClientObj:
-        """Add a client to the authorized list.
+    async def remove_client(self, uid: str, auto_save: bool = True) -> bool:
+        """Remove a client: its pinned certificate and its configuration."""
+        client = self.config.get_client(uid=uid)
+        if client is None:
+            return False
+        self._trust.remove(uid)
+        if self.connection_handler is not None:
+            self.connection_handler.reload_trust()
+            if self._running:
+                await self.connection_handler.force_disconnect_client(client)
+        self.config.remove_client(client=client)
+        # Drop the per-uid lock so it doesn't grow unbounded across
+        # add/remove cycles. Safe: no other coroutine should hold a
+        # reference to this lock after remove.
+        self._client_locks.pop(uid, None)
 
-        ``screen_position`` is optional; ``None`` leaves the client
-        unplaced (admin positions its monitors via the Layout Editor).
-        Legacy values are stored verbatim and feed the synthesis shim
-        in :meth:`ClientObj.get_effective_placements`.
-        """
-        try:
-            client = self.config.add_client(
-                ip_addresses=ip_addresses,
-                hostname=hostname,
-                screen_position=screen_position,
-            )
+        if auto_save:
+            await self.save_config()
 
-            if auto_save:
-                await self.save_config()
-
-            placement_hint = (
-                f"at position {screen_position}" if screen_position else "(unplaced)"
-            )
-            self._logger.info(
-                f"Added client {ip_addresses if ip_addresses else hostname} "
-                f"{placement_hint}"
-            )
-            return client
-        except ValueError as ve:
-            self._logger.error("Error adding client", error=str(ve))
-            raise
-
-    async def remove_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-        auto_save: bool = True,
-    ) -> bool:
-        """Remove a client from the authorized list."""
-        client = self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=screen_position,
-        )
-        if client:
-            # Both records go: the pinned certificate and the configuration.
-            if client.uid:
-                self._trust.remove(client.uid)
-            if self.connection_handler is not None:
-                self.connection_handler.reload_trust()
-                if self._running:
-                    await self.connection_handler.force_disconnect_client(client)
-            self.config.remove_client(client=client)
-            # Drop the per-uid lock so it doesn't grow unbounded across
-            # add/remove cycles. Safe: no other coroutine should hold a
-            # reference to this lock after remove.
-            self._client_locks.pop(client.uid or "", None)
-
-            if auto_save:
-                await self.save_config()
-
-            net_id = uid or ip_address or hostname or screen_position
-            self._logger.info("Removed client", net_id=net_id)
-            return True
-        return False
+        self._logger.info("Removed client", uid=uid)
+        return True
 
     def get_clients(self) -> list[ClientObj]:
         return self.config.get_clients()
 
-    def get_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-    ) -> Optional[ClientObj]:
-        return self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=screen_position,
-        )
+    def get_client(self, uid: str) -> Optional[ClientObj]:
+        return self.config.get_client(uid=uid)
 
     async def set_client_layout(
         self,
+        uid: str,
         placements: list[dict],
-        uid: Optional[str] = None,
-        hostname: Optional[str] = None,
-        ip_address: Optional[str] = None,
         auto_save: bool = True,
     ) -> ClientObj:
         """Replace the multi-monitor placements of one client.
@@ -553,15 +489,9 @@ class Server:
         success, persists and hot-reloads the mouse listener's routing
         cache via CLIENT_LAYOUT_UPDATED.
         """
-        client = self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-        )
+        client = self.config.get_client(uid=uid)
         if not client:
-            raise ValueError(
-                f"Client [uid={uid}, ip={ip_address}, host={hostname}] not found"
-            )
+            raise ValueError(f"Client {uid} not found")
 
         async with self._lock_for(client.uid):
             return await self._set_client_layout_locked(client, placements, auto_save)
@@ -905,44 +835,25 @@ class Server:
 
     async def edit_client(
         self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        old_screen_position: Optional[str] = None,
-        new_screen_position: Optional[str] = None,
-        new_ip_addresses: Optional[list[str] | str] = None,
-        uid: Optional[str] = None,
+        uid: str,
+        new_screen_position: str,
         auto_save: bool = True,
     ) -> ClientObj:
-        """Edit a client's properties."""
-        client = self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=old_screen_position,
-        )
+        """Change the legacy screen position of a client."""
+        client = self.config.get_client(uid=uid)
         if not client:
-            raise ValueError(f"Client [IP {ip_address}, Host {hostname}] not found")
+            raise ValueError(f"Client {uid} not found")
 
         if client.is_connected:
             raise RuntimeError("Cannot edit a connected client's properties")
 
-        if new_screen_position:
-            client.screen_position = new_screen_position
-
-        if new_ip_addresses is not None:
-            if isinstance(new_ip_addresses, str):
-                new_ip_addresses = [new_ip_addresses]
-            client.ip_addresses = new_ip_addresses
-
+        client.screen_position = new_screen_position
         self.clients_manager.update_client(client)
 
         if auto_save:
             await self.save_config()
 
-        net_id = ip_address or hostname
-        self._logger.info(
-            f"Edited client {net_id}: screen_position={new_screen_position}"
-        )
+        self._logger.info("Edited client", uid=uid, screen_position=new_screen_position)
         return client
 
     async def clear_clients(self, auto_save: bool = True) -> None:

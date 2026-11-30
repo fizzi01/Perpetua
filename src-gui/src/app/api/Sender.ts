@@ -31,15 +31,8 @@ export function stopServer(): Promise<void> {
     return invoke(getType(CommandType, CommandType.StopServer));
 }
 
-export function addClient(hostname: string, ip_addresses: string[]): Promise<void> {
-    return invoke(getType(CommandType, CommandType.AddClient), {
-        hostname,
-        ipAddresses: ip_addresses,
-    });
-}
-
-export function removeClient(client_uid: string, hostname: string, ip_address: string): Promise<void> {
-    return invoke(getType(CommandType, CommandType.RemoveClient), {clientUid: client_uid, hostname, ipAddress: ip_address});
+export function removeClient(client_uid: string): Promise<void> {
+    return invoke(getType(CommandType, CommandType.RemoveClient), {clientUid: client_uid});
 }
 
 export function approveClient(client_uid: string): Promise<void> {
@@ -52,16 +45,13 @@ export function denyClient(client_uid: string): Promise<void> {
     return invoke(getType(CommandType, CommandType.DenyClient), {clientUid: client_uid});
 }
 
-/** Persist a client's workspace placements. UID is preferred; hostname/IP fallbacks for unpaired clients. */
+/** Persist a client's workspace placements. */
 export function setClientLayout(
-    clientUid: string | undefined,
+    clientUid: string,
     placements: MonitorPlacement[],
-    extra: {hostname?: string; ipAddress?: string} = {},
 ): Promise<void> {
     return invoke(getType(CommandType, CommandType.SetClientLayout), {
         clientUid,
-        hostname: extra.hostname,
-        ipAddress: extra.ipAddress,
         // Snake-case keys match the daemon's expected dict shape.
         placements: placements.map((p) => ({
             client_monitor_id: p.client_monitor_id,

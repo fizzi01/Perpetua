@@ -163,31 +163,6 @@ export function useClientManagement() {
         });
     }, [findExistingClient, createClient]);
 
-    /** Add a client manually (for authorization); lands unplaced until the Layout Editor positions it. */
-    const addClient = useCallback((hostname: string, ips: string[]) => {
-        const newClient: Client = {
-            id: ips[0] || hostname,
-            name: hostname,
-            ips: ips,
-            status: 'offline' as const,
-        };
-
-        setClients(prev => {
-            // Check if it doesn't already exist
-            const exists = prev.some(c =>
-                (ips.length > 0 && c.ips && ips.some(ip => c.ips!.includes(ip))) ||
-                (hostname && c.name === hostname)
-            );
-
-            if (exists) {
-                console.warn(`[ClientManagement] Client already exists:`, hostname || ips[0]);
-                return prev;
-            }
-
-            return [...prev, newClient];
-        });
-    }, []);
-
     /**
      * Remove a client
      */
@@ -215,7 +190,6 @@ export function useClientManagement() {
         clients,
         connectedCount,
         updateClientStatus,
-        addClient,
         removeClient,
         disconnectAll,
         reset,

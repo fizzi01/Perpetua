@@ -28,6 +28,7 @@ import os
 import pytest
 
 from config import ApplicationConfig, ServerConfig, ClientConfig, ServerInfo
+from model.client import ClientObj
 
 _encoder = msgspec.json.Encoder()
 _decoder = msgspec.json.Decoder()
@@ -177,36 +178,16 @@ class TestServerConfigSSL:
 class TestServerConfigClientManagement:
     """Test ServerConfig client management."""
 
-    def test_add_and_remove_client(self, server_config):
-        """Test adding and removing clients."""
+    def test_add_get_and_remove_by_uid(self, server_config):
         client = server_config.add_client(
-            ip_addresses="192.168.1.100", hostname="test-client", screen_position="top"
+            ClientObj(uid="A", ip_addresses="192.168.1.100", hostname="test-client")
         )
-        assert len(server_config.get_clients()) == 1
+        assert server_config.get_client(uid="A") is client
+        server_config.remove_client(client)
+        assert server_config.get_clients() == []
 
-        result = server_config.remove_client(client=client)
-        assert result is True
-        assert len(server_config.get_clients()) == 0
-
-    def test_get_client_by_ip(self, server_config):
-        """Test getting a client by IP address."""
-        server_config.add_client(
-            ip_addresses="192.168.1.100", hostname="test-client", screen_position="top"
-        )
-
-        client = server_config.get_client(ip_address="192.168.1.100")
-        assert client is not None
-        assert client.ip_address == "192.168.1.100"
-
-    def test_get_client_not_found(self, server_config):
-        """Test getting a non-existent client returns None."""
-        client = server_config.get_client(ip_address="192.168.1.999")
-        assert client is None
-
-    def test_remove_non_existent_client(self, server_config):
-        """Test removing a non-existent client returns False."""
-        result = server_config.remove_client(ip_address="192.168.1.999")
-        assert result is False
+    def test_unknown_uid_is_not_found(self, server_config):
+        assert server_config.get_client(uid="missing") is None
 
 
 # ============================================================================
