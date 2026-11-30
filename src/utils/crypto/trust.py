@@ -89,6 +89,10 @@ class TrustStore:
     def contains(self, device_id: str) -> bool:
         return is_device_id(device_id) and self._pem_path(device_id).exists()
 
+    def cert_path(self, device_id: str) -> Optional[Path]:
+        """Path of a pinned certificate, or None when the device is not paired."""
+        return self._pem_path(device_id) if self.contains(device_id) else None
+
     def get(self, device_id: str) -> Optional[PeerInfo]:
         if not self.contains(device_id):
             return None

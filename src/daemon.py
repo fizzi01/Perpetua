@@ -1166,9 +1166,7 @@ class Daemon:
         lines = []
         try:
             while d_len - offset >= Daemon.FRAME_OVERHEAD:
-                msg_length = int.from_bytes(
-                    data[offset : offset + 4], byteorder="big"
-                )
+                msg_length = int.from_bytes(data[offset : offset + 4], byteorder="big")
                 if msg_length > Daemon.MAX_FRAME_BYTES:
                     raise ValueError(
                         f"Frame of {msg_length} bytes exceeds the "
@@ -2660,9 +2658,7 @@ class Daemon:
                 )
                 return
 
-            # This is the admin picking a server, so a genuine switch may drop
-            # the old server's trust material.
-            chosen = await self._client.choose_server(uid, user_initiated=True)
+            chosen = await self._client.choose_server(uid)
             if not chosen:
                 # Previously this reported success even when the uid matched
                 # nothing and no config was written.

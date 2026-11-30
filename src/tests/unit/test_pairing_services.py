@@ -1,0 +1,115 @@
+#  Perpetua - open-source and cross-platform KVM software.
+#  Copyright (c) 2026 Federico Izzi.
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
+"""Pairing through the services: the client pins the server, and the running
+server trusts the client without a restart."""
+
+import asyncio
+import ssl
+
+import pytest
+
+from config import ApplicationConfig, ClientConfig, ServerConfig
+from model.client import ClientsManager
+from network.connection.server import ConnectionHandler
+from service.client import Client
+from service.server import Server
+from utils.crypto.tls import build_context
+
+
+def _app_config(path):
+    config = ApplicationConfig()
+    config.set_save_path(str(path))
+    return config
+
+
+@pytest.fixture
+async def services(tmp_path):
+    server_app, client_app = _app_config(tmp_path / "s"), _app_config(tmp_path / "c")
+    server = Server(
+        app_config=server_app,
+        server_config=ServerConfig(server_app),
+        auto_load_config=False,
+    )
+    client = Client(
+        app_config=client_app,
+        client_config=ClientConfig(client_app),
+        auto_load_config=False,
+    )
+    assert await server.start_pairing_service(host="127.0.0.1", port=0)
+    yield server, client
+    await server.stop_cert_sharing()
+
+
+async def pair(server, client):
+    otp, _ = await server._cert_sharing.ensure_active_otp()
+    return await client.receive_certificate(
+        otp, server_host="127.0.0.1", server_port=server.get_pairing_actual_port()
+    )
+
+
+async def first_byte(port, client):
+    """What the server sends after TLS, or b"" when it refuses the client."""
+    context = build_context(ssl.Purpose.SERVER_AUTH, client._identity, client._trust)
+    try:
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", port, ssl=context, server_hostname="server"
+        )
+    except (OSError, ssl.SSLError):
+        return b""
+    try:
+        return await asyncio.wait_for(reader.read(1), 3)
+    except (OSError, ssl.SSLError):
+        return b""
+    finally:
+        writer.close()
+
+
+async def test_client_pins_the_server_and_uses_its_device_id(services):
+    server, client = services
+    client.config.ssl_enabled = False
+    assert client._needs_pairing() is False
+    client.config.ssl_enabled = True
+    assert client._needs_pairing() is True
+
+    assert await pair(server, client) is True
+    assert client.config.get_server_uid() == server._identity.device_id
+    assert client.has_certificate() and not client._needs_pairing()
+    assert client.config.get_uid() == client._identity.device_id
+    assert server._trust.device_ids() == [client._identity.device_id]
+
+
+async def test_running_server_trusts_a_new_pairing(services):
+    server, client = services
+    handler = ConnectionHandler(
+        host="127.0.0.1",
+        port=0,
+        allowlist=ClientsManager(),
+        identity=server._identity,
+        trust=server._trust,
+        ssl_enabled=True,
+    )
+    assert await handler.start()
+    server.connection_handler = handler
+    try:
+        port = handler._listener.port
+        assert await first_byte(port, client) == b""
+        assert await pair(server, client) is True
+        assert await first_byte(port, client) != b""
+    finally:
+        server.connection_handler = None
+        await handler.stop()

@@ -71,10 +71,9 @@ from input.mouse import ServerMouseListener, ServerMouseController
 from input.keyboard import ServerKeyboardListener
 from input.clipboard import ClipboardListener, ClipboardController
 
-from utils import BackgroundTasks, UIDGenerator
+from utils import BackgroundTasks
 from utils.metrics import PerformanceMonitor
 from utils.net import list_local_interfaces_async
-from utils.crypto import CertificateManager
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import CertificateSharing
 from utils.crypto.trust import TrustStore
@@ -128,16 +127,9 @@ class Server:
 
         self._load_authorized_clients()
 
-        self._cert_manager = CertificateManager(
-            cert_dir=self.app_config.get_certificate_path()
-        )
         self._identity = DeviceIdentity(self.app_config.get_certificate_path())
         self._trust = TrustStore(self.app_config.get_certificate_path())
         self._cert_sharing: Optional[CertificateSharing] = None
-        # UIDs already handed out at pairing but not yet in the allowlist (the
-        # client is added at connection-approval time). Guards uniqueness across
-        # concurrent pairings.
-        self._issued_uids: set[str] = set()
 
         # Interface enumeration taken once per start / advertise refresh and
         # shared between the certificate SAN and the mDNS record, so the two
@@ -276,33 +268,27 @@ class Server:
         self.config.disable_ssl()
         self._logger.info("SSL disabled for server connections")
 
-    def _generate_unique_client_uid(self) -> str:
-        """Mint a client UID not used by any authorized or just-issued client.
+    def _ensure_identity(self) -> bool:
+        """Create the device identity if needed. False when it cannot be stored."""
+        try:
+            self._identity.ensure()
+        except OSError as e:
+            self._logger.error("Cannot set up the device identity", error=str(e))
+            return False
+        return True
 
-        The client never chooses its own UID: the server assigns it here at
-        pairing time so an attacker cannot obtain a certificate bound to another
-        client's identity.
-        """
-        while True:
-            uid = UIDGenerator.generate_uid(self.config.uid or "server")
-            if uid in self._issued_uids:
-                continue
-            if self.clients_manager.get_client(uid=uid) is not None:
-                continue
-            return uid
-
-    def _sign_client_csr_assigning(self, csr_pem: bytes) -> Optional[bytes]:
-        """CSR-signer wired into the pairing flow.
-
-        Ignores the CN requested in the CSR and stamps a fresh, server-assigned
-        UID into the issued certificate. Returns the signed cert PEM, or None.
-        """
-        uid = self._generate_unique_client_uid()
-        cert = self._cert_manager.sign_client_csr(csr_pem, uid=uid)
-        if cert is not None:
-            self._issued_uids.add(uid)
-            self._logger.info("Issued client certificate", assigned_uid=uid)
-        return cert
+    def _new_pairing_listener(
+        self, host: str, port: int, timeout: int
+    ) -> CertificateSharing:
+        return CertificateSharing(
+            self._identity,
+            self._trust,
+            host=host,
+            port=port,
+            timeout=timeout,
+            pairing_request_callback=self._on_pairing_requested,
+            paired_callback=self._on_device_paired,
+        )
 
     async def start_pairing_service(
         self,
@@ -312,14 +298,10 @@ class Server:
         """Start the always-on pairing/cert-sharing listener.
 
         While running, clients can send ``REQUEST_PAIRING`` (server
-        auto-generates an OTP shown on the admin GUI) and
-        ``GET_CERTIFICATE`` (download the encrypted CA bundle once an
-        OTP is active). Idempotent.
+        auto-generates an OTP shown on the admin GUI) and ``PAIR_DEVICE``
+        (prove the OTP and exchange device certificates). Idempotent.
         """
-        if not self._cert_manager.certificates_exist():
-            self._logger.warning(
-                "No certificates available, skipping pairing service start"
-            )
+        if not self._ensure_identity():
             return False
 
         if self._cert_sharing and self._cert_sharing.is_sharing_active():
@@ -327,23 +309,11 @@ class Server:
             self._cert_sharing.set_pairing_request_callback(self._on_pairing_requested)
             return True
 
-        cert_data = self._cert_manager.load_ca_data()
-        if not cert_data:
-            self._logger.error("Failed to load CA certificate data")
-            return False
-
         bind_host = host if host is not None else "0.0.0.0"
         # Pairing port precedence: explicit arg, config override, legacy
         # "port - 2" convention. Centralised so server.py and mDNS agree.
         bind_port = port if port is not None else self.config.get_pairing_port()
-        self._cert_sharing = CertificateSharing(
-            cert_data=cert_data,
-            host=bind_host,
-            port=bind_port,
-            timeout=30,
-            pairing_request_callback=self._on_pairing_requested,
-            csr_signer=self._sign_client_csr_assigning,
-        )
+        self._cert_sharing = self._new_pairing_listener(bind_host, bind_port, 30)
 
         ok = await self._cert_sharing.start_service()
         if not ok:
@@ -395,6 +365,12 @@ class Server:
                 OtpGeneratedEvent(otp=otp, timeout=timeout_val)
             )
 
+    async def _on_device_paired(self, device_id: str, peer_ip: str) -> None:
+        """A client was pinned: the running listener must trust it now."""
+        self._logger.info("Client paired", device_id=device_id, peer_ip=peer_ip)
+        if self.connection_handler is not None:
+            self.connection_handler.reload_trust()
+
     async def _on_client_rejected(
         self,
         peer_ip: str,
@@ -429,8 +405,7 @@ class Server:
         If the always-on pairing service is running, refreshes the OTP
         in place. Otherwise falls back to the legacy one-shot flow.
         """
-        if not self._cert_manager.certificates_exist():
-            self._logger.error("No certificates available to share")
+        if not self._ensure_identity():
             return False, None
 
         bind_port = port if port is not None else self.config.get_pairing_port()
@@ -446,20 +421,7 @@ class Server:
             return False, None
 
         try:
-            cert_data = self._cert_manager.load_ca_data()
-
-            if not cert_data:
-                self._logger.error("Failed to load CA certificate data")
-                return False, None
-
-            self._cert_sharing = CertificateSharing(
-                cert_data=cert_data,
-                host=host,
-                port=bind_port,
-                timeout=timeout,
-                pairing_request_callback=self._on_pairing_requested,
-                csr_signer=self._sign_client_csr_assigning,
-            )
+            self._cert_sharing = self._new_pairing_listener(host, bind_port, timeout)
 
             success, otp = await self._cert_sharing.start_sharing()
 
@@ -1309,13 +1271,16 @@ class Server:
                 host=self.config.host,
             )
 
-        if self.config.ssl_enabled:
-            try:
-                self._identity.ensure()
-            except OSError as e:
-                error_msg = f"Cannot set up the device identity: {e}"
-                self._logger.error(error_msg)
-                raise ServerStartError(error_msg, reason="ssl_setup_failed") from e
+        try:
+            self._identity.ensure()
+        except OSError as e:
+            error_msg = f"Cannot set up the device identity: {e}"
+            self._logger.error(error_msg)
+            raise ServerStartError(error_msg, reason="ssl_setup_failed") from e
+        # The server uid is its device id: what clients pin and find on mDNS.
+        if self.config.uid != self._identity.device_id:
+            self.config.uid = self._identity.device_id
+            await self.save_config()
 
         try:
             await self._initialize_streams()
@@ -1393,13 +1358,6 @@ class Server:
                 name="mdns_register_service",
             )
             await service_task
-            if self.config.uid is None:
-                self.config.uid = self._mdns_service.get_uid()
-                await self.save_config()
-            # Backfill the handshake-ack UID: first-run servers build
-            # the connection handler before mDNS assigns one.
-            if self.connection_handler is not None:
-                self.connection_handler.set_server_uid(self.config.uid)
         except RuntimeError as re:
             self._logger.warning("Failed to start mDNS service", error=str(re))
             # TODO: Should we stop on fail? mDNS is not critical

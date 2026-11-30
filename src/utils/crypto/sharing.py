@@ -21,60 +21,146 @@ Secure certificate sharing system with OTP-derived AES-GCM encryption
 #
 
 import asyncio
-import secrets
-import time
 import hmac
-import base64
-import json
+import os
+import secrets
+import struct
+import time
 from typing import Optional, Tuple, Callable, Awaitable, Dict
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from utils.crypto import cpace
+from utils.crypto.identity import DeviceIdentity
+from utils.crypto.trust import ROLE_CLIENT, ROLE_SERVER, TrustStore
 from utils.logging import Logger, get_logger
 
 OTP_LENGTH = 6
 
-# Wire protocol tags used over the plaintext pairing/cert channel.
+# Request lines on the plaintext pairing channel.
 REQ_REQUEST_PAIRING = "REQUEST_PAIRING"
-REQ_GET_CERTIFICATE = "GET_CERTIFICATE"
+REQ_PAIR_DEVICE = "PAIR_DEVICE"
 RESP_OK = "OK"
-RESP_TOKEN = "TOKEN"
 RESP_ERROR = "ERROR"
 ERR_NO_ACTIVE_OTP = "NO_ACTIVE_OTP"
 ERR_OTP_EXPIRED = "OTP_EXPIRED"
 ERR_RATE_LIMITED = "RATE_LIMITED"
 ERR_UNKNOWN_REQUEST = "UNKNOWN_REQUEST"
-# The client supplied a wrong OTP on GET_CERTIFICATE (or none at all).
+# The client proved a wrong OTP.
 ERR_INVALID_OTP = "INVALID_OTP"
 # Too many wrong-OTP attempts: the active OTP has been invalidated.
 ERR_TOO_MANY_ATTEMPTS = "TOO_MANY_ATTEMPTS"
-# The client CSR was malformed or its signature did not verify.
-ERR_CSR_INVALID = "CSR_INVALID"
-# The server failed to sign the CSR (e.g. no signer wired, CA read error).
-ERR_SIGNING_FAILED = "SIGNING_FAILED"
+# Malformed message or invalid point.
+ERR_PROTOCOL = "PROTOCOL"
+# The peer certificate could not be pinned.
+ERR_PAIRING_FAILED = "PAIRING_FAILED"
+# The server did not prove the OTP: it is not the one shown to the user.
+ERR_SERVER_NOT_VERIFIED = "SERVER_NOT_VERIFIED"
 # Returned when a pairing_request_callback raises (e.g. GUI not reachable).
 # The fresh OTP generated for the request is invalidated server-side so it
 # cannot be guessed in the 6-digit window.
 ERR_CALLBACK_FAILED = "CALLBACK_FAILED"
 
-# Header names on the GET_CERTIFICATE request.
-HDR_OTP = "OTP"
-HDR_CSR_LENGTH = "CSR-LENGTH"
+HDR_HOSTNAME = "HOSTNAME"
 
 # Read at most this many bytes before the first newline on a pre-auth connection,
 # to avoid a hostile client tying up resources with a never-ending header.
 _MAX_HEADER_BYTES = 1024
-# Cap the CSR body a client may send (a 2048-bit RSA CSR PEM is ~1KB).
-_MAX_CSR_BYTES = 8192
-# Wrong-OTP attempts allowed on GET_CERTIFICATE before the OTP is burned, so a
-# leaked ciphertext can't be paired with an online brute force of the 6 digits.
+# Wrong-OTP attempts allowed before the OTP is burned. Each attempt is one
+# online guess: the PAKE gives no offline test.
 MAX_OTP_ATTEMPTS = 5
 # Default per-IP cooldown between pairing requests (seconds).
 DEFAULT_PAIRING_COOLDOWN = 5.0
 # Default number of adjacent ports to try if the preferred one is occupied.
 # Set to 0 to disable fallback and fail fast.
 DEFAULT_PORT_FALLBACK_RANGE = 10
+
+# Pairing v2: CPace-X25519-SHA512 on the OTP, then each side sends its
+# certificate encrypted under the session key. Frames are a 4-byte big-endian
+# length and a payload; the server prefixes each reply with a status byte.
+PAIR_CHANNEL_ID = b"perpetua-pair-v2"
+_AD_CLIENT = b"client"
+_AD_SERVER = b"server"
+_CLIENT_CERT_LABEL = b"client-cert|"
+_SERVER_CERT_LABEL = b"server-cert|"
+_SID_BYTES = 16
+_NONCE_BYTES = 12
+_TAG_BYTES = 64
+_MAX_FRAME_BYTES = 16384
+_STATUS_OK = b"\x00"
+_STATUS_ERROR = b"\x01"
+# Upper bound for each read on the pairing channel.
+_READ_TIMEOUT = 5.0
+
+
+class PairingRefused(Exception):
+    """The server answered with an error code."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+class _PairingSession:
+    """Keys shared by both sides after the CPace exchange."""
+
+    def __init__(self, sid: bytes, k: bytes, ya: bytes, yb: bytes):
+        self._sid = sid
+        self._transcript = cpace.transcript_ir(ya, _AD_CLIENT, yb, _AD_SERVER)
+        self._isk = cpace.session_key(sid, k, self._transcript)
+        key = HKDF(hashes.SHA256(), 32, None, PAIR_CHANNEL_ID + b"|enc").derive(
+            self._isk
+        )
+        self._aead = AESGCM(key)
+
+    def tag(self, y: bytes, ad: bytes) -> bytes:
+        return cpace.confirmation_tag(self._isk, self._sid, y, ad)
+
+    def seal(self, data: bytes, label: bytes) -> bytes:
+        # The transcript in the AAD binds the certificate to this run.
+        nonce = os.urandom(_NONCE_BYTES)
+        return nonce + self._aead.encrypt(nonce, data, label + self._transcript)
+
+    def open(self, sealed: bytes, label: bytes) -> bytes:
+        nonce, data = sealed[:_NONCE_BYTES], sealed[_NONCE_BYTES:]
+        return self._aead.decrypt(nonce, data, label + self._transcript)
+
+
+def _ephemeral(otp: str, sid: bytes) -> Tuple[bytes, bytes]:
+    """Return (scalar, public share) for one run."""
+    generator = cpace.calculate_generator(otp.encode(), PAIR_CHANNEL_ID, sid)
+    scalar = cpace.sample_scalar()
+    return scalar, cpace.scalar_mult(scalar, generator)
+
+
+async def _write_frame(writer: asyncio.StreamWriter, payload: bytes) -> None:
+    writer.write(struct.pack("!I", len(payload)) + payload)
+    await writer.drain()
+
+
+async def _read_frame(reader: asyncio.StreamReader) -> bytes:
+    header = await asyncio.wait_for(reader.readexactly(4), _READ_TIMEOUT)
+    (size,) = struct.unpack("!I", header)
+    if size > _MAX_FRAME_BYTES:
+        raise ValueError("pairing frame too large")
+    return await asyncio.wait_for(reader.readexactly(size), _READ_TIMEOUT)
+
+
+async def _reply(writer: asyncio.StreamWriter, payload: bytes) -> None:
+    await _write_frame(writer, _STATUS_OK + payload)
+
+
+async def _read_reply(reader: asyncio.StreamReader) -> bytes:
+    frame = await _read_frame(reader)
+    status, payload = frame[:1], frame[1:]
+    if status == _STATUS_ERROR:
+        raise PairingRefused(payload.decode("ascii", errors="replace"))
+    if status != _STATUS_OK:
+        raise ValueError("unknown pairing status")
+    return payload
 
 
 # Error class
@@ -92,30 +178,32 @@ class CertificateReceiveError(Exception):
 
 class CertificateSharing:
     """
-    Manages secure certificate sharing using OTP and JWT.
+    Server side of device pairing.
 
-    Opens a temporary server that accepts connections for certificate distribution.
-    Uses OTP (One-Time Password) to encrypt JWT containing the certificate.
+    Runs a plaintext listener where clients ask for an OTP and then prove it
+    with CPace. On success both sides pin each other's device certificate.
     """
 
     def __init__(
         self,
-        cert_data: bytes,
+        identity: DeviceIdentity,
+        trust: TrustStore,
         host: str = "0.0.0.0",
         port: int = 5556,
         timeout: int = 10,
         pairing_request_callback: Optional[
             Callable[[Dict[str, str]], Awaitable[None]]
         ] = None,
-        csr_signer: Optional[Callable[[bytes], Optional[bytes]]] = None,
+        paired_callback: Optional[Callable[[str, str], Awaitable[None]]] = None,
         pairing_cooldown: float = DEFAULT_PAIRING_COOLDOWN,
         port_fallback_range: int = DEFAULT_PORT_FALLBACK_RANGE,
     ):
         """
-        Initialize certificate sharing manager.
+        Initialize the pairing listener.
 
         Args:
-            cert_data: Certificate data to share
+            identity: This device's identity, sent to paired clients
+            trust: Store where paired clients are pinned
             host: Host address for temporary server
             port: Port for temporary server
             timeout: Default OTP validity window in seconds (default: 10)
@@ -124,6 +212,8 @@ class CertificateSharing:
                 ``peer_ip``, ``peer_port``, ``hostname`` (best-effort, may be
                 empty), ``otp`` and ``timeout``. The callback is awaited before
                 replying to the client.
+            paired_callback: Optional async callback awaited after a client is
+                pinned, with its device id and IP.
             pairing_cooldown: Per-IP minimum seconds between pairing requests.
                 Set to 0 to disable rate-limiting.
             port_fallback_range: How many adjacent ports to try if the
@@ -131,7 +221,8 @@ class CertificateSharing:
                 fast. The actually bound port is exposed via
                 :meth:`get_actual_port`.
         """
-        self._cert_data = cert_data
+        self._identity = identity
+        self._trust = trust
         self._host = host
         self._port = port
         self._actual_port: Optional[int] = None
@@ -140,12 +231,8 @@ class CertificateSharing:
 
         self._otp: Optional[str] = None
         self._otp_expiry: Optional[float] = None
-        # Wrong-OTP attempts against the current OTP on GET_CERTIFICATE.
+        # Wrong-OTP attempts against the current OTP.
         self._otp_attempts = 0
-        # Signs a client CSR into a CA-signed leaf cert. Wired by the server
-        # service (which owns the CertificateManager). Takes the CSR PEM and
-        # returns the signed client cert PEM, or None on failure.
-        self._csr_signer = csr_signer
         self._server: Optional[asyncio.Server] = None
         self._running = False
         self._shared = False
@@ -156,6 +243,7 @@ class CertificateSharing:
         self._auto_shutdown_task: Optional[asyncio.Task] = None
 
         self._pairing_request_callback = pairing_request_callback
+        self._paired_callback = paired_callback
         self._pairing_cooldown = max(0.0, pairing_cooldown)
         self._last_request_at: Dict[str, float] = {}
 
@@ -167,16 +255,6 @@ class CertificateSharing:
     ) -> None:
         """Update the pairing request callback. Safe to call at any time."""
         self._pairing_request_callback = callback
-
-    def set_csr_signer(
-        self, signer: Optional[Callable[[bytes], Optional[bytes]]]
-    ) -> None:
-        """Set the CSR-signing callback (server side). Safe to call any time."""
-        self._csr_signer = signer
-
-    def update_cert_data(self, cert_data: bytes) -> None:
-        """Replace the certificate payload (used when certs are regenerated)."""
-        self._cert_data = cert_data
 
     def get_actual_port(self) -> Optional[int]:
         """Return the port the listener actually bound (post-fallback)."""
@@ -202,7 +280,7 @@ class CertificateSharing:
                         f"using fallback port {candidate}",
                         Logger.WARNING,
                     )
-                self._actual_port = candidate
+                self._actual_port = server.sockets[0].getsockname()[1]
                 return server
             except OSError as e:
                 # errno 48 on macOS, 98 on Linux, 10048 on Windows
@@ -236,156 +314,10 @@ class CertificateSharing:
         """Generate a secure OTP_LENGHT-digit OTP"""
         return "".join([str(secrets.randbelow(10)) for _ in range(OTP_LENGTH)])
 
-    @staticmethod
-    def _derive_key_from_otp(otp: str, salt: bytes) -> bytes:
-        """
-        Derive AES-256 key from OTP using PBKDF2.
-
-        Args:
-            otp: One-time password
-            salt: Random salt for key derivation
-
-        Returns:
-            32-byte key suitable for AES-256
-        """
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=600000,
-        )
-        return kdf.derive(otp.encode("utf-8"))
-
-    @staticmethod
-    async def _derive_key_from_otp_async(otp: str, salt: bytes) -> bytes:
-        # PBKDF2 is CPU-bound, keep it off the event loop.
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, CertificateSharing._derive_key_from_otp, otp, salt
-        )
-
-    @staticmethod
-    def encrypt_data(data: bytes, otp: str) -> Tuple[bytes, bytes, bytes]:
-        """
-        Encrypt data using AES-GCM with key derived from OTP.
-
-        Args:
-            data: Data to encrypt
-            otp: One-time password used to derive encryption key
-
-        Returns:
-            Tuple of (encrypted_data, nonce, salt)
-        """
-        # Generate random salt and nonce
-        salt = secrets.token_bytes(16)
-        nonce = secrets.token_bytes(12)  # GCM standard nonce size
-
-        # Derive key from OTP
-        key = CertificateSharing._derive_key_from_otp(otp, salt)
-
-        # Encrypt data
-        aesgcm = AESGCM(key)
-        encrypted_data = aesgcm.encrypt(nonce, data, None)
-
-        return encrypted_data, nonce, salt
-
-    @staticmethod
-    async def encrypt_data_async(data: bytes, otp: str) -> Tuple[bytes, bytes, bytes]:
-        salt = secrets.token_bytes(16)
-        nonce = secrets.token_bytes(12)
-        key = await CertificateSharing._derive_key_from_otp_async(otp, salt)
-        aesgcm = AESGCM(key)
-        encrypted_data = aesgcm.encrypt(nonce, data, None)
-        return encrypted_data, nonce, salt
-
-    @staticmethod
-    def decrypt_data(
-        encrypted_data: bytes, nonce: bytes, salt: bytes, otp: str
-    ) -> bytes:
-        """
-        Decrypt data using AES-GCM with key derived from OTP.
-
-        Args:
-            encrypted_data: Encrypted data
-            nonce: Nonce used for encryption
-            salt: Salt used for key derivation
-            otp: One-time password used to derive decryption key
-
-        Returns:
-            Decrypted data
-        """
-        # Derive key from OTP
-        key = CertificateSharing._derive_key_from_otp(otp, salt)
-
-        # Decrypt data
-        aesgcm = AESGCM(key)
-        return aesgcm.decrypt(nonce, encrypted_data, None)
-
-    @staticmethod
-    async def decrypt_data_async(
-        encrypted_data: bytes, nonce: bytes, salt: bytes, otp: str
-    ) -> bytes:
-        key = await CertificateSharing._derive_key_from_otp_async(otp, salt)
-        aesgcm = AESGCM(key)
-        return aesgcm.decrypt(nonce, encrypted_data, None)
-
-    async def _create_envelope(
-        self, otp: str, client_cert: Optional[bytes] = None
-    ) -> str:
-        """
-        Build the encrypted certificate envelope delivered to the client.
-
-        The payload is protected by AES-256-GCM (authenticated encryption): the
-        GCM tag provides integrity and authenticity, so no separate signature is
-        used. Deliberately NOT a JWT — a JWT signed with a fast hash of the OTP
-        would give an eavesdropper a millisecond offline oracle to brute-force
-        the OTP, defeating the PBKDF2 hardening.
-
-        Args:
-            otp: One-time password used to derive the AES key.
-            client_cert: Optional CA-signed client leaf cert (PEM) to deliver
-                alongside the CA. When present it is encrypted independently and
-                added under the ``encrypted_client_cert`` fields.
-
-        Returns:
-            base64(JSON) string carrying the AES-GCM ciphertext(s), nonce(s) and
-            salt(s).
-        """
-        # Encrypt certificate data (PBKDF2 runs in executor)
-        encrypted_data, nonce, salt = await self.encrypt_data_async(
-            self._cert_data, otp
-        )
-
-        # Encode binary data to base64 for JSON serialization
-        payload = {
-            "encrypted_cert": base64.b64encode(encrypted_data).decode("utf-8"),
-            "nonce": base64.b64encode(nonce).decode("utf-8"),
-            "salt": base64.b64encode(salt).decode("utf-8"),
-        }
-
-        if client_cert is not None:
-            enc_client, nonce_c, salt_c = await self.encrypt_data_async(
-                client_cert, otp
-            )
-            payload["encrypted_client_cert"] = base64.b64encode(enc_client).decode(
-                "utf-8"
-            )
-            payload["client_cert_nonce"] = base64.b64encode(nonce_c).decode("utf-8")
-            payload["client_cert_salt"] = base64.b64encode(salt_c).decode("utf-8")
-
-        raw = json.dumps(payload).encode("utf-8")
-        return base64.b64encode(raw).decode("utf-8")
-
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ):
-        """Dispatch one pre-auth connection on the pairing/cert-sharing port.
-
-        Routes to ``_handle_pairing_request`` or ``_handle_certificate_request``
-        based on the first line. Legacy clients that connect and read without
-        sending a request are treated as ``GET_CERTIFICATE`` so old one-shot
-        ``start_sharing()`` flows keep working.
-        """
+        """Dispatch one pre-auth connection on the pairing port."""
         addr = writer.get_extra_info("peername")
         peer_ip = addr[0] if addr else "unknown"
         peer_port = addr[1] if addr and len(addr) > 1 else 0
@@ -396,15 +328,17 @@ class CertificateSharing:
 
             if request_type == REQ_REQUEST_PAIRING:
                 await self._handle_pairing_request(writer, peer_ip, peer_port, headers)
-            elif request_type == REQ_GET_CERTIFICATE or request_type is None:
-                await self._handle_certificate_request(reader, writer, addr, headers)
-            else:
+            elif request_type == REQ_PAIR_DEVICE:
+                await self._handle_pair_device(reader, writer, addr, headers)
+            elif request_type is not None:
                 self._logger.log(
                     f"Unknown request '{request_type}' from {addr}", Logger.WARNING
                 )
                 writer.write(f"{RESP_ERROR}:{ERR_UNKNOWN_REQUEST}\n".encode("utf-8"))
                 await writer.drain()
 
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+            self._logger.info("Pairing client left early", address=addr)
         except Exception as e:
             self._logger.error("Error handling client", address=addr, error=str(e))
         finally:
@@ -421,19 +355,15 @@ class CertificateSharing:
         Read a request from a client connection.
 
         Returns a tuple of (request_type, headers). ``request_type`` is None
-        when the client closes the connection without sending anything (legacy
-        one-shot path).
+        when the client sends nothing usable.
         """
         try:
-            first = await asyncio.wait_for(
-                reader.readuntil(b"\n"), timeout=self._read_timeout()
-            )
-        except asyncio.IncompleteReadError:
-            return None, {}
-        except asyncio.TimeoutError:
-            # Old clients connect-and-read; preserve legacy behaviour.
-            return None, {}
-        except asyncio.LimitOverrunError:
+            first = await asyncio.wait_for(reader.readuntil(b"\n"), _READ_TIMEOUT)
+        except (
+            asyncio.IncompleteReadError,
+            asyncio.TimeoutError,
+            asyncio.LimitOverrunError,
+        ):
             return None, {}
 
         request_type = first.decode("utf-8", errors="replace").strip().upper()
@@ -446,9 +376,7 @@ class CertificateSharing:
         consumed = len(first)
         while True:
             try:
-                line = await asyncio.wait_for(
-                    reader.readuntil(b"\n"), timeout=self._read_timeout()
-                )
+                line = await asyncio.wait_for(reader.readuntil(b"\n"), _READ_TIMEOUT)
             except (asyncio.IncompleteReadError, asyncio.TimeoutError):
                 break
             consumed += len(line)
@@ -462,14 +390,6 @@ class CertificateSharing:
                 headers[key.strip().upper()] = value.strip()
 
         return request_type, headers
-
-    def _read_timeout(self) -> float:
-        """How long to wait for a request line before falling back to legacy.
-
-        Short enough that legacy connect-and-read clients aren't held up; long
-        enough that a real request from a slow network arrives.
-        """
-        return 1.0 if self._service_mode else 0.5
 
     async def _handle_pairing_request(
         self,
@@ -504,10 +424,10 @@ class CertificateSharing:
                 self._otp_expiry = time.time() + self._timeout
                 self._otp_attempts = 0
                 self._shared = False
-                self._logger.log(
-                    f"Generated OTP {self._otp}, valid {self._timeout}s) "
-                    f"on pairing request from {peer_ip}",
-                    Logger.INFO,
+                self._logger.info(
+                    "Generated OTP for pairing request",
+                    valid_seconds=self._timeout,
+                    peer_ip=peer_ip,
                 )
             otp = self._otp
             remaining = max(0, int((self._otp_expiry or 0) - time.time()))
@@ -518,7 +438,7 @@ class CertificateSharing:
                     {
                         "peer_ip": peer_ip,
                         "peer_port": str(peer_port),
-                        "hostname": headers.get("HOSTNAME", ""),
+                        "hostname": headers.get(HDR_HOSTNAME, ""),
                         "otp": otp,
                         "timeout": str(remaining),
                         "was_active": "1" if otp_was_active else "0",
@@ -545,93 +465,82 @@ class CertificateSharing:
         writer.write(f"{RESP_OK}:{remaining}\n".encode("utf-8"))
         await writer.drain()
 
-    async def _handle_certificate_request(
+    async def _handle_pair_device(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         addr,
         headers: Dict[str, str],
     ) -> None:
-        async def deny(code: str) -> None:
-            self._logger.log(
-                f"Certificate request from {addr} rejected: {code}", Logger.WARNING
-            )
-            writer.write(f"{RESP_ERROR}:{code}\n".encode("utf-8"))
-            await writer.drain()
+        """Run CPace on the active OTP, then exchange the device certificates."""
 
-        if not self._is_otp_valid():
-            await deny(ERR_OTP_EXPIRED if self._otp else ERR_NO_ACTIVE_OTP)
+        async def deny(code: str) -> None:
+            self._logger.warning("Pairing rejected", address=addr, code=code)
+            await _write_frame(writer, _STATUS_ERROR + code.encode("ascii"))
+
+        async with self._otp_lock:
+            otp = self._otp if self._is_otp_valid() else None
+            expired = self._otp is not None
+        if otp is None:
+            await deny(ERR_OTP_EXPIRED if expired else ERR_NO_ACTIVE_OTP)
             return
 
-        # --- Verify the client-supplied OTP (constant-time) ---
-        # The certificate material is only released to a caller that proves it
-        # knows the out-of-band OTP. Wrong attempts are counted and burn the
-        # OTP after MAX_OTP_ATTEMPTS, so a captured ciphertext can't be paired
-        # with an online guess of the 6 digits.
-        client_otp = headers.get(HDR_OTP, "")
+        sid = os.urandom(_SID_BYTES)
+        await _reply(writer, sid)
+        ya = await _read_frame(reader)
+        if len(ya) != cpace.FIELD_BYTES:
+            await deny(ERR_PROTOCOL)
+            return
+        try:
+            scalar, yb = _ephemeral(otp, sid)
+            session = _PairingSession(sid, cpace.scalar_mult(scalar, ya), ya, yb)
+        except cpace.CPaceAbort:
+            # An invalid point is not a guess: it does not consume the OTP.
+            await deny(ERR_PROTOCOL)
+            return
+        await _reply(writer, yb)
+
+        frame = await _read_frame(reader)
+        tag, sealed = frame[:_TAG_BYTES], frame[_TAG_BYTES:]
         async with self._otp_lock:
-            if not self._otp or not hmac.compare_digest(client_otp, self._otp):
+            if self._otp != otp:
+                code = ERR_NO_ACTIVE_OTP
+            elif not hmac.compare_digest(tag, session.tag(ya, _AD_CLIENT)):
                 self._otp_attempts += 1
+                code = ERR_INVALID_OTP
                 if self._otp_attempts >= MAX_OTP_ATTEMPTS:
                     self._otp = None
                     self._otp_expiry = None
-                    await deny(ERR_TOO_MANY_ATTEMPTS)
-                else:
-                    await deny(ERR_INVALID_OTP)
-                return
-            otp = self._otp
+                    code = ERR_TOO_MANY_ATTEMPTS
+            else:
+                # One-time use, also on success.
+                self._otp = None
+                self._otp_expiry = None
+                self._otp_attempts = 0
+                code = None
+        if code is not None:
+            await deny(code)
+            return
 
-        # --- Optionally sign a client CSR carried in the request body ---
-        client_cert: Optional[bytes] = None
-        csr_len_raw = headers.get(HDR_CSR_LENGTH)
-        if csr_len_raw:
-            try:
-                csr_len = int(csr_len_raw)
-            except ValueError:
-                await deny(ERR_CSR_INVALID)
-                return
-            if csr_len <= 0 or csr_len > _MAX_CSR_BYTES:
-                await deny(ERR_CSR_INVALID)
-                return
-            try:
-                csr_pem = await asyncio.wait_for(
-                    reader.readexactly(csr_len), timeout=self._read_timeout()
-                )
-            except (asyncio.IncompleteReadError, asyncio.TimeoutError):
-                await deny(ERR_CSR_INVALID)
-                return
+        try:
+            client_pem = session.open(sealed, _CLIENT_CERT_LABEL)
+            device_id = self._trust.add(
+                client_pem, headers.get(HDR_HOSTNAME, ""), ROLE_CLIENT
+            )
+        except (InvalidTag, ValueError) as e:
+            self._logger.warning("Cannot pin client certificate", error=str(e))
+            await deny(ERR_PAIRING_FAILED)
+            return
 
-            if self._csr_signer is None:
-                await deny(ERR_SIGNING_FAILED)
-                return
-            try:
-                client_cert = self._csr_signer(csr_pem)
-            except Exception as e:
-                self._logger.error("CSR signer raised", error=str(e))
-                client_cert = None
-            if client_cert is None:
-                await deny(ERR_SIGNING_FAILED)
-                return
-
-        # PBKDF2 derivation runs off the event loop inside _create_envelope.
-        token = await self._create_envelope(otp, client_cert=client_cert)
-        writer.write(f"{RESP_TOKEN}:{token}\n".encode("utf-8"))
-        await writer.drain()
-
-        # One-time use: burn the OTP now that the certificate has been
-        # delivered. A passive eavesdropper can only capture this token *after*
-        # this point, so a replayed GET_CERTIFICATE (even with the correct OTP)
-        # finds no active OTP — closing the impersonation replay window.
-        async with self._otp_lock:
-            self._otp = None
-            self._otp_expiry = None
-            self._otp_attempts = 0
-        self._shared = True
-        self._logger.info(
-            "Certificate sent to client",
-            address=addr,
-            client_cert_issued=client_cert is not None,
+        await _reply(
+            writer,
+            session.tag(yb, _AD_SERVER)
+            + session.seal(self._identity.cert_pem, _SERVER_CERT_LABEL),
         )
+        self._shared = True
+        self._logger.info("Device paired", address=addr, device_id=device_id)
+        if self._paired_callback is not None:
+            await self._paired_callback(device_id, addr[0] if addr else "")
 
     def _is_otp_valid(self) -> bool:
         """Check if OTP is still valid"""
@@ -670,8 +579,7 @@ class CertificateSharing:
             self._running = True
             self._service_mode = False
             self._logger.log(
-                f"Certificate sharing server started on "
-                f"{self._host}:{self._actual_port}",
+                f"Pairing server started on {self._host}:{self._actual_port}",
                 Logger.INFO,
             )
             self._logger.log(
@@ -791,7 +699,7 @@ class CertificateSharing:
         self._otp = None
         self._otp_expiry = None
 
-        self._logger.log("Certificate sharing server stopped", Logger.INFO)
+        self._logger.log("Pairing server stopped", Logger.INFO)
 
     def get_otp(self) -> Optional[str]:
         """
@@ -817,7 +725,7 @@ class CertificateSharing:
 
 class CertificateReceiver:
     """
-    Client-side handler for receiving certificates with OTP verification.
+    Client side of device pairing.
     """
 
     def __init__(self, server_host: str, server_port: int = 5556, timeout: int = 10):
@@ -834,8 +742,6 @@ class CertificateReceiver:
         self._timeout = timeout
 
         self._resolved_host: Optional[str] = None
-
-        self.__writer: Optional[asyncio.StreamWriter] = None
 
         self._logger = get_logger(self.__class__.__name__)
 
@@ -883,22 +789,10 @@ class CertificateReceiver:
             )
 
             try:
-                sock = writer.get_extra_info("socket")
-                if sock:
-                    try:
-                        self._resolved_host = sock.getpeername()[0]
-                    except OSError as e:
-                        # Half-closed sockets can fail here; keep going with
-                        # _resolved_host=None and let the caller fall back to
-                        # the configured host.
-                        self._logger.log(
-                            f"getpeername failed during pairing request ({e})",
-                            Logger.DEBUG,
-                        )
-
+                self._remember_peer(writer)
                 request = f"{REQ_REQUEST_PAIRING}\n"
                 if hostname:
-                    request += f"HOSTNAME:{hostname}\n"
+                    request += f"{HDR_HOSTNAME}:{hostname}\n"
                 request += "\n"
                 writer.write(request.encode("utf-8"))
                 await writer.drain()
@@ -948,157 +842,106 @@ class CertificateReceiver:
             self._logger.error("Pairing request failed", error=str(e))
             return False, 0, "ERROR"
 
-    async def receive_certificate(
-        self, otp: str, csr_pem: Optional[bytes] = None
-    ) -> Tuple[bool, Optional[str], Optional[str]]:
+    async def pair_with_server(
+        self,
+        identity: DeviceIdentity,
+        trust: TrustStore,
+        otp: str,
+        hostname: str = "",
+        server_name: str = "",
+    ) -> Tuple[Optional[str], Optional[str]]:
         """
-        Connect to server and receive certificate using OTP.
+        Pair with the server using the OTP shown on its screen.
 
         Args:
-            otp: One-time password from server
-            csr_pem: Optional client CSR (PEM). When provided, the server signs
-                it and returns the client leaf certificate alongside the CA.
+            identity: This device's identity, sent to the server
+            trust: Store where the server is pinned
+            otp: One-time password read on the server
+            hostname: This device's name, shown on the server
+            server_name: Label stored with the pinned server
 
         Returns:
-            Tuple of (success, ca_certificate, client_certificate). The CA cert
-            is None on failure; the client cert is None when no CSR was sent or
-            the server did not return one.
+            Tuple of (server_device_id, error_code). Exactly one is None.
         """
         try:
-            self._logger.log(
-                f"Connecting to {self._server_host}:{self._server_port}...",
-                Logger.INFO,
-                otp=otp,
-            )
-
-            # Connect to server (no SSL for this temporary connection)
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self._server_host, self._server_port),
                 timeout=self._timeout,
             )
-            self.__writer = writer
+        except asyncio.TimeoutError:
+            self._logger.warning("Pairing connection timeout")
+            return None, "TIMEOUT"
+        except ConnectionRefusedError:
+            self._logger.warning(
+                "Pairing connection refused",
+                host=self._server_host,
+                port=self._server_port,
+            )
+            return None, "CONNECTION_REFUSED"
+        except OSError as e:
+            self._logger.error("Pairing connection failed", error=str(e))
+            return None, "ERROR"
 
-            # Get resolved host. ``getpeername`` can raise OSError on a
-            # half-closed socket; treat the resolved host as unknown rather
-            # than letting the failure bubble up and mask the real cert
-            # receive error path.
-            sock = writer.get_extra_info("socket")
-            if sock:
-                try:
-                    self._resolved_host = sock.getpeername()[0]
-                    self._logger.log(
-                        f"Resolved server host: {self._resolved_host}", Logger.DEBUG
-                    )
-                except OSError as e:
-                    self._logger.log(
-                        f"getpeername failed during cert receive ({e})",
-                        Logger.DEBUG,
-                    )
+        try:
+            self._remember_peer(writer)
+            request = f"{REQ_PAIR_DEVICE}\n"
+            if hostname:
+                request += f"{HDR_HOSTNAME}:{hostname}\n"
+            writer.write((request + "\n").encode("utf-8"))
 
-            # Explicit request with the OTP (verified server-side) and, when a
-            # CSR is supplied, a length-delimited body carrying it. The blank
-            # line terminates the headers; the CSR bytes follow.
-            request = f"{REQ_GET_CERTIFICATE}\n{HDR_OTP}:{otp}\n"
-            if csr_pem is not None:
-                request += f"{HDR_CSR_LENGTH}:{len(csr_pem)}\n"
-            request += "\n"
-            writer.write(request.encode("utf-8"))
-            if csr_pem is not None:
-                writer.write(csr_pem)
+            sid = await _read_reply(reader)
+            scalar, ya = _ephemeral(otp, sid)
+            await _write_frame(writer, ya)
+            yb = await _read_reply(reader)
+            if len(yb) != cpace.FIELD_BYTES:
+                raise ValueError("invalid server share")
+            session = _PairingSession(sid, cpace.scalar_mult(scalar, yb), ya, yb)
+            await _write_frame(
+                writer,
+                session.tag(ya, _AD_CLIENT)
+                + session.seal(identity.cert_pem, _CLIENT_CERT_LABEL),
+            )
+
+            reply = await _read_reply(reader)
+            tag, sealed = reply[:_TAG_BYTES], reply[_TAG_BYTES:]
+            if not hmac.compare_digest(tag, session.tag(yb, _AD_SERVER)):
+                self._logger.warning("Server did not prove the OTP")
+                return None, ERR_SERVER_NOT_VERIFIED
+            server_pem = session.open(sealed, _SERVER_CERT_LABEL)
+        except PairingRefused as e:
+            self._logger.warning("Pairing rejected by server", code=e.code)
+            return None, e.code
+        except (
+            asyncio.IncompleteReadError,
+            asyncio.TimeoutError,
+            ConnectionError,
+            ValueError,
+            InvalidTag,
+            cpace.CPaceAbort,
+        ) as e:
+            self._logger.warning("Pairing failed", error=repr(e))
+            return None, ERR_PROTOCOL
+        finally:
+            writer.close()
             try:
-                await writer.drain()
+                await writer.wait_closed()
             except Exception:
                 pass
 
-            self._logger.log("Connected, waiting for certificate...", Logger.DEBUG)
+        try:
+            device_id = trust.add(server_pem, server_name, ROLE_SERVER)
+        except ValueError as e:
+            self._logger.error("Cannot pin server certificate", error=str(e))
+            return None, ERR_PAIRING_FAILED
+        self._logger.info("Paired with server", device_id=device_id)
+        return device_id, None
 
-            # Read response
-            response = await asyncio.wait_for(
-                reader.readuntil(b"\n"), timeout=self._timeout
-            )
-            response = response.decode("utf-8").strip()
-
-            if response.startswith("ERROR:"):
-                error_type = response.split(":", 1)[1]
-                self._logger.error("Server error", error_type=error_type)
-                return False, None, None
-
-            if not response.startswith("TOKEN:"):
-                self._logger.log("Invalid server response", Logger.ERROR)
-                return False, None, None
-
-            # Extract the base64(JSON) envelope.
-            token = response.split(":", 1)[1]
-
-            # Decode the envelope and AES-GCM decrypt. Authenticity comes from
-            # the GCM tag: a wrong OTP yields the wrong key and decryption fails
-            # (InvalidTag) - there is no separate signature to verify.
-            try:
-                payload = json.loads(base64.b64decode(token))
-
-                # Extract encrypted data components
-                encrypted_cert = base64.b64decode(payload["encrypted_cert"])
-                nonce = base64.b64decode(payload["nonce"])
-                salt = base64.b64decode(payload["salt"])
-
-                # Decrypt certificate data using OTP (PBKDF2 in executor)
-                cert_data = await CertificateSharing.decrypt_data_async(
-                    encrypted_cert, nonce, salt, otp
-                )
-
-                # Convert bytes to string if needed
-                cert_data_str = (
-                    cert_data.decode("utf-8")
-                    if isinstance(cert_data, bytes)
-                    else cert_data
-                )
-
-                # Optionally decrypt the CA-signed client leaf cert.
-                client_cert_str: Optional[str] = None
-                if "encrypted_client_cert" in payload:
-                    enc_client = base64.b64decode(payload["encrypted_client_cert"])
-                    nonce_c = base64.b64decode(payload["client_cert_nonce"])
-                    salt_c = base64.b64decode(payload["client_cert_salt"])
-                    client_data = await CertificateSharing.decrypt_data_async(
-                        enc_client, nonce_c, salt_c, otp
-                    )
-                    client_cert_str = (
-                        client_data.decode("utf-8")
-                        if isinstance(client_data, bytes)
-                        else client_data
-                    )
-
-                self._logger.log(
-                    "Certificate received and decrypted successfully", Logger.INFO
-                )
-                return True, cert_data_str, client_cert_str
-
-            except Exception as e:
-                # Wrong OTP (AEAD InvalidTag) or a malformed envelope.
-                self._logger.log(
-                    f"Failed to decrypt certificate data: {e}", Logger.ERROR
-                )
-                import traceback
-
-                self._logger.log(traceback.format_exc(), Logger.DEBUG)
-                return False, None, None
-
-        except asyncio.TimeoutError:
-            self._logger.log("Connection timeout", Logger.ERROR)
-            return False, None, None
-        except ConnectionRefusedError:
-            self._logger.log(
-                f"Connection refused by {self._server_host}:{self._server_port}",
-                Logger.ERROR,
-            )
-            return False, None, None
-        except Exception as e:
-            self._logger.error("Error receiving certificate", error=str(e))
-            import traceback
-
-            self._logger.log(traceback.format_exc(), Logger.ERROR)
-            return False, None, None
-        finally:
-            if self.__writer:
-                self.__writer.close()
-                await self.__writer.wait_closed()
+    def _remember_peer(self, writer: asyncio.StreamWriter) -> None:
+        sock = writer.get_extra_info("socket")
+        if sock is None:
+            return
+        try:
+            self._resolved_host = sock.getpeername()[0]
+        except OSError as e:
+            # A half-closed socket can fail here: the host stays unknown.
+            self._logger.debug("getpeername failed during pairing", error=str(e))

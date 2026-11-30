@@ -22,7 +22,6 @@ Provides a clean interface to configure and manage client components.
 #
 
 import asyncio
-import os
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Optional, Dict, Callable, Awaitable
@@ -79,7 +78,7 @@ from utils import BackgroundTasks
 from utils.metrics import MetricsCollector, PerformanceMonitor
 from utils.screen import Screen
 from utils.screen._base import invalidate_monitors_cache
-from utils.logging import get_logger, Logger
+from utils.logging import get_logger
 
 
 class ClientAbortedError(Exception):
@@ -116,28 +115,14 @@ class Client:
         # Set logging level
         self._logger = get_logger(self.__class__.__name__, level=self.config.log_level)
 
-        # Initialize certificate manager
-        self._cert_manager = CertificateManager(
-            cert_dir=self.app_config.get_certificate_path()
-        )
         self._identity = DeviceIdentity(self.app_config.get_certificate_path())
         self._trust = TrustStore(self.app_config.get_certificate_path())
-        self._cert_receiver: Optional[CertificateReceiver] = None
-
-        # Load certificate if available and SSL is enabled
-        if self.config.ssl_enabled:
-            if self._cert_manager.peer_certificate_exists(
-                source_id=self.config.get_server_host()
-            ):
-                self._load_certificate()
-
-            # The client UID's single source of truth is the client
-            # certificate's Common Name. Derive it into memory here; a fresh
-            # (unpaired) client has no cert yet, so the UID stays None until
-            # pairing issues one.
-            derived_uid = self._cert_manager.get_client_uid()
-            if derived_uid:
-                self.config.set_uid(derived_uid)
+        # The client uid is its device id: the server checks it against TLS.
+        try:
+            self._identity.ensure()
+            self.config.set_uid(self._identity.device_id)
+        except OSError as e:
+            self._logger.error("Cannot set up the device identity", error=str(e))
 
         # Initialize core components
         self.clients_manager = ClientsManager(client_mode=True)
@@ -290,17 +275,13 @@ class Client:
     # ==================== Certificate Management ====================
 
     def enable_ssl(self) -> bool:
-        """Enable SSL connection if certificate is loaded"""
+        """Enable SSL. Returns False while the server is not paired yet."""
         self.config.enable_ssl()
         if self.has_certificate():
             self._logger.info("SSL connection enabled")
             return True
-        elif self._load_certificate():
-            self._logger.info("SSL connection enabled")
-            return True
-        else:
-            self._logger.warning("SSL Enabled but no valid certificate loaded")
-            return False
+        self._logger.warning("SSL enabled but the server is not paired yet")
+        return False
 
     def disable_ssl(self) -> None:
         """Disable SSL connection"""
@@ -308,40 +289,8 @@ class Client:
         self._logger.info("SSL connection disabled")
 
     def has_certificate(self) -> bool:
-        """Check if certificate exists for the server"""
-        return self._cert_manager.peer_certificate_exists(
-            source_id=self.config.get_server_uid()
-        )
-
-    def _load_certificate(self) -> Optional[str]:
-        """
-        Load SSL certificate from CertificateManager
-
-        Returns:
-            Path to loaded certificate or None if not found
-        """
-        server_uid = self.config.get_server_uid()
-        if self._cert_manager.peer_certificate_exists(source_id=server_uid):
-            cert_path = self._cert_manager.get_ca_cert_path(source_id=server_uid)
-            if self._logger.is_enabled_for(Logger.DEBUG):
-                self._logger.debug(
-                    "Certificate loaded", cert_path=cert_path, server_uid=server_uid
-                )
-            else:
-                self._logger.info("Certificate loaded")
-            return cert_path
-        else:
-            self._logger.warning("Certificate not found", server_uid=server_uid)
-            return None
-
-    def _remove_certificate(self) -> None:
-        """Remove loaded SSL certificate. It will disable SSL connection."""
-        if self.has_certificate():
-            self._logger.info("Removing certificate and disabling SSL connection")
-            # Certificate removal would be handled by CertificateManager
-            self.disable_ssl()
-        else:
-            self._logger.info("No certificate to remove")
+        """True when the configured server is paired."""
+        return self._trust.contains(self.config.get_server_uid() or "")
 
     async def otp_needed(self) -> bool:
         """
@@ -456,16 +405,17 @@ class Client:
         timeout: int = 30,
     ) -> bool:
         """
-        Receive CA certificate from server using OTP.
+        Pair with the server using the OTP shown on its screen.
 
         Args:
             otp: One-time password provided by server
-            server_host: Server host for certificate sharing (default: same as connection host)
-            server_port: Server port for certificate sharing (default: 55556)
+            server_host: Server host for pairing (default: same as connection host)
+            server_port: Pairing port (default: advertised one)
             timeout: Connection timeout in seconds (default: 30)
 
         Returns:
-            True if certificate received and saved successfully
+            True if the server is paired. Raises CertificateSharingError when
+            the pairing is refused.
 
         Example:
         ::
@@ -484,149 +434,53 @@ class Client:
             server_host = self.config.get_server_host()
 
         port = self._resolve_pairing_port(server_port)
-        self._logger.info(
-            f"Attempting to receive certificate from {server_host}:{port}"
+        self._logger.info("Pairing with server", host=server_host, port=port)
+
+        receiver = CertificateReceiver(
+            server_host=server_host, server_port=port, timeout=timeout
         )
+        server_id, error = await receiver.pair_with_server(
+            self._identity,
+            self._trust,
+            otp,
+            hostname=self.config.get_hostname(),
+            server_name=self.config.get_server_hostname() or server_host,
+        )
+        if server_id is None:
+            raise CertificateSharingError(f"Pairing failed: {error}")
 
-        try:
-            # Create receiver
-            self._cert_receiver = CertificateReceiver(
-                server_host=server_host, server_port=port, timeout=timeout
-            )
-
-            # Generate this client's key + CSR so the server can issue a
-            # per-client certificate for mutual TLS. The private key is written
-            # locally and never sent; only the CSR travels. The CSR carries a
-            # placeholder CN - the client does NOT choose its UID: the server
-            # assigns it and stamps it into the signed certificate.
-            csr_pem = self._cert_manager.generate_client_key_and_csr()
-            if csr_pem is None:
-                self._logger.error("Could not generate client CSR for pairing")
-                return False
-
-            # Receive certificate (CA + our signed client cert)
-            (
-                success,
-                cert_data,
-                client_cert_data,
-            ) = await self._cert_receiver.receive_certificate(otp, csr_pem=csr_pem)
-
-            if not success:
-                self._logger.error("Failed to receive certificate from server")
-                raise CertificateSharingError("Failed to receive certificate")
-
-            if not cert_data:
-                self._logger.error("Received empty certificate data")
-                return False
-
-            # Persist the CA-signed client leaf certificate for mutual TLS, then
-            # adopt the server-assigned UID it carries in its Common Name. The
-            # UID is learned only from this (encrypted) certificate - it is never
-            # sent in cleartext.
-            if client_cert_data:
-                if not self._cert_manager.save_client_certificate(client_cert_data):
-                    self._logger.error("Failed to save client certificate")
-                    return False
-                assigned_uid = self._cert_manager.read_certificate_common_name(
-                    client_cert_data
-                )
-                if assigned_uid:
-                    # In-memory only: the UID's source of truth is the saved
-                    # client certificate CN, so there is nothing to persist to
-                    # config.json. Keep the in-memory client object in sync so
-                    # the very next handshake presents the assigned UID as
-                    # client_name (which the server binds against the cert CN).
-                    self.config.set_uid(assigned_uid)
-                    if self.main_client is not None:
-                        self.main_client.uid = assigned_uid
-                    self._logger.info(
-                        "Adopted server-assigned client UID", uid=assigned_uid
-                    )
-                else:
-                    self._logger.warning(
-                        "Issued client certificate has no Common Name; "
-                        "client UID not updated"
-                    )
-            else:
-                self._logger.warning(
-                    "Server did not return a client certificate; mutual TLS "
-                    "connections will be refused until re-pairing"
-                )
-
-            # Save certificate. Falling back to the resolved server host
-            # when the UID is missing prevents the cert from being saved
-            # as ``ca_.crt`` (empty source_id) - a degenerate state that
-            # collides with every other empty-uid client and breaks the
-            # mapping lookup. The UID stays the preferred key when known.
-            primary_id = self.config.get_server_uid()
-            if not primary_id:
-                resolved = self._cert_receiver.get_resolved_host()
-                primary_id = resolved or self.config.get_server_host() or ""
-                if not primary_id:
-                    self._logger.error(
-                        "Cannot save certificate: no UID, host, or resolved address"
-                    )
-                    return False
-                # Promote the fallback identifier into the config UID, so
-                # later lookups (``has_certificate``, ``_load_certificate``,
-                # ``_handle_certificate_check``) keep finding the cert. The
-                # original choose_server flow normally fills this in; we
-                # only end up here for manual-config or daemon-restart
-                # scenarios where the UID never made it to disk.
-                self.config.set_server_connection(uid=primary_id)
-                self._bg_tasks.spawn(
-                    self.config.save(), name="config_save_fallback_uid"
-                )
-                self._logger.warning(
-                    f"Server UID was empty; using fallback {primary_id!r} "
-                    f"as both source_id and persisted server UID"
-                )
-            if not self._cert_manager.save_ca_data(
-                data=cert_data, source_id=primary_id
-            ):
-                self._logger.error("Failed to save received certificate")
-                return False
-
-            # Load and enable SSL
-            cur_path = self._load_certificate()
-            if cur_path:
-                cur_name = os.path.basename(cur_path)
-                self._cert_manager.extend_mapping(
-                    source_id=self._cert_receiver.get_resolved_host(),
-                    cert_filename=cur_name,
-                )
-            self.config.enable_ssl()
-
-            self._logger.info("Certificate received and saved successfully")
-            return True
-        except CertificateSharingError:
-            raise
-        except Exception as e:
-            self._logger.error("Error receiving certificate", error=str(e))
-            import traceback
-
-            self._logger.error(traceback.format_exc())
-            return False
+        # The paired device is the server from now on.
+        if server_id != self.config.get_server_uid():
+            self.config.set_server_connection(uid=server_id)
+            self._bg_tasks.spawn(self.config.save(), name="config_save_paired_server")
+        self.config.enable_ssl()
+        return True
 
     def get_certificate_path(self) -> Optional[Path | str]:
-        """
-        Get path of received CA certificate.
-
-        Returns:
-            Path to received certificate or None if not received yet
-        """
-        if self.has_certificate():
-            return self._cert_manager.get_ca_cert_path(
-                source_id=self.config.get_server_uid()
-            )
-        return None
+        """Path of the pinned server certificate, or None when not paired."""
+        return self._trust.cert_path(self.config.get_server_uid() or "")
 
     def get_security_info(self) -> Dict[str, object]:
-        """Return UI-safe metadata about the certificates securing the client."""
-        return self._cert_manager.get_security_info(
-            source_id=self.config.get_server_uid(),
-            ssl_enabled=self.config.ssl_enabled,
+        """Return UI-safe metadata about the pinned server and this device."""
+        server_ca = CertificateManager.read_certificate_metadata(
+            self.get_certificate_path()
         )
+        client_certificate = CertificateManager.read_certificate_metadata(
+            self._identity.cert_path
+        )
+        private_key_present = self._identity.key_path.exists()
+        return {
+            "ssl_enabled": self.config.ssl_enabled,
+            "mutual_tls_available": bool(
+                self.config.ssl_enabled
+                and server_ca.get("present")
+                and client_certificate.get("present")
+                and private_key_present
+            ),
+            "server_ca": server_ca,
+            "client_certificate": client_certificate,
+            "private_key_present": private_key_present,
+        }
 
     def _connection_info_payload(self) -> Dict[str, object]:
         """Connection data sent to GUI events, without private key material."""
@@ -824,7 +678,7 @@ class Client:
         """
         return self._found_services
 
-    async def choose_server(self, uid: str, user_initiated: bool = False) -> bool:
+    async def choose_server(self, uid: str) -> bool:
         """
         Choose a server from discovered services by UID.
         It will set the server host and port in the configuration.
@@ -836,24 +690,12 @@ class Client:
 
         Args:
             uid: UID of the server to choose
-            user_initiated: True when the admin picked this server explicitly.
-                Only then may the previous server's trust material be dropped
-                - an automatic pick must never destroy pairing state.
 
         Returns:
             True when the server was found and persisted.
         """
         for service in self._found_services:
             if service.uid == uid:
-                # Capture the previously-saved server identifiers *before*
-                # overwriting them, so we can forget its trust material on a
-                # real switch (first connect / reconnect to the same server
-                # leave it untouched).
-                old_uid = self.config.get_server_uid()
-                old_host = self.config.get_server_host()
-                old_hostname = self.config.get_server_hostname()
-                is_switch = bool(old_uid) and old_uid != service.uid
-
                 candidates = list(service.addresses)
                 chosen = await self._pick_reachable(candidates, service.port)
                 if chosen is None:
@@ -881,22 +723,6 @@ class Client:
                     self.config.save(), name="config_save_choose_server"
                 )
 
-                # Dropping the CA and the client identity forces a full OTP
-                # re-pair, so it happens only on a switch the admin asked for.
-                # An automatic pick can fire while the old server is merely
-                # unreachable - see _should_forget_previous_server.
-                if is_switch and user_initiated:
-                    if self._should_forget_previous_server(
-                        old_host, old_hostname, service
-                    ):
-                        self._forget_previous_server(old_uid, old_host, old_hostname)
-                    else:
-                        self._logger.info(
-                            "Skipping trust-material cleanup: the new service "
-                            "looks like the same machine",
-                            old_uid=old_uid,
-                            new_uid=service.uid,
-                        )
                 # Set the server future result in case someone is waiting for it
                 if not self._server.done():
                     self._server.set_result(service)
@@ -917,66 +743,6 @@ class Client:
 
         self._logger.error("Server not found among discovered services", uid=uid)
         return False
-
-    @staticmethod
-    def _should_forget_previous_server(
-        old_host: Optional[str],
-        old_hostname: Optional[str],
-        service: "Service",
-    ) -> bool:
-        """Is this really a different machine, or the same one moved?
-
-        A bare UID inequality is not enough: it also holds when the server was
-        reinstalled, when its UID was lost from config, or when a second
-        instance appears - and acting on it deletes the CA and the client
-        identity, forcing an OTP re-pair. Require that nothing else about the
-        service matches what we remembered.
-        """
-        if old_hostname and service.hostname and old_hostname == service.hostname:
-            return False
-        if old_host and old_host in service.addresses:
-            return False
-        return True
-
-    def _forget_previous_server(
-        self,
-        uid: Optional[str],
-        host: Optional[str],
-        hostname: Optional[str],
-    ) -> None:
-        """Drop the trust material of the server we just switched away from.
-
-        Reuses the same primitives as ``_on_stale_certificate``:
-        - ``remove_ca_data`` wipes ``ca_<id>.crt`` plus every mapping alias
-          (UID, resolved IP, hostname) in one pass, so no orphan alias keeps
-          pointing at a deleted file;
-        - ``remove_client_credentials`` drops the machine's client identity,
-          which was signed by the old CA and is worthless against the new one.
-
-        With both gone, ``_handle_certificate_check`` forces a clean OTP
-        re-pairing with the new server instead of retrying stale credentials.
-        Best-effort: switching must proceed even if cleanup partially fails.
-        """
-        try:
-            removed = self._cert_manager.remove_ca_data(uid, host, hostname)
-            if removed:
-                self._logger.info(
-                    "Forgot previous server on switch",
-                    uid=uid,
-                    host=host,
-                    hostname=hostname,
-                )
-        except Exception as e:
-            self._logger.error(
-                "Failed to remove previous server CA on switch", error=str(e)
-            )
-
-        try:
-            self._cert_manager.remove_client_credentials()
-        except Exception as e:
-            self._logger.error(
-                "Failed to remove client credentials on switch", error=str(e)
-            )
 
     DISCOVERY_REFRESH_INTERVAL = 60.0
     # While disconnected (initial connect or reconnect in progress) poll mDNS
@@ -1342,36 +1108,11 @@ class Client:
             return
 
     def _needs_pairing(self) -> bool:
-        """True when the next connection must go through OTP pairing first.
+        """True when TLS is on and the configured server is not paired."""
+        return self.config.ssl_enabled and not self.has_certificate()
 
-        Pairing is required when TLS is on and either the server CA or our own
-        client identity is missing. The latter covers migration: a client
-        paired under the old CA-only scheme holds no client certificate and
-        must re-pair before a TLS-mode server will accept it.
-        """
-        if not self.config.ssl_enabled:
-            return False
-        if not self._cert_manager.client_credentials_exist():
-            return True
-        if self.has_certificate():
-            return False
-        # A peer entry with no CA file behind it is not usable material.
-        return not self._cert_manager.get_ca_cert_path(
-            source_id=self.config.get_server_uid(),
-        )
-
-    async def _handle_certificate_check(self) -> Optional[str]:
-        """
-        Handles the process of checking and obtaining a server certificate if necessary.
-
-        This method ensures that a valid SSL certificate is available before proceeding with
-        SSL-related operations. If a certificate is missing, it triggers the process to receive
-        a new certificate using an OTP provided by the server.
-
-        Returns:
-            Optional[str]: The path to the CA certificate if available or successfully obtained;
-            otherwise, None.
-        """
+    async def _handle_certificate_check(self) -> None:
+        """Pair with the server first when it is not paired yet."""
         try:
             if self._needs_pairing():
                 self._otp_needed.set_result(True)
@@ -1399,12 +1140,7 @@ class Client:
                 await self._send_notification(OtpNeededEvent(needed=True))
 
                 otp = await self._otp_received
-                if not await self.receive_certificate(otp=otp):
-                    return None
-
-            return self._cert_manager.get_ca_cert_path(
-                source_id=self.config.get_server_uid(),
-            )
+                await self.receive_certificate(otp=otp)
         except Exception as e:
             self._logger.error("Error during certificate check", error=str(e))
             raise CertificateReceiveError(e)
@@ -1555,9 +1291,6 @@ class Client:
                     async with self._guarded_handler():
                         if len(self._found_services) == 1:
                             # Auto choose the only available server.
-                            # user_initiated stays False: this pick happens
-                            # whenever the saved server is merely unreachable,
-                            # and must never wipe pairing material.
                             if self._found_services[0].uid is not None:
                                 await self.choose_server(self._found_services[0].uid)
                                 self._need_server_choice.set_result(False)
@@ -2302,48 +2035,19 @@ class Client:
         )
 
     async def _on_stale_certificate(self) -> None:
-        """Recover from a server cert that no longer verifies.
+        """The server presented a certificate that is not the pinned one.
 
-        Triggered by the ConnectionHandler when TLS verification fails
-        (typically because the server regenerated its CA). The stored copy
-        is useless: delete it, reset the OTP-await futures, surface a clear
-        message to the GUI, and schedule a full Client.stop() so the next
-        Start cycle goes through ``_handle_certificate_check`` cleanly and
-        re-triggers the OTP pairing flow.
+        Nothing is deleted and no pairing starts by itself: a changed identity
+        is exactly what pinning must report. Notify the GUI and stop, so the
+        user decides whether to pair again.
         """
         server_uid = self.config.get_server_uid() or ""
         server_host = self.config.get_server_host() or ""
-        server_hostname = self.config.get_server_hostname() or ""
-
-        try:
-            # The cert mapping may carry multiple aliases for the same file
-            # (UID, resolved IP, hostname). Pass every identifier we know
-            # so ``remove_ca_data`` wipes file + every alias in one pass -
-            # if we only matched the UID, an orphan IP/hostname alias would
-            # keep pointing at a deleted file and confuse later lookups.
-            removed = self._cert_manager.remove_ca_data(
-                server_uid, server_host, server_hostname
-            )
-            if removed:
-                self._logger.warning(
-                    f"Removed stale CA certificate (uid={server_uid!r}, "
-                    f"host={server_host!r}, hostname={server_hostname!r})"
-                )
-            else:
-                self._logger.warning(
-                    f"No stale CA certificate found for server "
-                    f"(uid={server_uid!r}, host={server_host!r}, "
-                    f"hostname={server_hostname!r})"
-                )
-        except Exception as e:
-            self._logger.error("Failed to remove stale certificate", error=str(e))
-
-        # Also drop our client identity: a regenerated server CA can no longer
-        # vouch for the old client cert, so re-pairing must mint a fresh one.
-        try:
-            self._cert_manager.remove_client_credentials()
-        except Exception as e:
-            self._logger.error("Failed to remove client credentials", error=str(e))
+        self._logger.warning(
+            "Server identity does not match the paired one",
+            server_uid=server_uid,
+            server_host=server_host,
+        )
 
         # Force-reset the pairing futures unconditionally: in a successful
         # previous run ``_otp_needed`` ends with result False (done state),
@@ -2362,9 +2066,8 @@ class Client:
             CertificateStaleEvent(server_uid=server_uid, server_host=server_host)
         )
 
-        # Tear the Client down so the GUI's Start button works again and
-        # the next start goes through the full pairing path. Scheduling it
-        # as a separate task avoids deadlocking the ConnectionHandler core
+        # Tear the Client down so the GUI's Start button works again.
+        # Scheduling it as a separate task avoids deadlocking the ConnectionHandler core
         # loop, which is the task currently invoking this callback.
         if self._running:
             self._bg_tasks.spawn(
@@ -2374,9 +2077,8 @@ class Client:
     async def _stop_after_stale_cert(self) -> None:
         """Run ``stop()`` outside the ConnectionHandler's call stack.
 
-        Wrapping the call so we can swallow errors quietly: the cert is
-        already gone and the notification already fired, so a clean stop
-        is best-effort.
+        Errors are only logged: the notification already fired, so a clean
+        stop is best-effort.
         """
         try:
             await self.stop()

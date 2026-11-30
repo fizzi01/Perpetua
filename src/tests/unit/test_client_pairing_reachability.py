@@ -25,7 +25,6 @@ the reason instead.
 """
 
 import asyncio
-import itertools
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -33,7 +32,9 @@ import pytest
 from event.notification import NotificationEventType
 from daemon import Daemon
 from service.client import Client
+from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import CertificateReceiveError
+from utils.crypto.trust import ROLE_SERVER
 
 
 @pytest.fixture
@@ -106,12 +107,6 @@ async def test_paired_client_still_proceeds_to_retry_loop(make_client, monkeypat
     client = make_client()
     _arm(client, reachable=False)
     monkeypatch.setattr(client, "_needs_pairing", lambda: False)
-    monkeypatch.setattr(
-        client._cert_manager, "get_ca_cert_path", lambda **_k: "/ca.pem"
-    )
-    monkeypatch.setattr(
-        client._cert_manager, "get_client_credentials", lambda: ("/c.pem", "/c.key")
-    )
     monkeypatch.setattr(client, "_initialize_streams", AsyncMock(return_value=None))
     monkeypatch.setattr(client, "_get_enabled_stream_types", lambda: [])
 
@@ -128,31 +123,19 @@ async def test_paired_client_still_proceeds_to_retry_loop(make_client, monkeypat
 
 
 @pytest.mark.anyio
-async def test_needs_pairing_matches_replaced_condition(make_client, monkeypatch):
-    """``_needs_pairing`` folds the old nested check without changing it."""
-
-    def original(ssl_enabled, has_cert, creds, ca_path):
-        needs_client_identity = not creds
-        if ssl_enabled and (not has_cert or needs_client_identity):
-            if not ca_path or needs_client_identity:
-                return True
-        return False
-
+async def test_needs_pairing_follows_the_pinned_server(make_client, tmp_path):
+    """Pairing is needed only with TLS on and the configured server not pinned."""
     client = make_client()
-    for ssl_enabled, has_cert, creds, ca_path in itertools.product(
-        [True, False], [True, False], [True, False], ["/ca.pem", None]
-    ):
-        client.config.ssl_enabled = ssl_enabled
-        monkeypatch.setattr(client, "has_certificate", lambda hc=has_cert: hc)
-        monkeypatch.setattr(
-            client._cert_manager, "client_credentials_exist", lambda cr=creds: cr
-        )
-        monkeypatch.setattr(
-            client._cert_manager, "get_ca_cert_path", lambda cp=ca_path, **_k: cp
-        )
-        assert client._needs_pairing() == original(
-            ssl_enabled, has_cert, creds, ca_path
-        ), (ssl_enabled, has_cert, creds, ca_path)
+    server = DeviceIdentity(tmp_path / "server")
+    server.ensure()
+    client.config.set_server_connection(uid=server.device_id)
+
+    client.config.ssl_enabled = False
+    assert client._needs_pairing() is False
+    client.config.ssl_enabled = True
+    assert client._needs_pairing() is True
+    client._trust.add(server.cert_pem, "server", ROLE_SERVER)
+    assert client._needs_pairing() is False
 
 
 @pytest.mark.anyio
