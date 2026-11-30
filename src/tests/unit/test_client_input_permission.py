@@ -41,6 +41,7 @@ def _client(running=True):
     client._input_consent = None
     client.main_client = None
     client.config = MagicMock(get_uid=lambda: "c1")
+    client.connection_handler = None
     return client
 
 

@@ -123,19 +123,29 @@ async def test_paired_client_still_proceeds_to_retry_loop(make_client, monkeypat
 
 
 @pytest.mark.anyio
-async def test_needs_pairing_follows_the_pinned_server(make_client, tmp_path):
-    """Pairing is needed only with TLS on and the configured server not pinned."""
+async def test_the_device_at_the_fixed_address_decides_pairing(make_client, tmp_path):
+    """The identity probe, not a saved uid, says whether to pair."""
     client = make_client()
-    server = DeviceIdentity(tmp_path / "server")
-    server.ensure()
-    client.config.set_server_connection(uid=server.device_id)
+    client.config.ssl_enabled = True
+    client.config.set_server_connection(host="10.0.0.9", port=55655)
+    client._probe_tcp = AsyncMock(return_value=True)
+    known, stranger = DeviceIdentity(tmp_path / "a"), DeviceIdentity(tmp_path / "b")
+    known.ensure()
+    stranger.ensure()
+
+    async def target(device_id):
+        client._probe_identity = AsyncMock(return_value=device_id)
+        assert await client._handle_server_availability()
+        return client._needs_pairing()
+
+    assert await target(None) is True  # nothing paired and nobody answering
+    client._trust.add(known.cert_pem, "known", ROLE_SERVER)
+    assert await target(known.device_id) is False
+    assert await target(stranger.device_id) is True
+    assert await target(None) is False  # a paired server that is not up yet
 
     client.config.ssl_enabled = False
-    assert client._needs_pairing() is False
-    client.config.ssl_enabled = True
-    assert client._needs_pairing() is True
-    client._trust.add(server.cert_pem, "server", ROLE_SERVER)
-    assert client._needs_pairing() is False
+    assert await target(stranger.device_id) is False
 
 
 @pytest.mark.anyio

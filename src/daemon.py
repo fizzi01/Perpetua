@@ -2602,8 +2602,8 @@ class Daemon:
                 command,
                 f"Server {uid} selected",
                 result_data={
-                    "server_host": self._client.config.get_server_host(),
-                    "server_port": self._client.config.get_server_port(),
+                    "server_host": (self._client.get_target() or ("", 0))[0],
+                    "server_port": (self._client.get_target() or ("", 0))[1],
                 },
             )
         except Exception as e:

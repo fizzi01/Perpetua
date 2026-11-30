@@ -22,9 +22,10 @@ Provides a clean interface to configure and manage client components.
 #
 
 import asyncio
+import ssl
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Optional, Dict, Callable, Awaitable
+from typing import Optional, Dict, Callable, Awaitable, Tuple
 
 from config import ApplicationConfig, ClientConfig
 from model.client import ClientObj, ClientsManager
@@ -66,8 +67,8 @@ from input.keyboard import ClientKeyboardController
 from input.clipboard import ClipboardListener, ClipboardController
 from service import ServiceDiscovery, Service
 from utils.crypto import CertificateManager
-from utils.crypto.identity import DeviceIdentity
-from utils.crypto.trust import TrustStore
+from utils.crypto.identity import DeviceIdentity, device_id_from_der
+from utils.crypto.trust import ROLE_SERVER, TrustStore
 from utils.crypto.sharing import (
     CertificateReceiver,
     OTP_LENGTH,
@@ -174,6 +175,10 @@ class Client:
         # every 5s while disconnected and reconciliation may probe for up to
         # RECONCILE_BUDGET, so a guard is needed or probes would stack.
         self._reconcile_task: Optional[asyncio.Task] = None
+        # Where the client connects and which device it expects there. Runtime
+        # only: the server address in the settings belongs to the user.
+        self._target: Optional[Tuple[str, int]] = None
+        self._target_id: Optional[str] = None
 
         # Strong refs for fire-and-forget tasks (config saves, notifications,
         # stale-cert teardown).
@@ -290,7 +295,7 @@ class Client:
 
     def has_certificate(self) -> bool:
         """True when the configured server is paired."""
-        return self._trust.contains(self.config.get_server_uid() or "")
+        return self._trust.contains(self._server_id())
 
     async def otp_needed(self) -> bool:
         """
@@ -320,16 +325,11 @@ class Client:
         """
         if explicit is not None and explicit > 0:
             return explicit
-        server_uid = self.config.get_server_uid()
-        if server_uid:
-            for svc in self._found_services or []:
-                if (
-                    svc.uid == server_uid
-                    and getattr(svc, "pairing_port", None)
-                    and svc.pairing_port
-                ):
-                    return svc.pairing_port
-        return self.config.get_server_port() - 2
+        for svc in self._found_services or []:
+            if svc.uid and svc.uid == self._target_id and svc.pairing_port:
+                return svc.pairing_port
+        port = self._target[1] if self._target else self.config.get_server_port()
+        return port - 2
 
     async def request_pairing(
         self,
@@ -357,7 +357,7 @@ class Client:
             type the OTP before it expires.
         """
         if server_host is None:
-            server_host = self.config.get_server_host()
+            server_host = self._target[0] if self._target else ""
 
         if not server_host:
             self._logger.warning("Cannot request pairing without a server host")
@@ -431,7 +431,7 @@ class Client:
 
         # Use connection host if not specified
         if server_host is None:
-            server_host = self.config.get_server_host()
+            server_host = self._target[0] if self._target else ""
 
         port = self._resolve_pairing_port(server_port)
         self._logger.info("Pairing with server", host=server_host, port=port)
@@ -444,10 +444,11 @@ class Client:
             self._trust,
             otp,
             hostname=self.config.get_hostname(),
-            server_name=self.config.get_server_hostname() or server_host,
+            server_name=self._service_name(server_host) or server_host,
         )
         if server_id is None:
             raise CertificateSharingError(f"Pairing failed: {error}")
+        self._target_id = server_id
 
         # The paired device is the server from now on.
         if server_id != self.config.get_server_uid():
@@ -458,7 +459,7 @@ class Client:
 
     def get_certificate_path(self) -> Optional[Path | str]:
         """Path of the pinned server certificate, or None when not paired."""
-        return self._trust.cert_path(self.config.get_server_uid() or "")
+        return self._trust.cert_path(self._server_id())
 
     def get_security_info(self) -> Dict[str, object]:
         """Return UI-safe metadata about the pinned server and this device."""
@@ -484,10 +485,10 @@ class Client:
 
     def _connection_info_payload(self) -> Dict[str, object]:
         """Connection data sent to GUI events, without private key material."""
-        return {
-            **self.config.server_info.to_dict(),
-            "security_info": self.get_security_info(),
-        }
+        info = self.config.server_info.to_dict()
+        if self._target:
+            info["host"], info["port"] = self._target
+        return {**info, "security_info": self.get_security_info()}
 
     # ==================== Stream Management ====================
 
@@ -609,50 +610,6 @@ class Client:
             )
             raise RuntimeError(f"Failed to disable {stream_type} stream({e})")
 
-    async def check_server_availability(self) -> bool:
-        """
-        Check if server is registered as available via mDNS.
-        If no services are discovered yet, it will perform discovery first.
-
-        Returns:
-            bool: True if server is available, False otherwise
-        """
-        if self._found_services is None or len(self._found_services) == 0:
-            await self.discover_servers()
-
-        if (
-            self.config.get_server_uid() is None
-            or self.config.get_server_host() is None
-            or self.config.get_server_port() is None
-        ):
-            return False
-
-        saved_uid = self.config.get_server_uid()
-        saved_host = self.config.get_server_host()
-        saved_hostname = self.config.get_server_hostname()
-        saved_port = self.config.get_server_port()
-
-        for service in self._found_services:
-            if service.uid != saved_uid or service.port != saved_port:
-                continue
-
-            # Compare like with like. This used to test the advertised
-            # *hostname* against the saved *host* - a hostname against an IP -
-            # and returned False outright on the mismatch, so a server that
-            # advertises a hostname (every server does) was never recognised.
-            # The effect was that the caller always fell through to the
-            # unprobed auto-select path.
-            if saved_hostname and service.hostname:
-                if saved_hostname == service.hostname:
-                    return True
-
-            # Any advertised address counts: a multi-homed server publishes
-            # several, and the one we saved is legitimately not always first.
-            if saved_host and saved_host in service.addresses:
-                return True
-
-        return False
-
     async def server_choice_needed(self) -> bool:
         """
         Check if we have to choose a server from discovered services.
@@ -679,70 +636,132 @@ class Client:
         return self._found_services
 
     async def choose_server(self, uid: str) -> bool:
+        """Connect to a discovered server, for this session only.
+
+        The address is picked by probing the advertised candidates: a
+        multi-homed server announces every link it has, and only some of them
+        are reachable from here. The settings are not written.
         """
-        Choose a server from discovered services by UID.
-        It will set the server host and port in the configuration.
+        service = next((s for s in self._found_services if s.uid == uid), None)
+        if service is None:
+            self._logger.error("Server not found among discovered services", uid=uid)
+            return False
 
-        The address is picked by probing the advertised candidates rather than
-        trusting the first one: a multi-homed server announces every link it
-        has, and only some of them are reachable from here. This is what lets
-        a direct-cable setup connect with no configuration at all.
+        chosen = await self._pick_reachable(list(service.addresses), service.port)
+        if chosen is None:
+            # A server still booting is the common case: the retry loop will
+            # keep trying the preferred address.
+            chosen = service.address
+            self._logger.warning(
+                "No advertised address answered; using the preferred one",
+                uid=uid,
+                candidates=list(service.addresses),
+            )
+        self._set_target(chosen, service.port, uid)
 
-        Args:
-            uid: UID of the server to choose
-
-        Returns:
-            True when the server was found and persisted.
-        """
-        for service in self._found_services:
-            if service.uid == uid:
-                candidates = list(service.addresses)
-                chosen = await self._pick_reachable(candidates, service.port)
-                if chosen is None:
-                    # Nothing answered. Keep the preferred address anyway so
-                    # the ConnectionHandler's backoff loop has something to
-                    # retry - a server still booting is the common case.
-                    chosen = service.address
-                    self._logger.warning(
-                        "No advertised address answered; using the preferred one",
-                        uid=uid,
-                        candidates=candidates,
-                    )
-
-                self.config.set_server_connection(
-                    uid=service.uid,
-                    host=chosen,
+        if not self._server.done():
+            self._server.set_result(service)
+        self._bg_tasks.spawn(
+            self._send_notification(
+                ServerChoiceMadeEvent(
+                    server_host=chosen,
+                    server_port=service.port or 0,
                     hostname=service.hostname,
-                    port=service.port,
+                    uid=service.uid,
                 )
-                # Persist the choice to disk so a daemon restart (or a Client
-                # re-instantiation) keeps the server UID. Without this, the
-                # next pairing flow would save the certificate with an empty
-                # source_id (producing ``ca_.crt`` and orphan mapping rows).
-                self._bg_tasks.spawn(
-                    self.config.save(), name="config_save_choose_server"
-                )
+            ),
+            name="notify_server_choice",
+        )
+        return True
 
-                # Set the server future result in case someone is waiting for it
-                if not self._server.done():
-                    self._server.set_result(service)
+    def _server_id(self) -> str:
+        """Device id of the server in use, else of the last one used."""
+        return self._target_id or self.config.get_server_uid() or ""
 
-                # Send notification
-                self._bg_tasks.spawn(
-                    self._send_notification(
-                        ServerChoiceMadeEvent(
-                            server_host=chosen,
-                            server_port=service.port if service.port else 0,
-                            hostname=service.hostname,
-                            uid=service.uid,
-                        )
-                    ),
-                    name="notify_server_choice",
-                )
+    def get_target(self) -> Optional[Tuple[str, int]]:
+        """Address the client connects to, or None before one is chosen."""
+        return self._target
+
+    def _set_target(self, host: str, port: int, server_id: Optional[str]) -> None:
+        self._target = (host, port)
+        self._target_id = server_id
+        if self.connection_handler is not None:
+            self.connection_handler.update_target(host, port)
+
+    def _pinned_target(self) -> Optional[Tuple[str, int]]:
+        """Address set by the user, or None in automatic mode."""
+        host = self.config.get_server_host() or self.config.get_server_hostname()
+        if not host:
+            return None
+        return host, self.config.get_server_port() or ClientConfig.DEFAULT_SERVER_PORT
+
+    def _service_name(self, host: str) -> Optional[str]:
+        """Name advertised over mDNS for a server address, if known."""
+        for svc in self._found_services or []:
+            if host in svc.addresses:
+                return svc.hostname
+        return None
+
+    def _paired_candidates(self) -> list[tuple[str, list[str], int]]:
+        """Paired servers to try: (device id, addresses, port).
+
+        Discovered services, plus the last address of the others. The current
+        server comes first, then the most recently used. The mDNS uid is not
+        authenticated: it only orders the list, TLS verifies.
+        """
+        entries = {
+            svc.uid: (svc.uid, list(svc.addresses), svc.port)
+            for svc in self._found_services or []
+            if svc.uid and svc.port and self._trust.contains(svc.uid)
+        }
+        for device_id in self._trust.device_ids():
+            info = self._trust.get(device_id)
+            if (
+                device_id not in entries
+                and info is not None
+                and info.role == ROLE_SERVER
+                and info.last_address
+                and info.last_port
+            ):
+                entries[device_id] = (device_id, [info.last_address], info.last_port)
+
+        def rank(entry: tuple[str, list[str], int]) -> tuple[bool, float]:
+            info = self._trust.get(entry[0])
+            return entry[0] != self._target_id, -(info.last_connected if info else 0)
+
+        return sorted(entries.values(), key=rank)
+
+    async def _connect_to_paired(self) -> bool:
+        """Target the first paired server that answers."""
+        for device_id, addresses, port in self._paired_candidates():
+            chosen = await self._pick_reachable(addresses, port)
+            if chosen is not None:
+                self._set_target(chosen, port, device_id)
                 return True
-
-        self._logger.error("Server not found among discovered services", uid=uid)
         return False
+
+    async def _probe_identity(self, host: str, port: int) -> Optional[str]:
+        """Device id of the server at ``host:port``, read without trusting it.
+
+        It only decides whether pairing is needed: the connection verifies
+        everything. No client certificate is sent, so the peer does not learn
+        who is asking.
+        """
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, ssl=context, server_hostname=host),
+                timeout=self.PROBE_TIMEOUT * 2,
+            )
+        except (OSError, asyncio.TimeoutError):
+            return None
+        try:
+            der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        finally:
+            writer.close()
+        return device_id_from_der(der) if der else None
 
     DISCOVERY_REFRESH_INTERVAL = 60.0
     # While disconnected (initial connect or reconnect in progress) poll mDNS
@@ -781,27 +800,17 @@ class Client:
                 for svc in self._found_services
             }
 
-            # Retargeting the saved server needs TCP probes, so it runs in its
-            # own task: discovery already blocks ~5s inside discover_services
-            # and the loop re-ticks every 5s while disconnected.
-            saved_uid = self.config.get_server_uid()
-            if saved_uid:
-                for svc in self._found_services:
-                    if svc.uid != saved_uid:
-                        continue
-                    if self._reconcile_task is None or self._reconcile_task.done():
-                        # Pass by value: the browser callbacks mutate the
-                        # Service object underneath us.
-                        self._reconcile_task = self._bg_tasks.spawn(
-                            self._reconcile_saved_server(
-                                saved_uid,
-                                list(svc.addresses),
-                                svc.port,
-                                svc.hostname,
-                            ),
-                            name="discovery_reconcile",
-                        )
-                    break
+            # Automatic mode follows the paired servers as they move. It needs
+            # TCP probes, so it runs in its own task: discovery already blocks
+            # about 5s and the loop re-ticks every 5s while disconnected.
+            if (
+                self._running
+                and self._pinned_target() is None
+                and (self._reconcile_task is None or self._reconcile_task.done())
+            ):
+                self._reconcile_task = self._bg_tasks.spawn(
+                    self._retarget(), name="discovery_reconcile"
+                )
 
             # Surface the list to the GUI when any (uid, addresses, port) tuple
             # changed - not just on UID set delta, so an IP change for the
@@ -815,105 +824,36 @@ class Client:
         except Exception as e:
             self._logger.error("Error during server discovery", error=str(e))
 
-    async def _reconcile_saved_server(
-        self,
-        saved_uid: str,
-        addresses: list[str],
-        svc_port: Optional[int],
-        svc_hostname: Optional[str],
-    ) -> None:
-        """Retarget the saved server, but only onto an address that answers.
+    async def _retarget(self) -> None:
+        """Automatic mode: keep the target on a reachable paired server.
 
-        Discovery used to overwrite the persisted host with whatever mDNS
-        reported, unprobed. On a multi-homed server that silently replaced a
-        working address with an unreachable one - and because the write was
-        persisted, the setup stayed broken. The rule now is: a reachable
-        configuration is never touched.
+        A working target is never touched. Otherwise the current server is
+        followed to a new address, or another paired server takes over.
         """
         try:
-            await asyncio.wait_for(
-                self._reconcile_saved_server_inner(
-                    saved_uid, addresses, svc_port, svc_hostname
-                ),
-                timeout=self.RECONCILE_BUDGET,
-            )
+            await asyncio.wait_for(self._retarget_inner(), self.RECONCILE_BUDGET)
         except asyncio.TimeoutError:
-            self._logger.warning(
-                "Server reconciliation timed out; leaving config untouched",
-                uid=saved_uid,
-                candidates=addresses,
-            )
+            self._logger.warning("Server retargeting timed out")
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - never break the discovery loop
-            self._logger.warning("Server reconciliation failed", error=str(e))
+            self._logger.warning("Server retargeting failed", error=str(e))
 
-    async def _reconcile_saved_server_inner(
-        self,
-        saved_uid: str,
-        addresses: list[str],
-        svc_port: Optional[int],
-        svc_hostname: Optional[str],
-    ) -> None:
-        saved_host = self.config.get_server_host()
-        saved_port = self.config.get_server_port()
-        target_port = svc_port or saved_port
-
-        # Steady state: the address we use is among the advertised ones, so
-        # there is nothing to decide and nothing to probe.
-        if saved_host and saved_host in addresses:
-            if svc_port is not None and svc_port != saved_port:
-                self._logger.info(
-                    "Saved server changed port",
-                    uid=saved_uid,
-                    old=saved_port,
-                    new=svc_port,
-                )
-                self.config.set_server_connection(port=svc_port)
-                self._bg_tasks.spawn(
-                    self.config.save(), name="config_save_discovery_refresh"
-                )
-                if self.connection_handler is not None:
-                    self.connection_handler.update_target(saved_host, svc_port)
-            return
-
-        # The saved address is not advertised any more - but if it still works,
-        # it stays. This is the check whose absence made the old code destroy
-        # working configurations.
-        if saved_host and await self._probe_tcp(saved_host, saved_port):
-            self._logger.debug(
-                "Saved server still reachable; keeping configured address",
-                host=saved_host,
+    async def _retarget_inner(self) -> None:
+        if self._target is not None:
+            host, port = self._target
+            for device_id, addresses, svc_port in self._paired_candidates():
+                if device_id == self._target_id and host in addresses:
+                    if svc_port != port:
+                        self._set_target(host, svc_port, device_id)
+                    return
+            if self._connected or await self._probe_tcp(host, port):
+                return
+        previous = self._target
+        if await self._connect_to_paired() and self._target != previous:
+            self._logger.info(
+                "Server target changed", previous=previous, current=self._target
             )
-            return
-
-        chosen = await self._pick_reachable(addresses, target_port)
-        if chosen is None:
-            self._logger.warning(
-                "No advertised address of the saved server responded; "
-                "leaving config untouched",
-                uid=saved_uid,
-                candidates=addresses,
-                port=target_port,
-            )
-            return
-
-        self._logger.info(
-            "Saved server changed network coordinates; updating config",
-            uid=saved_uid,
-            old=f"{saved_host}:{saved_port}",
-            new=f"{chosen}:{target_port}",
-        )
-        self.config.set_server_connection(
-            host=chosen,
-            # An empty hostname is not a hostname: it would poison the
-            # identity comparison against the saved server.
-            hostname=svc_hostname or None,
-            port=target_port,
-        )
-        self._bg_tasks.spawn(self.config.save(), name="config_save_discovery_refresh")
-        if self.connection_handler is not None and target_port:
-            self.connection_handler.update_target(chosen, target_port)
 
     @staticmethod
     def _monitors_signature(monitors) -> tuple:
@@ -1108,8 +1048,16 @@ class Client:
             return
 
     def _needs_pairing(self) -> bool:
-        """True when TLS is on and the configured server is not paired."""
-        return self.config.ssl_enabled and not self.has_certificate()
+        """True when TLS is on and the target server is not paired.
+
+        An unknown target (not answering yet) needs pairing only when no
+        server is paired at all.
+        """
+        if not self.config.ssl_enabled:
+            return False
+        if self._target_id is None:
+            return not self._trust.device_ids()
+        return not self._trust.contains(self._target_id)
 
     async def _handle_certificate_check(self) -> None:
         """Pair with the server first when it is not paired yet."""
@@ -1150,18 +1098,6 @@ class Client:
             else:
                 async with self._state_lock:
                     self._otp_needed = asyncio.Future()  # Reset for future use
-
-    def _has_server_configured(self) -> bool:
-        """True when a server target (host or hostname + port) is persisted.
-
-        Doesn't probe reachability - just whether we have coordinates to aim
-        a connection at. Used to decide whether the initial connect can be
-        left to the ConnectionHandler's retry loop instead of aborting.
-        """
-        has_host = self.config.get_server_host() != ""
-        hostname = self.config.get_server_hostname()
-        has_hostname = hostname is not None and hostname != ""
-        return (has_host or has_hostname) and self.config.get_server_port() != 0
 
     async def _probe_tcp(
         self, host: str, port: int, timeout: float = PROBE_TIMEOUT
@@ -1217,115 +1153,23 @@ class Client:
                 return addr
         return None
 
-    async def _probe_configured_server(self, timeout: float = 3.0) -> bool:
-        """Does the persisted server answer on its data port?
-
-        Lock-free like ``_probe_tcp``: callers already inside
-        ``_guarded_handler`` would deadlock on a variant that took
-        ``_handler_lock`` itself.
-        """
-        host = self.config.get_server_host() or self.config.get_server_hostname() or ""
-        port = self.config.get_server_port()
-        reachable = await self._probe_tcp(host, port, timeout=timeout)
-        if not reachable:
-            self._logger.warning(f"Server {host}:{port} not reachable")
-        return reachable
-
-    async def _is_server_available(self) -> bool:
-        """Check if server is configured in client config"""
-        if self._has_server_configured():
-            try:
-                async with self._guarded_handler():
-                    return await self._probe_configured_server()
-            except ClientAbortedError:
-                raise
-
-        self._logger.warning("No server configured")
-        return False
-
     async def _handle_server_availability(self) -> bool:
-        """
-        Checks and handles the availability of servers asynchronously.
+        """Choose the server to connect to.
 
-        This method verifies whether a previously saved server is still available. If it is not, the
-        method will evaluate other available servers identified on the network. Based on the number
-        of discovered servers, it will either auto-select the only available server or wait the user
-        to choose one. It will then proceed with the user's choice. If any exception occurs during
-        execution, it logs an error message. Finally, it ensures the resolution of the need for server
-        choice.
-
-        Returns:
-            bool: True if server availability check completes successfully, False if no server is found.
+        Fixed mode: the address set by the user, nothing else. Automatic mode:
+        a reachable paired server first, otherwise one to pair with.
         """
         try:
-            if not await self.check_server_availability():
-                self._logger.warning("Saved server not found")
-
-                if not self._found_services or len(self._found_services) == 0:
-                    self._logger.warning("No servers found on the network.")
-                    # Server known but not reachable yet (e.g. autostart at
-                    # login before the server is up, or the network isn't
-                    # ready). Don't abort: hand off to the ConnectionHandler's
-                    # backoff loop so the *initial* connect retries just like a
-                    # reconnect. Gated on auto_reconnect so disabling reconnect
-                    # keeps the old fast-fail behaviour.
-                    if (
-                        self._has_server_configured()
-                        and self.config.do_auto_reconnect()
-                    ):
-                        self._logger.info(
-                            "Configured server not reachable yet; proceeding "
-                            "with connection retry loop."
-                        )
-                        return True
-                    # No auto-reconnect (or nothing configured): keep the
-                    # one-shot reachability probe / fast-fail.
-                    return await self._is_server_available()
-
-                # If we have a saved server, check if it's available
-                # if so we can use it directly, otherwise we proceed to choose
-                if await self._is_server_available():
-                    return True
-
-                try:
-                    async with self._guarded_handler():
-                        if len(self._found_services) == 1:
-                            # Auto choose the only available server.
-                            if self._found_services[0].uid is not None:
-                                await self.choose_server(self._found_services[0].uid)
-                                self._need_server_choice.set_result(False)
-                            else:
-                                self._logger.warning(
-                                    "Discovered server has no UID, cannot choose it."
-                                )
-                                return False
-                        else:
-                            servers = [s.as_dict() for s in self._found_services]
-                            self._logger.info(
-                                "Multiple servers found. Please choose one to connect.",
-                                servers=servers,
-                            )
-                            self._need_server_choice.set_result(True)
-                            await self._send_notification(
-                                ServerChoiceNeededEvent(
-                                    servers=servers,
-                                )
-                            )
-                except ClientAbortedError:
-                    raise
-
-                # If server not found, we wait the user to choose it and set the future
-                res = await self._server
-
-                self._logger.info(
-                    "Server chosen",
-                    uid=res.uid,
-                    host=res.address,
-                    hostname=res.hostname,
-                    port=res.port,
-                )
-
-            return True
+            pinned = self._pinned_target()
+            if pinned is None:
+                return await self._choose_automatically()
+            self._set_target(*pinned, None)
+            if self.config.ssl_enabled:
+                self._target_id = await self._probe_identity(*pinned)
+            if self.config.do_auto_reconnect() or await self._probe_tcp(*pinned):
+                return True
+            self._logger.warning("Server not reachable", host=pinned[0])
+            return False
         except ClientAbortedError:
             raise
         except Exception as e:
@@ -1337,6 +1181,47 @@ class Client:
             else:
                 async with self._state_lock:
                     self._need_server_choice = asyncio.Future()  # Reset for future use
+
+    async def _choose_automatically(self) -> bool:
+        """Automatic mode: a paired server, else one to pair with, else wait."""
+        while True:
+            if not self._is_starting.is_set():
+                raise ClientAbortedError()
+            if not self._found_services:
+                await self.discover_servers()
+            if await self._connect_to_paired():
+                return True
+
+            unpaired = [
+                svc
+                for svc in self._found_services
+                if svc.uid and not self._trust.contains(svc.uid)
+            ]
+            if len(unpaired) == 1:
+                async with self._guarded_handler():
+                    await self.choose_server(unpaired[0].uid)
+                    self._need_server_choice.set_result(False)
+                return True
+            if len(unpaired) > 1:
+                async with self._guarded_handler():
+                    servers = [svc.as_dict() for svc in unpaired]
+                    self._logger.info(
+                        "Multiple servers found, choose one", servers=servers
+                    )
+                    self._need_server_choice.set_result(True)
+                    await self._send_notification(
+                        ServerChoiceNeededEvent(servers=servers)
+                    )
+                await self._server
+                return True
+
+            if not self.config.do_auto_reconnect():
+                self._logger.warning("No servers found on the network")
+                return False
+            # Started before the server is up: keep looking.
+            self._logger.info("Waiting for a server")
+            await asyncio.sleep(self.DISCOVERY_RETRY_INTERVAL)
+            await self.discover_servers()
 
     async def start(self) -> bool:
         """Start the client and connect to server"""
@@ -1362,9 +1247,8 @@ class Client:
                     # cannot even be built without a CA. Aiming it at a dead
                     # server would just strand the GUI on an OTP prompt that
                     # nobody can answer, so fail the start with the reason.
-                    if (
-                        self._needs_pairing()
-                        and not await self._probe_configured_server()
+                    if self._needs_pairing() and not await self._probe_tcp(
+                        *self._target
                     ):
                         # Explicit: the retry-loop line logged just above
                         # promised a hand-off that does not apply here.
@@ -1403,8 +1287,8 @@ class Client:
                         stale_cert_callback=self._on_stale_certificate,
                         rejected_callback=self._on_rejected_by_server,
                         server_changed_callback=self._on_server_changed,
-                        host=self.config.get_server_host(),
-                        port=self.config.get_server_port(),
+                        host=self._target[0],
+                        port=self._target[1],
                         heartbeat_interval=self.config.get_heartbeat_interval(),
                         clients=self.clients_manager,
                         open_streams=enabled_streams,
@@ -1412,7 +1296,7 @@ class Client:
                         use_ssl=self.config.ssl_enabled,
                         identity=self._identity,
                         trust=self._trust,
-                        server_id=self.config.get_server_uid(),
+                        server_id=self._target_id,
                     )
 
                     # Connect to server
@@ -1450,11 +1334,7 @@ class Client:
                     "Failed to start client monitor watch task", error=str(e)
                 )
 
-            server_host = self.config.get_server_host()
-            server_port = self.config.get_server_port()
-            self._logger.info(
-                f"Client started and connecting to {server_host}:{server_port}"
-            )
+            self._logger.info("Client started", target=self._target)
             return True
         except CertificateReceiveError:
             await self.stop()
@@ -1847,6 +1727,10 @@ class Client:
     async def _on_connected(self, client: ClientObj):
         """Handle connection to server event"""
         self._connected = True
+        handler = self.connection_handler
+        if handler is not None and handler.server_id:
+            self._target_id = handler.server_id
+            self._trust.mark_connected(handler.server_id, handler.host, handler.port)
         # Initialize components
         try:
             await self._initialize_components()
@@ -2006,6 +1890,7 @@ class Client:
         The server address in the settings belongs to the user and is left
         untouched.
         """
+        self._target_id = server_id
         self.config.set_server_connection(uid=server_id)
         try:
             await self.config.save()
@@ -2021,7 +1906,7 @@ class Client:
                     "paired with it. Pair again with a new OTP."
                 ),
                 context="tls_not_paired",
-                host=self.config.get_server_host(),
+                host=self._target[0] if self._target else "",
             )
         )
 
@@ -2032,8 +1917,8 @@ class Client:
         is exactly what pinning must report. Notify the GUI and stop, so the
         user decides whether to pair again.
         """
-        server_uid = self.config.get_server_uid() or ""
-        server_host = self.config.get_server_host() or ""
+        server_uid = self._target_id or ""
+        server_host = self._target[0] if self._target else ""
         self._logger.warning(
             "Server identity does not match the paired one",
             server_uid=server_uid,

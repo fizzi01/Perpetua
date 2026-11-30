@@ -191,3 +191,28 @@ async def test_removed_client_is_refused_by_tls(services):
     finally:
         server.connection_handler = None
         await handler.stop()
+
+
+async def test_identity_probe_reads_the_server_without_alerting_it(services):
+    server, client = services
+    rejections = []
+    handler = ConnectionHandler(
+        host="127.0.0.1",
+        port=0,
+        allowlist=ClientsManager(),
+        identity=server._identity,
+        trust=server._trust,
+        ssl_enabled=True,
+        rejected_callback=lambda *args: rejections.append(args),
+    )
+    assert await handler.start()
+    try:
+        port = handler._listener.port
+        assert await client._probe_identity("127.0.0.1", port) == (
+            server._identity.device_id
+        )
+        await asyncio.sleep(0.2)
+        assert rejections == []
+    finally:
+        await handler.stop()
+    assert await client._probe_identity("127.0.0.1", port) is None
