@@ -612,8 +612,9 @@ class ConnectionHandler(BaseConnectionHandler):
                 if not client.has_ip(client_addr):
                     client.add_ip(client_addr)
                 client.ip_address = client_addr
-                if tmp_host_name and ClientObj.is_valid_name(tmp_host_name):
-                    client.host_name = tmp_host_name
+                client.host_name = (
+                    ClientObj.clean_name(tmp_host_name) or client.host_name
+                )
 
                 client.screen_resolution = response.payload.get(
                     "screen_resolution", "0x0"

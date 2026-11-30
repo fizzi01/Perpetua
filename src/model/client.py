@@ -25,8 +25,9 @@ from typing import Optional
 from model.connection import ClientConnection
 from model.monitor import MonitorInfo
 
-# The client name is a label shown to the user, not a DNS name.
-MAX_NAME_LEN = 64
+# The client name is a label shown to the user, not a DNS name. The cap only
+# guards against a peer sending huge strings; it matches the old hostname limit.
+MAX_NAME_LEN = 255
 
 
 class ScreenPosition(StrEnum):
@@ -97,9 +98,7 @@ class ClientObj:
 
         self.uid = uid
 
-        if hostname is not None and not self.is_valid_name(hostname):
-            raise ValueError(f"Invalid client name: {hostname}")
-        self.host_name = hostname
+        self.host_name = self.clean_name(hostname)
 
         # Normalize ip_addresses: accept a single str (backward compat) or a list
         if isinstance(ip_addresses, str):
@@ -206,9 +205,15 @@ class ClientObj:
             return False
 
     @staticmethod
-    def is_valid_name(name: str) -> bool:
-        """Any printable text up to MAX_NAME_LEN characters."""
-        return 0 < len(name) <= MAX_NAME_LEN and name.isprintable()
+    def clean_name(name: Optional[str]) -> Optional[str]:
+        """Normalize a client name: printable text, at most MAX_NAME_LEN chars.
+
+        The name is only a label, so it is fixed instead of rejected.
+        """
+        if not name:
+            return None
+        cleaned = "".join(ch for ch in name if ch.isprintable()).strip()
+        return cleaned[:MAX_NAME_LEN].rstrip() or None
 
     def get_net_id(self) -> Optional[str]:
         """Readable name for logs: the client name, else the active IP. Not an identity."""

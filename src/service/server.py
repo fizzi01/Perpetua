@@ -1142,13 +1142,12 @@ class Server:
             return False
 
         meta = meta or {}
-        name = meta.get("hostname") or None
         try:
             # The record is created with the device id: it is the only key.
             client = ClientObj(
                 uid=meta.get("uid") or None,
                 ip_addresses=peer_ip,
-                hostname=name if name and ClientObj.is_valid_name(name) else None,
+                hostname=meta.get("hostname"),
                 screen_position=screen_position or ScreenPosition.CENTER,
             )
             self.config.add_client(client=client)

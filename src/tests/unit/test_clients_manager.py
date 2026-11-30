@@ -20,6 +20,7 @@
 import pytest
 
 from model.client import MAX_NAME_LEN, ClientObj, ClientsManager
+from service.client import Client
 
 
 def test_update_matches_the_uid_only():
@@ -45,11 +46,28 @@ def test_duplicate_uid_is_refused():
 @pytest.mark.parametrize(
     "name", ["fede-ubu", "Mac di Fede", "Fede's Mac", "pc_ufficio", "x" * MAX_NAME_LEN]
 )
-def test_any_printable_name_is_accepted(name):
+def test_any_printable_name_is_kept(name):
     assert ClientObj(uid="A", hostname=name).host_name == name
 
 
-@pytest.mark.parametrize("name", ["", "a\nb", "x" * (MAX_NAME_LEN + 1)])
-def test_unprintable_or_long_names_are_refused(name):
-    with pytest.raises(ValueError):
-        ClientObj(uid="A", hostname=name)
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("x" * (MAX_NAME_LEN + 30), "x" * MAX_NAME_LEN),
+        ("Mac\ndi\tFede", "MacdiFede"),
+        ("  spaced  ", "spaced"),
+        ("   ", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_names_are_normalized_not_rejected(name, expected):
+    assert ClientObj(uid="A", hostname=name).host_name == expected
+
+
+async def test_client_starts_with_a_long_name(app_config, client_config):
+    client_config.set_hostname("n" * (MAX_NAME_LEN + 45))
+    client = Client(
+        app_config=app_config, client_config=client_config, auto_load_config=False
+    )
+    assert client.main_client.host_name == "n" * MAX_NAME_LEN

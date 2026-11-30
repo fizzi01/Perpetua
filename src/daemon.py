@@ -34,6 +34,7 @@ from typing import Optional, Dict, Any, Callable
 from enum import StrEnum
 
 from config import ApplicationConfig, ServerConfig, ClientConfig
+from model.client import MAX_NAME_LEN, ClientObj
 from service.client import Client
 from service.server import Server, ServerStartError
 from utils.crypto.sharing import CertificateReceiveError
@@ -1767,7 +1768,15 @@ class Daemon:
             if "streams_enabled" in params:
                 self._client_config.streams_enabled = params["streams_enabled"]
             if "client_hostname" in params:
-                self._client_config.set_hostname(params["client_hostname"])
+                name = params["client_hostname"]
+                if ClientObj.clean_name(name) != name:
+                    await self._notification_manager.notify_command_error(
+                        command,
+                        f"Invalid client name: printable text, at most "
+                        f"{MAX_NAME_LEN} characters",
+                    )
+                    return
+                self._client_config.set_hostname(name)
             if "uid" in params:
                 self._client_config.uid = params.get("uid")
 
