@@ -122,21 +122,25 @@ async def test_declaring_another_uid_is_rejected(devices, server):
 async def test_stream_from_another_device_at_the_same_ip_is_refused(devices, server):
     _, victim, attacker = devices
     pending = asyncio.get_running_loop().create_future()
-    server._pending_streams["127.0.0.1"] = {StreamType.MOUSE: pending}
+    server._pending_streams[victim.id] = {StreamType.MOUSE: pending}
 
     port = server._listener.port
-    _, writer = await asyncio.open_connection(
-        "127.0.0.1", port, ssl=attacker.client_context(), server_hostname="server"
-    )
-    await asyncio.sleep(0.3)
-    assert not pending.done()
-
-    _, writer2 = await asyncio.open_connection(
-        "127.0.0.1", port, ssl=victim.client_context(), server_hostname="server"
-    )
-    await asyncio.wait_for(pending, 3)
-    writer.close()
-    writer2.close()
+    writers = []
+    try:
+        for device in (attacker, victim):
+            _, writer = await asyncio.open_connection(
+                "127.0.0.1", port, ssl=device.client_context(), server_hostname="server"
+            )
+            writers.append(writer)
+            await asyncio.sleep(0.3)
+            if device is attacker:
+                assert not pending.done()
+        await asyncio.wait_for(pending, 3)
+    finally:
+        for writer in writers:
+            writer.close()
+        if pending.done() and not pending.cancelled():
+            pending.result()[1].close()
 
 
 async def test_new_pairing_applies_to_the_running_server(devices, server, tmp_path):
@@ -234,3 +238,27 @@ async def test_identity_failures_stop_after_the_limit(server, monkeypatch, tmp_p
     await asyncio.wait_for(client._core_task, 5)
     assert attempts == 3
     assert stale == [True]
+
+
+async def test_two_devices_behind_the_same_address_connect(devices, server):
+    """No IP or name decides anything: both get their own session."""
+    _, victim, attacker = devices
+    server.clients.add_client(
+        ClientObj(uid=attacker.id, ip_addresses=["127.0.0.1"], hostname="victim")
+    )
+    port = server._listener.port
+    acks = await asyncio.gather(
+        handshake(port, victim, victim.id, "victim"),
+        handshake(port, attacker, attacker.id, "victim"),
+    )
+    assert [ack.payload["ack"] for ack in acks] == [True, True]
+
+
+async def test_a_renamed_device_from_a_new_address_is_admitted(devices, server):
+    _, victim, _ = devices
+    record = server.clients.get_client(uid=victim.id)
+    record.ip_addresses = ["10.9.9.9"]
+    ack = await handshake(server._listener.port, victim, victim.id, "Mac di Fede")
+    assert ack.payload["ack"] is True
+    assert record.host_name == "Mac di Fede"
+    assert record.has_ip("127.0.0.1")

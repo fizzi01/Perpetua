@@ -18,7 +18,6 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-import re
 from enum import StrEnum
 
 from typing import Optional
@@ -26,8 +25,8 @@ from typing import Optional
 from model.connection import ClientConnection
 from model.monitor import MonitorInfo
 
-# Compiled once: hostname validation runs on every client (dis)connect.
-_HOSTNAME_LABEL_RE = re.compile(r"(?!-)[A-Z\d-]{1,63}(?<!-)$", re.IGNORECASE)
+# The client name is a label shown to the user, not a DNS name.
+MAX_NAME_LEN = 64
 
 
 class ScreenPosition(StrEnum):
@@ -98,8 +97,8 @@ class ClientObj:
 
         self.uid = uid
 
-        if hostname is not None and not self._check_hostname(hostname):
-            raise ValueError(f"Invalid hostname: {hostname}")
+        if hostname is not None and not self.is_valid_name(hostname):
+            raise ValueError(f"Invalid client name: {hostname}")
         self.host_name = hostname
 
         # Normalize ip_addresses: accept a single str (backward compat) or a list
@@ -207,15 +206,12 @@ class ClientObj:
             return False
 
     @staticmethod
-    def _check_hostname(hostname: str) -> bool:
-        if len(hostname) > 255:
-            return False
-        if hostname[-1] == ".":
-            hostname = hostname[:-1]
-        return all(_HOSTNAME_LABEL_RE.match(x) for x in hostname.split("."))
+    def is_valid_name(name: str) -> bool:
+        """Any printable text up to MAX_NAME_LEN characters."""
+        return 0 < len(name) <= MAX_NAME_LEN and name.isprintable()
 
     def get_net_id(self) -> Optional[str]:
-        """Stable id: hostname if known, otherwise active IP."""
+        """Readable name for logs: the client name, else the active IP. Not an identity."""
         return self.host_name if self.host_name is not None else self.ip_address
 
     def get_effective_placements(self, server_monitors) -> list[dict]:
@@ -364,55 +360,21 @@ class ClientsManager:
         self._is_client_main = client_mode
 
     def update_client(self, client: "ClientObj") -> "ClientsManager":
-        """Update existing client info.
-
-        Strong identity wins: when both records carry a UID, match only by UID
-        (mirroring ``get_client``'s ``continue`` gate). Fall back to hostname
-        then IP only when a UID is absent on at least one side - to upgrade a
-        still-anonymous record. This never merges two records with conflicting
-        UIDs, which would clobber a distinct client that merely shares an IP or
-        hostname (e.g. two machines behind the same NAT).
-        """
+        """Replace the record with the same uid."""
         for idx, existing_client in enumerate(self.clients):
-            if client.uid and existing_client.uid:
-                if existing_client.uid == client.uid:
-                    self.clients[idx] = client
-                    return self
-                continue
-            if (
-                client.host_name
-                and existing_client.host_name
-                and existing_client.host_name == client.host_name
-            ):
-                self.clients[idx] = client
-                return self
-            if any(ip in existing_client.ip_addresses for ip in client.ip_addresses):
+            if existing_client.uid == client.uid:
                 self.clients[idx] = client
                 return self
         raise ValueError("Client not found to update.")
 
     def add_client(self, client: "ClientObj") -> "ClientsManager":
-        """Register a client, enforcing identity uniqueness only.
+        """Register a client. The uid is its identity and must be unique.
 
         Spatial placement overlaps are checked separately in
-        :meth:`Server.set_client_layout`. Two unplaced clients sharing
-        a legacy ``screen_position`` are allowed: routing goes through
-        the placement-derived EdgeBinding cache.
+        :meth:`Server.set_client_layout`.
         """
-        for existing_client in self.clients:
-            if client.uid and existing_client.uid and existing_client.uid == client.uid:
-                raise ValueError(f"Client with uid '{client.uid}' already exists.")
-            if (
-                client.host_name
-                and existing_client.host_name
-                and existing_client.host_name == client.host_name
-                and any(
-                    ip in existing_client.ip_addresses for ip in client.ip_addresses
-                )
-            ):
-                raise ValueError(
-                    f"Client '{client.host_name}' with overlapping IPs already exists."
-                )
+        if client.uid and any(c.uid == client.uid for c in self.clients):
+            raise ValueError(f"Client with uid '{client.uid}' already exists.")
         self.clients.append(client)
         return self
 

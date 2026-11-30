@@ -121,9 +121,8 @@ class ConnectionHandler(BaseConnectionHandler):
         self._running = False
         self._heartbeat_task = None
         self._server_task = None
-        self._pending_streams: dict[
-            str, dict[int, Future]
-        ] = {}  # {ip_address: {stream_type: Future}}
+        # {stream key: {stream_type: Future}}, see _stream_key().
+        self._pending_streams: dict[str, dict[int, Future]] = {}
 
         self._logger = get_logger(self.__class__.__name__)
 
@@ -308,78 +307,50 @@ class ConnectionHandler(BaseConnectionHandler):
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-        address: str,
-        peer_id: Optional[str] = None,
+        key: str,
     ) -> bool:
-        """
-        Checks for pending streams associated with a specific address and handles their
-        completion if applicable.
+        """Hand a new connection to the stream waiting for it, if any.
 
-        This method verifies if there are any pending streams waiting to be resolved
-        for a given address. When a match is found, it fulfills the associated
-        future with the current reader and writer streams. The method also logs the
-        status of the completed future and cleans up its associated resources.
-
-        Args:
-            reader (asyncio.StreamReader): The stream reader associated with the
-                new connection.
-            writer (asyncio.StreamWriter): The stream writer associated with the
-                new connection.
-            address (str): The address of the client initiating the connection.
-
-        Returns:
-            bool: True if a pending stream was resolved, otherwise False.
+        ``key`` is the stream key of the connecting client (see _stream_key).
+        Returns True when the connection was consumed as a stream.
         """
         try:
-            if (
-                address in self._pending_streams
-                and self._pending_streams[address] is not None
-            ):
-                # There are pending streams for this address
+            pending = self._pending_streams.get(key)
+            if pending:
                 # Get the first pending stream (there should be only one per type)
-                pending = self._pending_streams[address]
-                if pending:
-                    if self.ssl_enabled and not self._owns_pending_stream(
-                        address, peer_id
-                    ):
-                        # A stream belongs to the device that proved its
-                        # identity, not to whoever shares its IP address.
-                        self._logger.warning(
-                            "Stream from another device rejected",
-                            address=address,
-                            peer=peer_id,
-                        )
-                        await self._clean_on_connection_lost(writer)
-                        return True
-                    stream_type = next(iter(pending.keys()))
-                    future = pending[stream_type]
+                stream_type = next(iter(pending.keys()))
+                future = pending[stream_type]
 
-                    if not future.done():
-                        future.set_result((reader, writer))
-                        self._logger.log(
-                            f"Stream {stream_type} accepted from {address}",
-                            Logger.DEBUG,
-                        )
-                    else:
-                        self._logger.log(
-                            f"Future already done for stream {stream_type} from {address}",
-                            Logger.WARNING,
-                        )
-                        writer.close()
-                        await writer.wait_closed()
+                if not future.done():
+                    future.set_result((reader, writer))
+                    self._logger.log(
+                        f"Stream {stream_type} accepted for {key}",
+                        Logger.DEBUG,
+                    )
+                else:
+                    self._logger.log(
+                        f"Future already done for stream {stream_type} of {key}",
+                        Logger.WARNING,
+                    )
+                    writer.close()
+                    await writer.wait_closed()
 
-                    del pending[stream_type]
-                    return True
+                del pending[stream_type]
+                return True
         except Exception as e:
             self._logger.log(
-                f"Error checking pending streams for {address} ({e})", Logger.ERROR
+                f"Error checking pending streams for {key} ({e})", Logger.ERROR
             )
 
         return False
 
-    def _owns_pending_stream(self, address: str, peer_id: Optional[str]) -> bool:
-        owner = self.clients.get_client(ip_address=address)
-        return peer_id is not None and owner is not None and owner.uid == peer_id
+    def _stream_key(self, client: ClientObj) -> Optional[str]:
+        """Key that ties the extra streams to their client.
+
+        With TLS it is the device id each stream proves; without TLS only the
+        address is known.
+        """
+        return client.uid if self.ssl_enabled else client.ip_address
 
     async def _on_tls_connection(
         self,
@@ -405,25 +376,13 @@ class ConnectionHandler(BaseConnectionHandler):
         self._logger.debug("Accepted connection", address=addr)
 
         try:
-            client_obj = self.clients.get_client(ip_address=addr[0])
-            if await self._check_pending_streams(
-                reader=reader, writer=writer, address=addr[0], peer_id=peer_id
-            ):
+            key = peer_id if self.ssl_enabled else addr[0]
+            if key and await self._check_pending_streams(reader, writer, key):
                 return  # Pending stream accepted let the handshake handler manage it
 
-            # Altrimenti è una connessione di handshake
-            if client_obj and client_obj.is_connected:
-                self._logger.log(
-                    f"Client {addr[0]} is already connected. Closing new connection.",
-                    Logger.WARNING,
-                )
-                await self._clean_on_connection_lost(writer)
-                return
-
-            # Handshake. _handshake() logs the specific failure reason
-            # (timeout, allowlist miss, uid/hostname mismatch, probe, ...);
-            # we only need to ensure the socket is cleaned up here.
-            if not await self._handshake(reader, writer, addr[0], client_obj, peer_id):
+            # Handshake. _handshake() logs the specific failure reason; we
+            # only need to ensure the socket is cleaned up here.
+            if not await self._handshake(reader, writer, addr[0], peer_id):
                 await self._clean_on_connection_lost(writer)
                 return
 
@@ -442,79 +401,6 @@ class ConnectionHandler(BaseConnectionHandler):
         if not writer.is_closing():
             writer.close()
             await writer.wait_closed()
-
-    @staticmethod
-    def _check_client(client_obj: ClientObj, address: str) -> bool:
-        """
-        Check if client_obj is allowed to connect by matching IP address
-        against the list of known IP addresses.
-        """
-        return client_obj.has_ip(address)
-
-    @staticmethod
-    def _is_identity_confirmed(
-        client_obj: ClientObj,
-        uid: Optional[str],
-        hostname: Optional[str],
-    ) -> bool:
-        """
-        A client's identity is confirmed when the received UID or hostname
-        matches the stored one. Genuine mismatches are rejected earlier in the
-        handshake, so a match here is trusted: a connecting IP that is not yet
-        known belongs to the same client (DHCP lease change / roaming) and can
-        be learned rather than rejected.
-        """
-        return (uid is not None and client_obj.uid == uid) or (
-            hostname is not None and client_obj.host_name == hostname
-        )
-
-    @staticmethod
-    def _resolve_client(
-        clients: ClientsManager,
-        ip_prematch: Optional[ClientObj],
-        uid: Optional[str],
-        hostname: Optional[str],
-    ) -> Optional[ClientObj]:
-        """Resolve the connecting client, preferring strong identity over IP.
-
-        Precedence is UID (from the cert CN) -> hostname -> IP, matching
-        ``ClientsManager.get_client``. Matching by IP alone is unsafe: a
-        different machine reusing a stale IP (same IP, new hostname/UID) must
-        be treated as a distinct client instead of being bound to the record
-        found by IP - which would then be rejected by the UID/hostname
-        consistency checks.
-
-        ``ip_prematch`` is the object already looked up by IP in
-        ``_handle_client``. When strong identity is presented but matches no
-        known client, we return ``None`` so the connection is routed to the
-        approval callback as a new client, rather than inheriting the stale
-        IP record.
-        """
-        resolved: Optional[ClientObj] = None
-        if uid is not None:
-            resolved = clients.get_client(uid=uid)
-        if resolved is None and hostname is not None:
-            resolved = clients.get_client(hostname=hostname)
-        if resolved is not None:
-            return resolved
-
-        if uid is not None or hostname is not None:
-            # Strong identity presented but unknown. If the IP-matched record
-            # has no identity of its own (legacy IP-only entry), adopt it and
-            # learn the hostname; otherwise this is a different machine reusing
-            # a stale IP -> unknown, so it goes through the approval callback.
-            if (
-                ip_prematch is not None
-                and ip_prematch.uid is None
-                and ip_prematch.host_name is None
-            ):
-                if hostname is not None:
-                    ip_prematch.host_name = hostname
-                return ip_prematch
-            return None
-
-        # No identity presented: keep the IP prematch as-is.
-        return ip_prematch
 
     async def _wait_for_handshake_response(
         self,
@@ -585,7 +471,6 @@ class ConnectionHandler(BaseConnectionHandler):
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         client_addr,
-        client: Optional[ClientObj],
         peer_id: Optional[str] = None,
     ) -> bool:
         """
@@ -654,57 +539,12 @@ class ConnectionHandler(BaseConnectionHandler):
                 and response.message_type == MessageType.EXCHANGE
                 and response.payload.get("ack", False)
             ):
-                # Precheck client
-                tmp_host_name = response.source  # Client will provide its hostname
-                tmp_uid = response.payload.get("client_name", None)
+                tmp_host_name = response.source  # a label chosen by the client
+                tmp_uid = response.payload.get("client_name") or None
 
-                # --- Client resolution with allowlist verification ---
-                # Prefer strong identity (UID from the cert CN, then hostname)
-                # over the IP-based prematch, so a different machine reusing a
-                # stale IP is treated as a new client instead of being force-
-                # matched to the record found by IP.
-                client = self._resolve_client(
-                    self.clients, client, tmp_uid, tmp_host_name
-                )
-
-                if (
-                    client is None
-                ):  # Client not found - Client is None so not in allowlist
-                    # If an approval callback is plugged in, defer the
-                    # decision to it (the admin sees an allow/deny prompt on
-                    # the GUI). A returned ClientObj joins the allowlist;
-                    # None means the admin denied or the prompt timed out.
-                    if self.approval_callback is not None:
-                        try:
-                            client = await self.approval_callback(
-                                client_addr,
-                                tmp_host_name or "",
-                                tmp_uid or "",
-                            )
-                        except Exception as e:
-                            self._logger.log(
-                                f"approval_callback raised for {client_addr} ({e})",
-                                Logger.ERROR,
-                            )
-                            client = None
-
-                    if client is None:
-                        self._logger.log(
-                            f"Client with IP {client_addr} not authorized.",
-                            Logger.WARNING,
-                        )
-                        await client_msg_exchange.send_handshake_message(
-                            ack=False,
-                            source="server",
-                        )
-                        await asyncio.sleep(self.HANDSHAKE_DELAY)
-                        await client_msg_exchange.stop()
-                        await cur_stream.close()
-                        return False
-
-                # --- TLS identity binding ---
-                # peer_id comes from the certificate used in the handshake, so
-                # the declared uid cannot be borrowed from another device.
+                # --- Identity ---
+                # With TLS the device id comes from the certificate and the
+                # declared uid must be it. Every lookup below uses the uid only.
                 if self.ssl_enabled and (peer_id is None or peer_id != tmp_uid):
                     self._logger.warning(
                         "Declared uid does not match the device certificate",
@@ -718,96 +558,63 @@ class ConnectionHandler(BaseConnectionHandler):
                     await client_msg_exchange.stop()
                     await cur_stream.close()
                     return False
-
-                # --- UID consistency check ---
-                # If the client already has a saved uid, verify it matches the received one
-                if (
-                    client.uid is not None
-                    and tmp_uid is not None
-                    and client.uid != tmp_uid
-                ):
-                    self._logger.log(
-                        f"UID mismatch for client {client.get_net_id()}: "
-                        f"expected '{client.uid}', received '{tmp_uid}'. "
-                        f"Rejecting handshake.",
-                        Logger.WARNING,
-                    )
-                    await self._notify_rejection(
-                        client_addr,
-                        tmp_host_name or client.host_name,
-                        tmp_uid,
-                        "UID mismatch",
+                if tmp_uid is None:
+                    self._logger.warning(
+                        "Handshake without a device id", address=client_addr
                     )
                     await client_msg_exchange.stop()
-                    await cur_stream.close()
                     return False
 
-                # --- Hostname consistency check ---
-                # If the client already has a saved hostname, verify it matches the received one
-                if (
-                    client.host_name is not None
-                    and tmp_host_name is not None
-                    and client.host_name != tmp_host_name
-                ):
-                    self._logger.log(
-                        f"Hostname mismatch for client {client.get_net_id()}: "
-                        f"expected '{client.host_name}', received '{tmp_host_name}'. "
-                        f"Rejecting handshake.",
-                        Logger.WARNING,
-                    )
-                    await self._notify_rejection(
-                        client_addr,
-                        tmp_host_name,
-                        tmp_uid,
-                        "hostname mismatch",
+                client = self.clients.get_client(uid=tmp_uid)
+                if client is not None and client.is_connected:
+                    self._logger.warning(
+                        "Client already connected, closing the new connection",
+                        uid=tmp_uid,
+                        address=client_addr,
                     )
                     await client_msg_exchange.stop()
-                    await cur_stream.close()
                     return False
 
-                # --- IP presence check ---
-                # Verify that the connecting IP is among the client's known
-                # addresses. A client that already matched by UID or hostname
-                # (both consistency checks above have rejected genuine
-                # mismatches) is a confirmed identity: a new IP just means a
-                # DHCP lease change or a move to another network, so we learn
-                # the address instead of rejecting it (DHCP-safe design).
-                identity_confirmed = self._is_identity_confirmed(
-                    client, tmp_uid, tmp_host_name
-                )
-                if not self._check_client(client, client_addr):
-                    if client.ip_addresses and not identity_confirmed:
-                        # Unknown IP and no UID/hostname corroboration - reject
+                if client is None:
+                    # Not in the allowlist. If an approval callback is plugged
+                    # in, defer the decision to it (the admin sees an allow/deny
+                    # prompt on the GUI). A returned ClientObj joins the
+                    # allowlist; None means denied or the prompt timed out.
+                    if self.approval_callback is not None:
+                        try:
+                            client = await self.approval_callback(
+                                client_addr,
+                                tmp_host_name or "",
+                                tmp_uid,
+                            )
+                        except Exception as e:
+                            self._logger.log(
+                                f"approval_callback raised for {client_addr} ({e})",
+                                Logger.ERROR,
+                            )
+                            client = None
+
+                    if client is None:
                         self._logger.log(
-                            f"IP {client_addr} not in known addresses for client "
-                            f"{client.get_net_id()} (known: {client.ip_addresses}). "
-                            f"Rejecting handshake.",
+                            f"Client {tmp_uid} at {client_addr} not authorized.",
                             Logger.WARNING,
                         )
-                        await self._notify_rejection(
-                            client_addr,
-                            tmp_host_name or client.host_name,
-                            tmp_uid,
-                            "unauthorized address",
+                        await client_msg_exchange.send_handshake_message(
+                            ack=False,
+                            source="server",
                         )
+                        await asyncio.sleep(self.HANDSHAKE_DELAY)
                         await client_msg_exchange.stop()
                         await cur_stream.close()
                         return False
-                    else:
-                        # New IP for a known/confirmed client (DHCP change /
-                        # roaming) or a hostname-only client with no known IPs
-                        # yet - register this IP.
-                        self._logger.log(
-                            f"Registering new IP {client_addr} for client {client.get_net_id()}",
-                            Logger.INFO,
-                        )
-                        client.add_ip(client_addr)
 
-                # Set current active IP for this connection
+                # Address and name are information, not identity.
+                if not client.has_ip(client_addr):
+                    client.add_ip(client_addr)
                 client.ip_address = client_addr
+                if tmp_host_name and ClientObj.is_valid_name(tmp_host_name):
+                    client.host_name = tmp_host_name
 
-                # Normal flow: update client info
-                client.uid = response.payload.get("client_name", client.uid)
                 client.screen_resolution = response.payload.get(
                     "screen_resolution", "0x0"
                 )
@@ -905,16 +712,9 @@ class ConnectionHandler(BaseConnectionHandler):
                         )
 
                 return True
-            elif client is not None:
-                self._logger.log(
-                    f"Invalid handshake response from client {client.get_net_id()}",
-                    Logger.WARNING,
-                )
-                await client_msg_exchange.stop()
-                return False
             else:
                 self._logger.log(
-                    f"Invalid handshake response from unknown client {client_addr}",
+                    f"Invalid handshake response from {client_addr}",
                     Logger.WARNING,
                 )
                 await client_msg_exchange.stop()
@@ -957,12 +757,12 @@ class ConnectionHandler(BaseConnectionHandler):
         if not requested_streams:
             return True
 
-        if client.ip_address is None or not isinstance(client.ip_address, str):
-            raise ValueError("Client IP address is None")
+        key = self._stream_key(client)
+        if not key:
+            raise ValueError("Client has no stream key")
 
         # Prepara i future per gli stream in arrivo
-        if client.ip_address not in self._pending_streams:
-            self._pending_streams[client.ip_address] = {}
+        self._pending_streams.setdefault(key, {})
 
         for stream_type in requested_streams:
             if not isinstance(stream_type, int) or not StreamType.is_valid(stream_type):
@@ -975,7 +775,7 @@ class ConnectionHandler(BaseConnectionHandler):
             try:
                 # Create a future for this stream
                 stream_future = asyncio.Future()
-                self._pending_streams[client.ip_address][stream_type] = stream_future
+                self._pending_streams[key][stream_type] = stream_future
 
                 # Wait for the client to connect for this stream
                 stream_reader, stream_writer = await asyncio.wait_for(
@@ -1011,7 +811,7 @@ class ConnectionHandler(BaseConnectionHandler):
                     f"Timeout waiting for stream {stream_type} from client {client.get_net_id()}",
                     Logger.WARNING,
                 )
-                self._cleanup_pending_stream(client.ip_address, stream_type)
+                self._cleanup_pending_stream(key, stream_type)
                 return False
 
             except Exception as e:
@@ -1019,19 +819,18 @@ class ConnectionHandler(BaseConnectionHandler):
                     f"Error accepting stream {stream_type} ({e})",
                     Logger.ERROR,
                 )
-                self._cleanup_pending_stream(client.ip_address, stream_type)
+                self._cleanup_pending_stream(key, stream_type)
                 return False
 
         # Pulisci i pending streams per questo client
-        if client.ip_address in self._pending_streams:
-            del self._pending_streams[client.ip_address]
+        self._pending_streams.pop(key, None)
 
         return True
 
-    def _cleanup_pending_stream(self, ip_address: str, stream_type: int):
+    def _cleanup_pending_stream(self, key: str, stream_type: int):
         """Pulisce un pending stream specifico."""
-        if ip_address in self._pending_streams:
-            fut = self._pending_streams[ip_address].pop(stream_type, None)
+        if key in self._pending_streams:
+            fut = self._pending_streams[key].pop(stream_type, None)
             if fut:
                 if fut.done() and not fut.cancelled() and fut.exception() is None:
                     # Peer race-arrived between timeout firing and cleanup:
@@ -1043,8 +842,8 @@ class ConnectionHandler(BaseConnectionHandler):
                         pass
                 elif not fut.done():
                     fut.cancel()
-            if not self._pending_streams[ip_address]:
-                del self._pending_streams[ip_address]
+            if not self._pending_streams[key]:
+                del self._pending_streams[key]
 
     async def _handle_hartbeat_failure(
         self, client: ClientObj, err: Optional[Exception] = None
@@ -1095,8 +894,8 @@ class ConnectionHandler(BaseConnectionHandler):
 
                 for client in self.clients.get_clients():
                     # Add heartbeat trials tracking
-                    if client.get_net_id() not in heartbeat_trials:
-                        heartbeat_trials[client.get_net_id()] = 0
+                    if client.uid not in heartbeat_trials:
+                        heartbeat_trials[client.uid] = 0
 
                     if client.is_connected and client.get_connection() is not None:
                         try:
@@ -1199,20 +998,17 @@ class ConnectionHandler(BaseConnectionHandler):
                             # Update active time
                             client.set_last_connection()
                         except (ConnectionResetError, OSError) as e:
-                            if (
-                                heartbeat_trials[client.get_net_id()]
-                                < self.MAX_HEARTBEAT_MISSES
-                            ):
-                                heartbeat_trials[client.get_net_id()] += 1
+                            if heartbeat_trials[client.uid] < self.MAX_HEARTBEAT_MISSES:
+                                heartbeat_trials[client.uid] += 1
                                 self._logger.log(
                                     f"Heartbeat missed for client {client.get_net_id()} "
-                                    f"(trial {heartbeat_trials[client.get_net_id()]}/{self.MAX_HEARTBEAT_MISSES}, "
+                                    f"(trial {heartbeat_trials[client.uid]}/{self.MAX_HEARTBEAT_MISSES}, "
                                     f"exc_type={type(e).__name__}, exc={e!r})",
                                     Logger.WARNING,
                                 )
                             else:
                                 await self._handle_hartbeat_failure(client, err=e)
-                                heartbeat_trials[client.get_net_id()] = 0
+                                heartbeat_trials[client.uid] = 0
                         except Exception as e:
                             self._logger.log(
                                 f"Heartbeat error for client {client.get_net_id()} "

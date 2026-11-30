@@ -27,7 +27,7 @@ import threading
 from typing import Optional, Dict, List, Tuple, Callable, Awaitable
 
 from config import ApplicationConfig, ServerConfig
-from model.client import ClientObj, ClientsManager
+from model.client import ClientObj, ClientsManager, ScreenPosition
 from event.bus import AsyncEventBus
 from event.notification import (
     NotificationEvent,
@@ -647,15 +647,9 @@ class Server:
                         f"placement must share at least one edge with the server."
                     )
 
-        # Overlap with OTHER clients' placements. Compare on uid (stable identity)
-        # rather than net_id (hostname/ip), which collides between distinct clients
-        # behind the same NAT or sharing a hostname.
+        # Overlap with OTHER clients' placements.
         for other in self.config.get_clients():
-            if client.uid and other.uid and other.uid == client.uid:
-                continue
-            if (
-                not client.uid or not other.uid
-            ) and other.get_net_id() == client.get_net_id():
+            if other is client or (client.uid and other.uid == client.uid):
                 continue
             for op in other.placements:
                 op_norm = {
@@ -946,15 +940,6 @@ class Server:
         )
         return client
 
-    def is_client_alive(
-        self, ip_address: Optional[str] = None, hostname: Optional[str] = None
-    ) -> bool:
-        if not ip_address and not hostname:
-            raise ValueError("Either ip_address or hostname must be provided")
-
-        client = self.config.get_client(ip_address=ip_address, hostname=hostname)
-        return client.is_connected if client else False
-
     async def clear_clients(self, auto_save: bool = True) -> None:
         """Remove all clients from authorized list."""
         self.config.clients_manager.clear()
@@ -1156,14 +1141,18 @@ class Server:
             )
             return False
 
-        hostname = (meta or {}).get("hostname") or None
+        meta = meta or {}
+        name = meta.get("hostname") or None
         try:
-            client = await self.add_client(
+            # The record is created with the device id: it is the only key.
+            client = ClientObj(
+                uid=meta.get("uid") or None,
                 ip_addresses=peer_ip,
-                hostname=hostname,
-                screen_position=screen_position,
-                auto_save=True,
+                hostname=name if name and ClientObj.is_valid_name(name) else None,
+                screen_position=screen_position or ScreenPosition.CENTER,
             )
+            self.config.add_client(client=client)
+            await self.save_config()
         except Exception as e:
             self._logger.error(
                 "Failed to add approved client", peer_ip=peer_ip, error=str(e)

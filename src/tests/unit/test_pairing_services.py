@@ -127,3 +127,20 @@ async def test_server_change_leaves_the_address_settings_alone(services, host):
     assert client.config.get_server_host() == host
     assert client.config.get_server_hostname() == ""
     assert client.config.get_server_port() == 55655
+
+
+async def test_approved_client_is_stored_with_its_device_id(services):
+    server, client = services
+    device_id = client._identity.device_id
+    request = asyncio.ensure_future(
+        server._request_client_approval("10.0.0.9", "Mac di Fede", device_id)
+    )
+    for _ in range(50):
+        if server._pending_approvals:
+            break
+        await asyncio.sleep(0.01)
+    assert await server.approve_pending_client("10.0.0.9")
+    record = await asyncio.wait_for(request, 3)
+    assert record.uid == device_id
+    assert record.host_name == "Mac di Fede"
+    assert server.config.get_client(uid=device_id) is record
