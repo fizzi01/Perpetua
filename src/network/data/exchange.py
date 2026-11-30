@@ -248,8 +248,8 @@ class MessageExchange:
                 return
 
             if not new_data:
-                # await asyncio.sleep(0)
-                return
+                # read() returns b"" only at EOF: stop instead of spinning.
+                raise ConnectionResetError("peer closed the connection")
 
             if self._metrics:
                 self._metrics.record_received(len(new_data))
@@ -434,6 +434,9 @@ class MessageExchange:
                 Logger.DEBUG,
             )
             self._running = False
+            # Wake up a pending get_received_message(): None means closed.
+            if self._message_queue is not None:
+                self._message_queue.put_nowait(None)
 
     async def set_transport(
         self,

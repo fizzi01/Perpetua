@@ -575,7 +575,9 @@ class ConnectionHandler(BaseConnectionHandler):
             raise asyncio.TimeoutError()
 
         if receive_task in done and not receive_task.cancelled():
-            return receive_task.result(), False
+            message = receive_task.result()
+            # None: the receive loop saw EOF before the poller did.
+            return message, message is None
 
         # EOF observed before any handshake response: peer closed early.
         return None, True
