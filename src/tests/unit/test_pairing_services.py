@@ -113,3 +113,17 @@ async def test_running_server_trusts_a_new_pairing(services):
     finally:
         server.connection_handler = None
         await handler.stop()
+
+
+@pytest.mark.parametrize("host", ["", "10.0.0.5"])
+async def test_server_change_leaves_the_address_settings_alone(services, host):
+    server, client = services
+    server_id = client._trust.add(server._identity.cert_pem, "server-host", "server")
+    client.config.set_server_connection(host=host, hostname="", port=55655)
+
+    await client._on_server_changed(server_id)
+
+    assert client.config.get_server_uid() == server_id
+    assert client.config.get_server_host() == host
+    assert client.config.get_server_hostname() == ""
+    assert client.config.get_server_port() == 55655

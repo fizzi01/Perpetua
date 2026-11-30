@@ -2001,11 +2001,12 @@ class Client:
         )
 
     async def _on_server_changed(self, server_id: str) -> None:
-        """Another paired server answered: it becomes the configured one."""
-        peer = self._trust.get(server_id)
-        self.config.set_server_connection(
-            uid=server_id, hostname=(peer.hostname or None) if peer else None
-        )
+        """Another paired server answered: remember it as the last one used.
+
+        The server address in the settings belongs to the user and is left
+        untouched.
+        """
+        self.config.set_server_connection(uid=server_id)
         try:
             await self.config.save()
         except Exception as e:
