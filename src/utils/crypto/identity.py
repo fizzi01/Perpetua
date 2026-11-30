@@ -17,7 +17,8 @@
 
 """Device identity: one key pair and self-signed certificate per machine.
 
-The identity is the SHA-256 of the certificate, not its subject.
+The identity is the SHA-256 of the certificate, not its subject. The subject
+is still unique per key: OpenSSL looks up trust anchors by name.
 """
 
 import base64
@@ -36,13 +37,12 @@ from utils.logging import get_logger
 
 DEVICE_CERT_FILE = "device.crt"
 DEVICE_KEY_FILE = "device.key"
-DEFAULT_COMMON_NAME = "perpetua"
+COMMON_NAME_PREFIX = "perpetua-"
 
 # RFC 5280 4.1.2.5: no well-defined expiration date. Trust ends when the peer
 # is removed from the trust store, not at a date.
 _NOT_AFTER = datetime.datetime(9999, 12, 31, 23, 59, 59, tzinfo=datetime.timezone.utc)
 _BACKDATE = datetime.timedelta(days=1)
-_COMMON_NAME_MAX_LEN = 64
 
 
 def device_id_from_der(der: bytes) -> str:
@@ -74,7 +74,7 @@ class DeviceIdentity:
     def device_id(self) -> str:
         return device_id_from_pem(self.cert_pem)
 
-    def ensure(self, common_name: str = DEFAULT_COMMON_NAME) -> bool:
+    def ensure(self) -> bool:
         """Create the identity if it is missing or unusable.
 
         Returns True when a new identity was created.
@@ -85,7 +85,7 @@ class DeviceIdentity:
             self._logger.warning("Device certificate and key do not match, replacing")
         elif self.cert_path.exists() or self.key_path.exists():
             self._logger.warning("Incomplete device identity, replacing")
-        self._generate(common_name)
+        self._generate()
         self._logger.info("Device identity created", device_id=self.device_id)
         return True
 
@@ -98,10 +98,11 @@ class DeviceIdentity:
             return False
         return True
 
-    def _generate(self, common_name: str) -> None:
+    def _generate(self) -> None:
         self.cert_path.parent.mkdir(parents=True, exist_ok=True)
         key = ec.generate_private_key(ec.SECP256R1())
-        cn = (common_name or DEFAULT_COMMON_NAME)[:_COMMON_NAME_MAX_LEN]
+        key_id = x509.SubjectKeyIdentifier.from_public_key(key.public_key())
+        cn = COMMON_NAME_PREFIX + key_id.digest.hex()
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
         now = datetime.datetime.now(datetime.timezone.utc)
         cert = (
@@ -114,6 +115,11 @@ class DeviceIdentity:
             .not_valid_after(_NOT_AFTER)
             .add_extension(
                 x509.BasicConstraints(ca=False, path_length=None), critical=True
+            )
+            .add_extension(key_id, critical=False)
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(key_id),
+                critical=False,
             )
             .sign(key, hashes.SHA256())
         )

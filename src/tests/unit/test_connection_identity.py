@@ -35,9 +35,9 @@ from utils.crypto.trust import ROLE_CLIENT, ROLE_SERVER, TrustStore
 
 
 class Device:
-    def __init__(self, path, name):
+    def __init__(self, path):
         self.identity = DeviceIdentity(path)
-        self.identity.ensure(name)
+        self.identity.ensure()
         self.trust = TrustStore(path)
         self.id = self.identity.device_id
 
@@ -48,7 +48,7 @@ class Device:
 @pytest.fixture
 def devices(tmp_path):
     server, victim, attacker = (
-        Device(tmp_path / name, name) for name in ("server", "victim", "attacker")
+        Device(tmp_path / name) for name in ("server", "victim", "attacker")
     )
     for client in (victim, attacker):
         server.trust.add(client.identity.cert_pem, client.id, ROLE_CLIENT)
@@ -140,7 +140,7 @@ async def test_stream_from_another_device_at_the_same_ip_is_refused(devices, ser
 
 
 async def test_new_pairing_applies_to_the_running_server(devices, server, tmp_path):
-    newcomer = Device(tmp_path / "newcomer", "newcomer")
+    newcomer = Device(tmp_path / "newcomer")
     newcomer.trust.add(devices[0].identity.cert_pem, "server", ROLE_SERVER)
     port = server._listener.port
 
@@ -154,7 +154,7 @@ async def test_new_pairing_applies_to_the_running_server(devices, server, tmp_pa
 
 async def test_client_reports_a_server_rejection_once(devices, tmp_path):
     server_dev, _, _ = devices
-    stranger = Device(tmp_path / "stranger", "stranger")
+    stranger = Device(tmp_path / "stranger")
     stranger.trust.add(server_dev.identity.cert_pem, "server", ROLE_SERVER)
     server = ServerHandler(
         host="127.0.0.1",

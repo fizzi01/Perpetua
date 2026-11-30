@@ -59,9 +59,9 @@ class Recorder:
 
 
 class Device:
-    def __init__(self, path, name):
+    def __init__(self, path):
         self.identity = DeviceIdentity(path)
-        self.identity.ensure(name)
+        self.identity.ensure()
         self.trust = TrustStore(path)
 
     def context(self, purpose):
@@ -70,10 +70,10 @@ class Device:
 
 @pytest.fixture
 def devices(tmp_path):
-    client, server = Device(tmp_path / "c", "client"), Device(tmp_path / "s", "server")
+    client, server = Device(tmp_path / "c"), Device(tmp_path / "s")
     client.trust.add(server.identity.cert_pem, "server", ROLE_SERVER)
     server.trust.add(client.identity.cert_pem, "client", ROLE_CLIENT)
-    stranger = Device(tmp_path / "x", "stranger")
+    stranger = Device(tmp_path / "x")
     stranger.trust.add(server.identity.cert_pem, "server", ROLE_SERVER)
     return client, server, stranger
 

@@ -1657,7 +1657,7 @@ class Client:
 
                 async with self._guarded_handler():
                     if self.config.ssl_enabled:
-                        self._identity.ensure(self.config.get_hostname())
+                        self._identity.ensure()
                     await self._handle_certificate_check()
 
                 async with self._guarded_handler():

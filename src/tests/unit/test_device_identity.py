@@ -35,42 +35,56 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissio
 # ---------------------------------------------------------------------------
 def test_ensure_creates_then_keeps(tmp_path):
     identity = DeviceIdentity(tmp_path)
-    assert identity.ensure("host") is True
+    assert identity.ensure() is True
     device_id = identity.device_id
     assert is_device_id(device_id)
-    assert identity.ensure("host") is False
+    assert identity.ensure() is False
     assert identity.device_id == device_id
 
 
 def test_certificate_has_no_expiry(tmp_path):
     identity = DeviceIdentity(tmp_path)
-    identity.ensure("host")
+    identity.ensure()
     cert = x509.load_pem_x509_certificate(identity.cert_pem)
     assert cert.not_valid_after_utc.year == 9999
+
+
+def test_subject_is_unique_per_key(tmp_path):
+    certs = []
+    for name in ("a", "b"):
+        identity = DeviceIdentity(tmp_path / name)
+        identity.ensure()
+        certs.append(x509.load_pem_x509_certificate(identity.cert_pem))
+    assert certs[0].subject != certs[1].subject
+    for cert in certs:
+        key_id = cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+        authority = cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
+        assert authority.value.key_identifier == key_id.value.digest
+        assert key_id.value.digest.hex() in cert.subject.rfc4514_string()
 
 
 @posix_only
 def test_key_is_private(tmp_path):
     identity = DeviceIdentity(tmp_path)
-    identity.ensure("host")
+    identity.ensure()
     assert stat.S_IMODE(os.stat(identity.key_path).st_mode) == 0o600
 
 
 def test_incomplete_identity_is_replaced(tmp_path):
     identity = DeviceIdentity(tmp_path)
-    identity.ensure("host")
+    identity.ensure()
     old_id = identity.device_id
     identity.cert_path.unlink()
-    assert identity.ensure("host") is True
+    assert identity.ensure() is True
     assert identity.device_id != old_id
 
 
 def test_mismatched_key_is_replaced(tmp_path):
     first, second = DeviceIdentity(tmp_path / "a"), DeviceIdentity(tmp_path / "b")
-    first.ensure("a")
-    second.ensure("b")
+    first.ensure()
+    second.ensure()
     first.key_path.write_bytes(second.key_path.read_bytes())
-    assert first.ensure("a") is True
+    assert first.ensure() is True
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +93,7 @@ def test_mismatched_key_is_replaced(tmp_path):
 @pytest.fixture
 def peer_pem(tmp_path):
     identity = DeviceIdentity(tmp_path / "peer")
-    identity.ensure("peer")
+    identity.ensure()
     return identity.cert_pem
 
 

@@ -33,9 +33,9 @@ from utils.crypto.trust import ROLE_CLIENT, ROLE_SERVER, TrustStore
 
 
 class Device:
-    def __init__(self, path, name):
+    def __init__(self, path):
         self.identity = DeviceIdentity(path)
-        self.identity.ensure(name)
+        self.identity.ensure()
         self.trust = TrustStore(path)
 
     def trust_peer(self, other, role):
@@ -49,7 +49,7 @@ class Device:
 
 
 def paired(tmp_path):
-    client, server = Device(tmp_path / "c", "client"), Device(tmp_path / "s", "server")
+    client, server = Device(tmp_path / "c"), Device(tmp_path / "s")
     client.trust_peer(server, ROLE_SERVER)
     server.trust_peer(client, ROLE_CLIENT)
     return client, server
@@ -92,8 +92,8 @@ async def test_paired_devices_connect(tmp_path):
 
 async def test_one_identity_many_servers(tmp_path):
     # Pairing with a second server must not break the first one.
-    client = Device(tmp_path / "c", "client")
-    servers = [Device(tmp_path / name, name) for name in ("s1", "s2")]
+    client = Device(tmp_path / "c")
+    servers = [Device(tmp_path / name) for name in ("s1", "s2")]
     for server in servers:
         client.trust_peer(server, ROLE_SERVER)
         server.trust_peer(client, ROLE_CLIENT)
@@ -102,9 +102,26 @@ async def test_one_identity_many_servers(tmp_path):
         assert data == b"ok\n"
 
 
+async def test_many_pinned_peers_are_told_apart(tmp_path):
+    # Anchors are looked up by subject: each one must match only its own peer.
+    clients = [Device(tmp_path / f"c{i}") for i in range(4)]
+    servers = [Device(tmp_path / f"s{i}") for i in range(4)]
+    for client in clients:
+        for server in servers:
+            client.trust_peer(server, ROLE_SERVER)
+            server.trust_peer(client, ROLE_CLIENT)
+    for client in clients:
+        for server in servers:
+            data, seen = await exchange(
+                server.server_context(), client.client_context()
+            )
+            assert data == b"ok\n"
+            assert seen == client.identity.device_id
+
+
 async def test_unpaired_client_is_rejected(tmp_path):
     client, server = paired(tmp_path)
-    stranger = Device(tmp_path / "x", "stranger")
+    stranger = Device(tmp_path / "x")
     stranger.trust_peer(server, ROLE_SERVER)
     data, seen = await exchange(server.server_context(), stranger.client_context())
     assert data == b""
@@ -113,7 +130,7 @@ async def test_unpaired_client_is_rejected(tmp_path):
 
 async def test_unpaired_server_is_rejected(tmp_path):
     client, server = paired(tmp_path)
-    impostor = Device(tmp_path / "x", "server")
+    impostor = Device(tmp_path / "x")
     impostor.trust_peer(client, ROLE_CLIENT)
     with pytest.raises(ssl.SSLCertVerificationError):
         await exchange(impostor.server_context(), client.client_context())
@@ -166,7 +183,7 @@ async def test_dates_do_not_matter(tmp_path, offset_days):
     now = datetime.datetime.now(datetime.timezone.utc)
     start = now + datetime.timedelta(days=offset_days)
     _write_dated_identity(tmp_path / "c", start, start + datetime.timedelta(days=1))
-    client, server = Device(tmp_path / "c", "client"), Device(tmp_path / "s", "server")
+    client, server = Device(tmp_path / "c"), Device(tmp_path / "s")
     client.trust_peer(server, ROLE_SERVER)
     server.trust_peer(client, ROLE_CLIENT)
     data, _ = await exchange(server.server_context(), client.client_context())

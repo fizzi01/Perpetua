@@ -150,7 +150,7 @@ class Server:
 
         if self.config.ssl_enabled:
             try:
-                self._identity.ensure(socket.gethostname())
+                self._identity.ensure()
             except OSError as e:
                 # Construction must never fail
                 self._logger.error(
@@ -259,7 +259,7 @@ class Server:
     def enable_ssl(self) -> bool:
         """Enable SSL on next start. Caller must save config manually."""
         try:
-            self._identity.ensure(socket.gethostname())
+            self._identity.ensure()
         except OSError:
             self.config.disable_ssl()
             self._logger.error(
@@ -1311,7 +1311,7 @@ class Server:
 
         if self.config.ssl_enabled:
             try:
-                self._identity.ensure(socket.gethostname())
+                self._identity.ensure()
             except OSError as e:
                 error_msg = f"Cannot set up the device identity: {e}"
                 self._logger.error(error_msg)

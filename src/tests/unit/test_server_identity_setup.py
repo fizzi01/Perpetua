@@ -15,11 +15,10 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-"""The server device identity does not depend on the network or the hostname."""
+"""The server device identity does not depend on the network."""
 
 import pytest
 
-from service import server as server_module
 from service.server import Server
 from utils import net as net_module
 from utils.crypto.trust import is_device_id
@@ -29,7 +28,6 @@ from utils.crypto.trust import is_device_id
 def offline(monkeypatch):
     """A machine with no usable network interface."""
     monkeypatch.setattr(net_module, "list_local_interfaces", lambda *_a, **_k: [])
-    monkeypatch.setattr(server_module.socket, "gethostname", lambda: "test-host.local")
 
 
 def _make_server(app_config, server_config) -> Server:
@@ -45,14 +43,6 @@ def test_identity_is_created_without_network(offline, app_config, server_config)
     server = _make_server(app_config, server_config)
     assert is_device_id(server._identity.device_id)
     assert server_config.ssl_enabled is True
-
-
-def test_identity_survives_an_unusable_hostname(
-    offline, app_config, server_config, monkeypatch
-):
-    monkeypatch.setattr(server_module.socket, "gethostname", lambda: "bad host_name")
-    server = _make_server(app_config, server_config)
-    assert is_device_id(server._identity.device_id)
 
 
 def test_identity_is_stable_across_restarts(offline, app_config, server_config):
