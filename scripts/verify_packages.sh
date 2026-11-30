@@ -260,7 +260,7 @@ if [ "$KIND" = "appimage" ]; then
   echo "  [2/4] dlopen'd libraries + helper binaries…"
   BUNDLE="$ROOT/usr/lib/Perpetua"
   manifest_fail=0
-  for soname in libei.so.1 liboeffis.so.1 libayatana-appindicator3.so.1; do
+  for soname in libei.so.1 libayatana-appindicator3.so.1; do
     if [ ! -f "$BUNDLE/$soname" ]; then
       echo "  ::error:: $soname is dlopen'd at runtime but not bundled"
       manifest_fail=1

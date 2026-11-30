@@ -242,7 +242,7 @@ Depends: libc6,
  libayatana-appindicator3-1,
  libssl3 | libssl3t64,
  kbd
-Recommends: liboeffis1, xclip, wl-clipboard
+Recommends: xclip, wl-clipboard
 Description: ${DESCRIPTION_SHORT}
 ${DESCRIPTION_LONG}
 EOF

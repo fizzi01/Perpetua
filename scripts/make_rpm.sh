@@ -186,7 +186,6 @@ Requires:       openssl-libs
 Requires:       kbd
 Recommends:     xclip
 Recommends:     wl-clipboard
-Recommends:     liboeffis
 
 %description
 ${DESCRIPTION_LONG}

@@ -19,9 +19,9 @@ BINARY_NAME="Perpetua"
 HOMEPAGE="https://github.com/fizzi01/Perpetua"
 DESCRIPTION_SHORT="Cross-platform mouse, keyboard, and clipboard sharing"
 
-# Class 2: dlopen'd by soname, so no ELF names them. libei/liboeffis come
-# from snegg's ctypes bindings, libayatana from libappindicator-sys.
-DLOPEN_SONAMES=(libei.so.1 liboeffis.so.1 libayatana-appindicator3.so.1)
+# Class 2: dlopen'd by soname, so no ELF names them. libei comes from snegg's
+# ctypes bindings, libayatana from libappindicator-sys.
+DLOPEN_SONAMES=(libei.so.1 libayatana-appindicator3.so.1)
 # Class 3: looked up on PATH at runtime.
 EXTERNAL_BINARIES=(dumpkeys)
 # Installed at runtime, not at install time: an AppImage has no postinst.
