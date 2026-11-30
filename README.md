@@ -47,7 +47,7 @@ Built with Python using uvloop (macOS/Linux) and winloop (Windows) as event loop
   - **Arch Linux**: install `perpetua-bin` from the AUR (see [`scripts/aur/PKGBUILD`](scripts/aur/PKGBUILD)).
   - **Any distro**: download the `Perpetua-*.AppImage`, `chmod +x`, and run it.
 
-  Baseline: `glibc >= 2.39` (Ubuntu 24.04, Fedora 40, Debian 13, Arch). The `libei` and `liboeffis` runtime libs are required for Wayland InputCapture on GNOME/KDE; the `.deb` declares them as `Depends:` / `Recommends:`, the `.rpm` mirrors this.
+  Baseline: `glibc >= 2.39` (Ubuntu 24.04, Fedora 40, Debian 13, Arch). The `libei` runtime library is required on Wayland (GNOME/KDE), on both the server (capture) and the client (input injection); the `.deb` declares it as `Depends:`, the `.rpm` and the AUR package mirror this.
 
 The GUI will guide you through choosing server or client mode and the initial configuration.
 
@@ -96,7 +96,7 @@ Supported desktop environments: **GNOME >= 45** or **KDE Plasma >= 6.1**.
 Other Wayland compositors (wlroots-based, Hyprland, Sway, etc.) are not yet supported.
 
 > [!NOTE]
-> **Linux (Wayland):** requires `libei` and `liboeffis` installed on the system.
+> **Linux (Wayland):** requires `libei` installed on the system.
 
 ### Known Issues
 

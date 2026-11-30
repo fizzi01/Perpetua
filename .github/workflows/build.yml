@@ -222,7 +222,7 @@ jobs:
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             automake libtool fakeroot patchelf \
             python3.12 python3.12-venv python3.12-dev python3-pip pipx \
-            libei1 liboeffis1 kbd
+            libei1 kbd
           # Build deps: make_appimage.sh copies them into the bundle. Nothing
           # links against them, so the -dev packages don't pull them in.
           # Node ${{ env.NODE_VERSION }} from NodeSource (the apt default is
@@ -515,7 +515,7 @@ jobs:
           set -eu
           BUNDLE=squashfs-root/usr/lib/Perpetua
           fail=0
-          for soname in libei.so.1 liboeffis.so.1 libayatana-appindicator3.so.1; do
+          for soname in libei.so.1 libayatana-appindicator3.so.1; do
             if [ ! -f "$BUNDLE/$soname" ]; then
               echo "::error::$soname is dlopen'd at runtime but not bundled"
               fail=1

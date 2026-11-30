@@ -18,9 +18,9 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/fizzi01/Perpetua"
 license=('GPL-3.0-or-later')
 
-# Runtime deps. libei + liboeffis power the Wayland InputCapture backend on
-# GNOME/KDE; xclip / wl-clipboard back the cross-platform clipboard. The Tauri
-# webview pulls in webkit2gtk-4.1.
+# Runtime deps. libei powers the Wayland backend on GNOME/KDE (capture on the
+# server, injection on the client); xclip / wl-clipboard back the
+# cross-platform clipboard. The Tauri webview pulls in webkit2gtk-4.1.
 depends=(
   'libei'
   'webkit2gtk-4.1'
@@ -36,7 +36,6 @@ depends=(
 optdepends=(
   'xclip: clipboard sync on X11'
   'wl-clipboard: clipboard sync on Wayland'
-  'liboeffis: Wayland portal helper for InputCapture'
 )
 provides=("perpetua=${pkgver}")
 conflicts=('perpetua')
