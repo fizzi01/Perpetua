@@ -307,7 +307,8 @@ class Builder:
                     "--macos-create-app-bundle",
                     f"--macos-app-version={self.version}",
                     "--macos-prohibit-multiple-instances",
-                    "--macos-signed-app-name=com.federicoizzi.Perpetua",
+                    # Pinned to Tauri's identifier by test_portal_identity.
+                    f"--macos-signed-app-name={ApplicationConfig.app_id}",
                     f"--macos-app-name={APP_NAME}",
                     f"--macos-app-icon={self.icons_dir / 'icon.icns'}",
                     "--macos-app-mode=gui",
