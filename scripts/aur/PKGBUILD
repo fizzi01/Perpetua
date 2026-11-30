@@ -9,6 +9,8 @@
 # a separate ``perpetua`` package later.
 
 pkgname=perpetua-bin
+# Tauri identifier: the desktop entry and the portal app id are named after it.
+_appid=com.federicoizzi.Perpetua
 pkgver=1.0.0
 pkgrel=1
 pkgdesc="Cross-platform mouse, keyboard, and clipboard sharing (KVM software)"
@@ -66,9 +68,11 @@ package() {
   install -d "${pkgdir}/usr/bin"
   ln -sf "/opt/Perpetua/Perpetua" "${pkgdir}/usr/bin/perpetua"
 
-  # Desktop integration files
-  install -Dm644 "squashfs-root/perpetua.desktop" \
-    "${pkgdir}/usr/share/applications/perpetua.desktop"
+  # Desktop integration files. The entry is named after the app id (Tauri's
+  # identifier): the window matches it, and the XDG portal Registry accepts
+  # that id only if an entry of that name exists.
+  install -Dm644 "squashfs-root/${_appid}.desktop" \
+    "${pkgdir}/usr/share/applications/${_appid}.desktop"
   install -Dm644 "squashfs-root/usr/share/icons/hicolor/256x256/apps/perpetua.png" \
     "${pkgdir}/usr/share/icons/hicolor/256x256/apps/perpetua.png"
   if [ -f "squashfs-root/usr/share/metainfo/perpetua.metainfo.xml" ]; then
