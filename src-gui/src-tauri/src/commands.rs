@@ -139,17 +139,17 @@ pub async fn add_client(
 
 #[tauri::command]
 pub async fn approve_client(
-    peer_ip: String,
+    client_uid: String,
     s: tauri::State<'_, AtomicAsyncWriter>,
 ) -> Result<(), String> {
-    if peer_ip.is_empty() {
-        return Err("peer_ip must be provided".to_string());
+    if client_uid.is_empty() {
+        return Err("client_uid must be provided".to_string());
     }
     let command = CommandEvent::build(
         CommandType::ApproveClient,
         &format!(
-            r#"{{ "peer_ip": {} }}"#,
-            handle_string_param(peer_ip),
+            r#"{{ "client_uid": {} }}"#,
+            handle_string_param(client_uid),
         ),
     );
     let command = EventParser::serialize(&command).map_err(|e| {
@@ -203,15 +203,15 @@ pub async fn set_client_layout(
 
 #[tauri::command]
 pub async fn deny_client(
-    peer_ip: String,
+    client_uid: String,
     s: tauri::State<'_, AtomicAsyncWriter>,
 ) -> Result<(), String> {
-    if peer_ip.is_empty() {
-        return Err("peer_ip must be provided".to_string());
+    if client_uid.is_empty() {
+        return Err("client_uid must be provided".to_string());
     }
     let command = CommandEvent::build(
         CommandType::DenyClient,
-        &format!(r#"{{ "peer_ip": {} }}"#, handle_string_param(peer_ip)),
+        &format!(r#"{{ "client_uid": {} }}"#, handle_string_param(client_uid)),
     );
     let command = EventParser::serialize(&command).map_err(|e| {
         format!(

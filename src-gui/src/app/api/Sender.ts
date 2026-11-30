@@ -42,14 +42,14 @@ export function removeClient(client_uid: string, hostname: string, ip_address: s
     return invoke(getType(CommandType, CommandType.RemoveClient), {clientUid: client_uid, hostname, ipAddress: ip_address});
 }
 
-export function approveClient(peer_ip: string): Promise<void> {
+export function approveClient(client_uid: string): Promise<void> {
     return invoke(getType(CommandType, CommandType.ApproveClient), {
-        peerIp: peer_ip,
+        clientUid: client_uid,
     });
 }
 
-export function denyClient(peer_ip: string): Promise<void> {
-    return invoke(getType(CommandType, CommandType.DenyClient), {peerIp: peer_ip});
+export function denyClient(client_uid: string): Promise<void> {
+    return invoke(getType(CommandType, CommandType.DenyClient), {clientUid: client_uid});
 }
 
 /** Persist a client's workspace placements. UID is preferred; hostname/IP fallbacks for unpaired clients. */

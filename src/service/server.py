@@ -500,8 +500,13 @@ class Server:
             screen_position=screen_position,
         )
         if client:
-            if self._running and self.connection_handler is not None:
-                await self.connection_handler.force_disconnect_client(client)
+            # Both records go: the pinned certificate and the configuration.
+            if client.uid:
+                self._trust.remove(client.uid)
+            if self.connection_handler is not None:
+                self.connection_handler.reload_trust()
+                if self._running:
+                    await self.connection_handler.force_disconnect_client(client)
             self.config.remove_client(client=client)
             # Drop the per-uid lock so it doesn't grow unbounded across
             # add/remove cycles. Safe: no other coroutine should hold a
@@ -1045,24 +1050,24 @@ class Server:
     ) -> Optional[ClientObj]:
         """Ask the admin (via GUI) whether to accept an unknown client.
 
-        Blocks on a Future resolved by approve/deny_pending_client.
-        Returns the added ClientObj on approve, None on deny / timeout.
+        Pending requests are keyed by device id. Blocks on a Future resolved
+        by approve/deny_pending_client. Returns the added ClientObj on
+        approve, None on deny / timeout.
         """
-        request_id = f"{peer_ip}-{int(asyncio.get_running_loop().time() * 1000)}"
+        request_id = f"{uid}-{int(asyncio.get_running_loop().time() * 1000)}"
 
         async with self._pending_approvals_lock:
-            existing = self._pending_approvals.get(peer_ip)
+            existing = self._pending_approvals.get(uid)
             if existing is not None and not existing.done():
-                # Second handshake from same IP while admin is deciding:
-                # piggy-back on the same Future to avoid stacking prompts.
-                self._logger.info(
-                    f"Reusing pending approval for {peer_ip} (hostname={hostname})"
-                )
+                # Second handshake from the same device while the admin is
+                # deciding: piggy-back on the same Future.
+                self._logger.info("Reusing pending approval", uid=uid)
                 fut = existing
             else:
                 fut = asyncio.get_running_loop().create_future()
-                self._pending_approvals[peer_ip] = fut
-                self._pending_approval_meta[peer_ip] = {
+                self._pending_approvals[uid] = fut
+                self._pending_approval_meta[uid] = {
+                    "peer_ip": peer_ip,
                     "hostname": hostname,
                     "uid": uid,
                     "request_id": request_id,
@@ -1085,35 +1090,34 @@ class Server:
             )
             return result
         except asyncio.TimeoutError:
-            self._logger.warning(
-                f"Approval request for {peer_ip} timed out - denying by default"
-            )
-            await self._resolve_pending_approval(peer_ip, None, reason="timeout")
+            self._logger.warning("Approval request timed out, denying", uid=uid)
+            await self._resolve_pending_approval(uid, None, reason="timeout")
             return None
         finally:
             # If the waiter was cancelled mid-flight the resolver may
             # never run; unconditional pop here closes the leak path.
             async with self._pending_approvals_lock:
-                self._pending_approvals.pop(peer_ip, None)
-                self._pending_approval_meta.pop(peer_ip, None)
+                self._pending_approvals.pop(uid, None)
+                self._pending_approval_meta.pop(uid, None)
 
     async def _resolve_pending_approval(
         self,
-        peer_ip: str,
+        uid: str,
         client: Optional[ClientObj],
         screen_position: str = "",
         reason: str = "",
     ) -> bool:
         """Resolve a pending approval Future. Returns True if one existed."""
         async with self._pending_approvals_lock:
-            fut = self._pending_approvals.pop(peer_ip, None)
-            meta = self._pending_approval_meta.pop(peer_ip, None) or {}
+            fut = self._pending_approvals.pop(uid, None)
+            meta = self._pending_approval_meta.pop(uid, None) or {}
         if fut is None or fut.done():
             return False
         fut.set_result(client)
         await self._send_notification(
             ClientApprovalResolvedEvent(
-                peer_ip=peer_ip,
+                peer_ip=meta.get("peer_ip", ""),
+                uid=uid,
                 approved=client is not None,
                 request_id=meta.get("request_id", ""),
                 screen_position=screen_position,
@@ -1123,9 +1127,9 @@ class Server:
         return True
 
     async def approve_pending_client(
-        self, peer_ip: str, screen_position: Optional[str] = None
+        self, uid: str, screen_position: Optional[str] = None
     ) -> bool:
-        """Approve an unknown client awaiting admin OK.
+        """Approve a device awaiting admin OK.
 
         Adds the client to the allowlist before unblocking the
         handshake. ``screen_position`` is optional legacy metadata;
@@ -1133,51 +1137,44 @@ class Server:
         Editor.
         """
         async with self._pending_approvals_lock:
-            meta = self._pending_approval_meta.get(peer_ip)
-            fut = self._pending_approvals.get(peer_ip)
+            meta = self._pending_approval_meta.get(uid) or {}
+            fut = self._pending_approvals.get(uid)
         if fut is None or fut.done():
-            self._logger.warning(
-                f"No pending approval for {peer_ip} (or already resolved)"
-            )
+            self._logger.warning("No pending approval (or already resolved)", uid=uid)
             return False
 
-        meta = meta or {}
         try:
             # The record is created with the device id: it is the only key.
             client = ClientObj(
-                uid=meta.get("uid") or None,
-                ip_addresses=peer_ip,
+                uid=uid,
+                ip_addresses=meta.get("peer_ip") or None,
                 hostname=meta.get("hostname"),
                 screen_position=screen_position or ScreenPosition.CENTER,
             )
             self.config.add_client(client=client)
             await self.save_config()
         except Exception as e:
-            self._logger.error(
-                "Failed to add approved client", peer_ip=peer_ip, error=str(e)
-            )
-            await self._resolve_pending_approval(
-                peer_ip, None, reason=f"add_failed: {e}"
-            )
+            self._logger.error("Failed to add approved client", uid=uid, error=str(e))
+            await self._resolve_pending_approval(uid, None, reason=f"add_failed: {e}")
             return False
 
         await self._resolve_pending_approval(
-            peer_ip,
+            uid,
             client,
             screen_position=screen_position or "",
             reason="approved",
         )
         return True
 
-    async def deny_pending_client(self, peer_ip: str, reason: str = "denied") -> bool:
-        """Deny an unknown client awaiting approval."""
-        return await self._resolve_pending_approval(peer_ip, None, reason=reason)
+    async def deny_pending_client(self, uid: str, reason: str = "denied") -> bool:
+        """Deny a device awaiting approval."""
+        return await self._resolve_pending_approval(uid, None, reason=reason)
 
     def get_pending_approvals(self) -> list[Dict[str, str]]:
         """Snapshot of currently pending approvals (for status queries)."""
         return [
-            {"peer_ip": ip, **(self._pending_approval_meta.get(ip, {}))}
-            for ip, fut in self._pending_approvals.items()
+            dict(self._pending_approval_meta.get(uid, {}))
+            for uid, fut in self._pending_approvals.items()
             if not fut.done()
         ]
 

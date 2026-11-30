@@ -558,6 +558,7 @@ class ClientApprovalResolvedEvent(NotificationEvent):
         self,
         peer_ip: str,
         approved: bool,
+        uid: str = "",
         request_id: str = "",
         screen_position: str = "",
         reason: str = "",
@@ -565,6 +566,7 @@ class ClientApprovalResolvedEvent(NotificationEvent):
     ):
         data = {
             "peer_ip": peer_ip,
+            "uid": uid,
             "approved": approved,
             "request_id": request_id,
             "screen_position": screen_position,
@@ -576,7 +578,7 @@ class ClientApprovalResolvedEvent(NotificationEvent):
             event_type=NotificationEventType.CLIENT_APPROVAL_RESOLVED,
             data=data,
             source="server",
-            message=f"Client {peer_ip} {verb}",
+            message=f"Client {uid or peer_ip} {verb}",
         )
 
 

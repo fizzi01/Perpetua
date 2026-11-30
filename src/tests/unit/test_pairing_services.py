@@ -24,6 +24,7 @@ import ssl
 import pytest
 
 from config import ApplicationConfig, ClientConfig, ServerConfig
+from model.client import ClientObj
 from model.client import ClientsManager
 from network.connection.server import ConnectionHandler
 from service.client import Client
@@ -139,8 +140,54 @@ async def test_approved_client_is_stored_with_its_device_id(services):
         if server._pending_approvals:
             break
         await asyncio.sleep(0.01)
-    assert await server.approve_pending_client("10.0.0.9")
+    assert await server.approve_pending_client(device_id)
     record = await asyncio.wait_for(request, 3)
     assert record.uid == device_id
     assert record.host_name == "Mac di Fede"
     assert server.config.get_client(uid=device_id) is record
+
+
+async def test_two_devices_from_one_address_get_two_prompts(services):
+    server, _ = services
+    first, second = "A" * 52, "B" * 52
+    requests = [
+        asyncio.ensure_future(server._request_client_approval("10.0.0.9", name, uid))
+        for name, uid in (("first", first), ("second", second))
+    ]
+    for _ in range(50):
+        if len(server._pending_approvals) == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert {p["uid"] for p in server.get_pending_approvals()} == {first, second}
+
+    assert await server.deny_pending_client(second)
+    assert await server.approve_pending_client(first)
+    approved, denied = await asyncio.wait_for(asyncio.gather(*requests), 3)
+    assert approved.uid == first and denied is None
+
+
+async def test_removed_client_is_refused_by_tls(services):
+    server, client = services
+    handler = ConnectionHandler(
+        host="127.0.0.1",
+        port=0,
+        allowlist=server.config.clients_manager,
+        identity=server._identity,
+        trust=server._trust,
+        ssl_enabled=True,
+    )
+    assert await handler.start()
+    server.connection_handler = handler
+    try:
+        assert await pair(server, client) is True
+        device_id = client._identity.device_id
+        server.config.add_client(client=ClientObj(uid=device_id))
+        port = handler._listener.port
+        assert await first_byte(port, client) != b""
+
+        assert await server.remove_client(uid=device_id, auto_save=False)
+        assert not server._trust.contains(device_id)
+        assert await first_byte(port, client) == b""
+    finally:
+        server.connection_handler = None
+        await handler.stop()

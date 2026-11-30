@@ -423,6 +423,7 @@ export interface ClientApprovalRequest {
 
 export interface ClientApprovalResolved {
     peer_ip: string;
+    uid: string;
     approved: boolean;
     request_id: string;
     // Legacy — kept for backward compatibility; new approvals open the Layout Editor instead.

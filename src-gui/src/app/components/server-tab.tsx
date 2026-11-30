@@ -158,7 +158,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
     const [otpRemaining, setOtpRemaining] = useState(0);
     const [pairingRequester, setPairingRequester] = useState('');
     // Pending client-approval prompts: unknown clients trying to connect that
-    // the admin must allow/deny. Keyed by peer_ip so duplicate handshakes
+    // the admin must allow/deny. Keyed by device id so duplicate handshakes
     // collapse onto the same prompt.
     const [pendingApprovals, setPendingApprovals] = useState<ClientApprovalRequest[]>([]);
     const [clientIpTags, setClientIpTags] = useState<string[]>([]);
@@ -266,15 +266,15 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
     useEffect(() => {
         const snapshot = state.pending_approvals ?? [];
         setPendingApprovals((prev) => {
-            const byIp = new Map<string, ClientApprovalRequest>();
+            const byUid = new Map<string, ClientApprovalRequest>();
             for (const r of snapshot) {
-                if (r && r.peer_ip) byIp.set(r.peer_ip, r);
+                if (r && r.uid) byUid.set(r.uid, r);
             }
             // Live entries win on overlap - they carry the freshest request_id.
             for (const r of prev) {
-                if (r && r.peer_ip) byIp.set(r.peer_ip, r);
+                if (r && r.uid) byUid.set(r.uid, r);
             }
-            const merged = Array.from(byIp.values());
+            const merged = Array.from(byUid.values());
             if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
             return merged;
         });
@@ -673,7 +673,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             // handshake open until we allow or deny via the inline card.
             subscribe(EventType.ClientApprovalRequested, false, (event) => {
                 const info = event.data as ClientApprovalRequest | undefined;
-                if (!info || !info.peer_ip) return;
+                if (!info || !info.uid) return;
                 clientCallbacks.current?.approval(info);
             });
 
@@ -681,7 +681,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             // window, etc.). Drop the inline card if it's still up.
             subscribe(EventType.ClientApprovalResolved, false, (event) => {
                 const info = event.data as ClientApprovalResolved | undefined;
-                if (!info || !info.peer_ip) return;
+                if (!info || !info.uid) return;
                 clientCallbacks.current?.resolved(info);
             });
 
@@ -748,9 +748,9 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     const handleApprovalRequest = (info: ClientApprovalRequest) => {
         setPendingApprovals((prev) => {
-            // Collapse repeated requests from the same IP onto the latest
+            // Collapse repeated requests from the same device onto the latest
             // request_id so the card always reflects the most recent attempt.
-            const filtered = prev.filter((r) => r.peer_ip !== info.peer_ip);
+            const filtered = prev.filter((r) => r.uid !== info.uid);
             return [...filtered, info];
         });
         const who = info.hostname || info.peer_ip;
@@ -763,7 +763,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     const handleApprovalResolved = (info: ClientApprovalResolved) => {
         setPendingApprovals((prev) =>
-            prev.filter((r) => r.peer_ip !== info.peer_ip)
+            prev.filter((r) => r.uid !== info.uid)
         );
     };
 
@@ -790,9 +790,9 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         // Optimistically remove the card; the resolved-event will also remove
         // it but we want immediate UI feedback.
         setPendingApprovals((prev) =>
-            prev.filter((r) => r.peer_ip !== req.peer_ip)
+            prev.filter((r) => r.uid !== req.uid)
         );
-        approveClientCommand(req.peer_ip).then(() => {
+        approveClientCommand(req.uid).then(() => {
             // Auto-open the Layout Editor so the admin can place the new client's monitors right away.
             openLayoutEditorWindow(req.uid || undefined).catch((err) => {
                 console.error('Failed to auto-open layout editor', err);
@@ -802,16 +802,16 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             addNotification('error', 'Failed to approve client');
             // Restore the card so the admin can retry.
             setPendingApprovals((prev) =>
-                prev.some((r) => r.peer_ip === req.peer_ip) ? prev : [...prev, req]
+                prev.some((r) => r.uid === req.uid) ? prev : [...prev, req]
             );
         });
     };
 
     const handleDenyClient = (req: ClientApprovalRequest) => {
         setPendingApprovals((prev) =>
-            prev.filter((r) => r.peer_ip !== req.peer_ip)
+            prev.filter((r) => r.uid !== req.uid)
         );
-        denyClientCommand(req.peer_ip).catch((err) => {
+        denyClientCommand(req.uid).catch((err) => {
             console.error('Error denying client:', err);
             addNotification('error', 'Failed to deny client');
         });
@@ -1299,7 +1299,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             <AnimatePresence>
                 {pendingApprovals.map((req) => (
                     <PendingApprovalCard
-                        key={`${req.peer_ip}-${req.request_id}`}
+                        key={`${req.uid}-${req.request_id}`}
                         request={req}
                         onApprove={() => handleApproveClient(req)}
                         onDeny={() => handleDenyClient(req)}

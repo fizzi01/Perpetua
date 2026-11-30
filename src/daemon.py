@@ -2237,31 +2237,31 @@ class Daemon:
             return
 
         try:
-            peer_ip = params.get("peer_ip") or params.get("ip_address")
+            client_uid = params.get("client_uid")
             # Optional: omitted means unplaced; GUI opens the Layout Editor.
             screen_position = params.get("screen_position")
-            if not peer_ip:
+            if not client_uid:
                 await self._notification_manager.notify_command_error(
-                    command, "Must provide peer_ip"
+                    command, "Must provide client_uid"
                 )
                 return
 
             ok = await self._server.approve_pending_client(
-                peer_ip=peer_ip, screen_position=screen_position
+                uid=client_uid, screen_position=screen_position
             )
             if ok:
                 await self._notification_manager.notify_command_success(
                     command,
-                    f"Client {peer_ip} approved at {screen_position}",
+                    f"Client {client_uid} approved at {screen_position}",
                     result_data={
-                        "peer_ip": peer_ip,
+                        "client_uid": client_uid,
                         "screen_position": screen_position,
                     },
                 )
             else:
                 await self._notification_manager.notify_command_error(
                     command,
-                    f"No pending approval for {peer_ip} (already resolved or timed out)",
+                    f"No pending approval for {client_uid} (already resolved or timed out)",
                 )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
@@ -2278,24 +2278,24 @@ class Daemon:
             return
 
         try:
-            peer_ip = params.get("peer_ip") or params.get("ip_address")
-            if not peer_ip:
+            client_uid = params.get("client_uid")
+            if not client_uid:
                 await self._notification_manager.notify_command_error(
-                    command, "Must provide peer_ip"
+                    command, "Must provide client_uid"
                 )
                 return
 
-            ok = await self._server.deny_pending_client(peer_ip=peer_ip)
+            ok = await self._server.deny_pending_client(uid=client_uid)
             if ok:
                 await self._notification_manager.notify_command_success(
                     command,
-                    f"Client {peer_ip} denied",
-                    result_data={"peer_ip": peer_ip},
+                    f"Client {client_uid} denied",
+                    result_data={"client_uid": client_uid},
                 )
             else:
                 await self._notification_manager.notify_command_error(
                     command,
-                    f"No pending approval for {peer_ip}",
+                    f"No pending approval for {client_uid}",
                 )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
