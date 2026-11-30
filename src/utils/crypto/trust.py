@@ -23,8 +23,10 @@ from pathlib import Path
 from typing import Optional
 
 import msgspec
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
-from utils.crypto.identity import device_id_from_pem
+from utils.crypto.identity import device_id_from_der, device_id_from_pem
 from utils.fs import atomic_write_bytes
 from utils.logging import get_logger
 
@@ -56,8 +58,15 @@ class TrustStore:
         self._logger = get_logger(self.__class__.__name__)
 
     def add(self, cert_pem: bytes, hostname: str, role: str) -> str:
-        """Pin a peer certificate and return its device id."""
-        device_id = device_id_from_pem(cert_pem)  # raises before anything is written
+        """Pin a peer certificate and return its device id.
+
+        Raises ValueError for an invalid certificate, or one whose subject is
+        already used by another device: OpenSSL looks up anchors by subject.
+        """
+        cert = x509.load_pem_x509_certificate(cert_pem)
+        device_id = device_id_from_der(cert.public_bytes(serialization.Encoding.DER))
+        if self._subject_owner(cert.subject) not in (None, device_id):
+            raise ValueError("another paired device has the same subject")
         info = PeerInfo(hostname=hostname, role=role, added_at=time.time())
         atomic_write_bytes(self._pem_path(device_id), cert_pem, mode=0o644)
         atomic_write_bytes(
@@ -113,6 +122,13 @@ class TrustStore:
                     "Skipping invalid peer certificate", file=device_id
                 )
         return pems
+
+    def _subject_owner(self, subject: x509.Name) -> Optional[str]:
+        for pem in self.all_pems():
+            cert = x509.load_pem_x509_certificate(pem)
+            if cert.subject == subject:
+                return device_id_from_pem(pem)
+        return None
 
     def _pem_path(self, device_id: str) -> Path:
         return self._dir / f"{device_id}.pem"

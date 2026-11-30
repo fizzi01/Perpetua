@@ -21,8 +21,12 @@ import os
 import stat
 import sys
 
+import datetime
+
 import pytest
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from utils.crypto.identity import DeviceIdentity, device_id_from_pem
 from utils.crypto.trust import ROLE_SERVER, TrustStore, is_device_id
@@ -90,6 +94,22 @@ def test_mismatched_key_is_replaced(tmp_path):
 # ---------------------------------------------------------------------------
 # TrustStore
 # ---------------------------------------------------------------------------
+def _self_signed(subject):
+    key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
 @pytest.fixture
 def peer_pem(tmp_path):
     identity = DeviceIdentity(tmp_path / "peer")
@@ -122,6 +142,16 @@ def test_renamed_file_is_not_trusted(tmp_path, peer_pem):
     fake_id = "A" * 52
     (tmp_path / "peers" / f"{fake_id}.pem").write_bytes(peer_pem)
     assert store.all_pems() == []
+
+
+def test_subject_of_another_device_is_refused(tmp_path, peer_pem):
+    store = TrustStore(tmp_path / "store")
+    store.add(peer_pem, "peer", ROLE_SERVER)
+    store.add(peer_pem, "peer", ROLE_SERVER)  # the same device pairs again
+    peer = x509.load_pem_x509_certificate(peer_pem)
+    with pytest.raises(ValueError):
+        store.add(_self_signed(peer.subject), "twin", ROLE_SERVER)
+    assert store.all_pems() == [peer_pem]
 
 
 @pytest.mark.parametrize("bad_id", ["", "../device", "a" * 52, "A" * 51])
