@@ -397,7 +397,6 @@ def _stub_start(monkeypatch, handler_starts: bool = False, bind_result=None) -> 
     monkeypatch.setattr(
         "service.ServiceDiscovery.unregister_service", _async_returning(None)
     )
-    monkeypatch.setattr("service.ServiceDiscovery.get_uid", lambda self: "uid-test")
     monkeypatch.setattr(Server, "_initialize_streams", _async_returning(None))
     monkeypatch.setattr(Server, "_initialize_components", _async_returning(None))
     monkeypatch.setattr(
