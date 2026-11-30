@@ -538,7 +538,6 @@ class MessageBuilder:
         streams: Optional[List[int]] = None,
         source: Optional[str] = None,
         target: Optional[str] = None,
-        server_uid: Optional[str] = None,
         monitors: Optional[List[Dict[str, Any]]] = None,
         capabilities: Optional[Dict[str, Any]] = None,
     ) -> ProtocolMessage:
@@ -557,7 +556,6 @@ class MessageBuilder:
                 "ssl": ssl,
                 "streams": streams or [],
                 "additional_params": additional_params or {},
-                "server_uid": server_uid,
                 "monitors": monitors or [],
                 "capabilities": capabilities or {},
             },

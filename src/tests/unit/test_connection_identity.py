@@ -170,6 +170,7 @@ async def test_client_reports_a_server_rejection_once(devices, tmp_path):
         port=server._listener.port,
         identity=stranger.identity,
         trust=stranger.trust,
+        server_id=server_dev.id,
         use_ssl=True,
         rejected_callback=lambda client_obj: reports.append(client_obj),
     )
@@ -180,3 +181,56 @@ async def test_client_reports_a_server_rejection_once(devices, tmp_path):
         assert len(reports) == 1
     finally:
         await server.stop()
+
+
+async def test_client_follows_another_paired_server(devices, server, tmp_path):
+    """The server id comes from the certificate, not from what the server says."""
+    _, victim, _ = devices
+    changes = []
+    client = ClientHandler(
+        host="127.0.0.1",
+        port=server._listener.port,
+        identity=victim.identity,
+        trust=victim.trust,
+        server_id="A" * 52,
+        use_ssl=True,
+        server_changed_callback=changes.append,
+    )
+    try:
+        for _ in range(2):
+            assert await client._connect()
+            await client._command_stream.close()
+        assert changes == [devices[0].id]
+        assert client.server_id == devices[0].id
+    finally:
+        await client._command_stream.close()
+
+
+async def test_identity_failures_stop_after_the_limit(server, monkeypatch, tmp_path):
+    stranger = Device(tmp_path / "stranger")  # trusts no server
+    stale = []
+    client = ClientHandler(
+        host="127.0.0.1",
+        port=server._listener.port,
+        identity=stranger.identity,
+        trust=stranger.trust,
+        use_ssl=True,
+        stale_cert_callback=lambda: stale.append(True),
+        clients=ClientsManager(client_mode=True),
+    )
+    client.clients.add_client(ClientObj(uid=stranger.id, hostname="stranger"))
+    monkeypatch.setattr(client, "MAX_IDENTITY_FAILURES", 3)
+    monkeypatch.setattr(client._backoff, "get_next_delay", lambda: 0.01)
+    attempts = 0
+    connect = client._connect
+
+    async def counted_connect():
+        nonlocal attempts
+        attempts += 1
+        return await connect()
+
+    monkeypatch.setattr(client, "_connect", counted_connect)
+    assert await client.start()
+    await asyncio.wait_for(client._core_task, 5)
+    assert attempts == 3
+    assert stale == [True]

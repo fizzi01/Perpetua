@@ -418,9 +418,6 @@ def _stub_start(monkeypatch, handler_starts: bool = False, bind_result=None) -> 
         async def start(self):
             return handler_starts
 
-        def set_server_uid(self, uid):
-            captured["handler_uid"] = uid
-
         async def stop(self, *a, **k):
             return None
 

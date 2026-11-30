@@ -1402,7 +1402,7 @@ class Client:
                         connecting_callback=self._on_connecting,
                         stale_cert_callback=self._on_stale_certificate,
                         rejected_callback=self._on_rejected_by_server,
-                        server_uid_callback=self._on_server_uid_received,
+                        server_changed_callback=self._on_server_changed,
                         host=self.config.get_server_host(),
                         port=self.config.get_server_port(),
                         heartbeat_interval=self.config.get_heartbeat_interval(),
@@ -1412,6 +1412,7 @@ class Client:
                         use_ssl=self.config.ssl_enabled,
                         identity=self._identity,
                         trust=self._trust,
+                        server_id=self.config.get_server_uid(),
                     )
 
                     # Connect to server
@@ -1999,27 +2000,16 @@ class Client:
             data=ClientStreamReconnectedEvent(client_uid=client.uid, streams=streams),
         )
 
-    async def _on_server_uid_received(self, uid: str) -> None:
-        """Persist the server UID announced in the handshake ack.
-
-        Keeps the local config in sync with what the server actually
-        identifies as, so the cert-mapping key matches even when the
-        pairing started from a manual host/port (no mDNS discovery) or
-        the saved config drifted across restarts.
-        """
-        if not uid:
-            return
-        current = self.config.get_server_uid()
-        if current == uid:
-            return
-        self._logger.info(
-            f"Updating server UID from {current!r} to {uid!r} (from handshake)"
+    async def _on_server_changed(self, server_id: str) -> None:
+        """Another paired server answered: it becomes the configured one."""
+        peer = self._trust.get(server_id)
+        self.config.set_server_connection(
+            uid=server_id, hostname=(peer.hostname or None) if peer else None
         )
-        self.config.set_server_connection(uid=uid)
         try:
             await self.config.save()
         except Exception as e:
-            self._logger.warning("Could not persist updated server UID", error=str(e))
+            self._logger.warning("Could not persist the server change", error=str(e))
 
     async def _on_rejected_by_server(self, client) -> None:
         """Tell the user the server may not have paired this device."""
@@ -2035,7 +2025,7 @@ class Client:
         )
 
     async def _on_stale_certificate(self) -> None:
-        """The server presented a certificate that is not the pinned one.
+        """The server kept presenting a certificate of no paired device.
 
         Nothing is deleted and no pairing starts by itself: a changed identity
         is exactly what pinning must report. Notify the GUI and stop, so the

@@ -578,7 +578,6 @@ class MessageExchange:
         streams: Optional[List[int]] = None,
         source: Optional[str] = None,
         target: Optional[str] = None,
-        server_uid: Optional[str] = None,
         monitors: Optional[List[Dict[str, Any]]] = None,
         capabilities: Optional[Dict[str, Any]] = None,
     ):
@@ -597,7 +596,6 @@ class MessageExchange:
             streams=streams,
             source=source,
             target=target,
-            server_uid=server_uid,
             monitors=monitors,
             capabilities=capabilities,
         )

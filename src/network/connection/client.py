@@ -33,7 +33,7 @@ from network.data.exchange import MessageExchange, MessageExchangeConfig
 from network.protocol.message import MessageType, ProtocolMessage
 from network.stream import StreamType
 
-from utils.crypto.identity import DeviceIdentity
+from utils.crypto.identity import DeviceIdentity, device_id_from_der
 from utils.crypto.tls import build_context
 from utils.crypto.trust import TrustStore
 from utils.logging import Logger, get_logger
@@ -44,7 +44,7 @@ from .handler import CallbackError, BaseConnectionHandler
 
 
 class StaleCertificateError(Exception):
-    """The server certificate is not the pinned one: pairing is required."""
+    """The server is not a paired device."""
 
     pass
 
@@ -71,6 +71,9 @@ class ConnectionHandler(BaseConnectionHandler):
     BACKOFF_MAX_DELAY = 60.0  # Cap at 1 minute
     BACKOFF_MULTIPLIER = 2.0  # Double each time
     BACKOFF_ERROR_THRESHOLD = 5  # Errors before backoff
+    # Consecutive identity failures before giving up: a spoofed mDNS record or
+    # a stale address can point us to an unpaired device for a while.
+    MAX_IDENTITY_FAILURES = 5
 
     def __init__(
         self,
@@ -80,7 +83,7 @@ class ConnectionHandler(BaseConnectionHandler):
         connecting_callback: Optional[Callable[["ClientObj"], Any]] = None,
         stale_cert_callback: Optional[Callable[[], Any]] = None,
         rejected_callback: Optional[Callable[["ClientObj"], Any]] = None,
-        server_uid_callback: Optional[Callable[[str], Any]] = None,
+        server_changed_callback: Optional[Callable[[str], Any]] = None,
         host: str = "127.0.0.1",
         port: int = 5001,
         wait: int = 5,
@@ -90,6 +93,7 @@ class ConnectionHandler(BaseConnectionHandler):
         open_streams: Optional[list[int]] = None,
         identity: Optional[DeviceIdentity] = None,
         trust: Optional[TrustStore] = None,
+        server_id: Optional[str] = None,
         use_ssl: bool = False,
         auto_reconnect: bool = True,
     ):
@@ -109,6 +113,7 @@ class ConnectionHandler(BaseConnectionHandler):
             open_streams: List of stream types to open (default: MOUSE, KEYBOARD, CLIPBOARD)
             identity: This device's TLS identity
             trust: Pinned peer certificates
+            server_id: Device id of the last server we connected to
             auto_reconnect: Automatically reconnect on disconnection
         """
         self.connected_callback = connected_callback
@@ -119,17 +124,15 @@ class ConnectionHandler(BaseConnectionHandler):
         # service turns this into a "connecting" status notification for the
         # GUI. Not fired on terminal paths (stale cert) since the loop breaks.
         self.connecting_callback = connecting_callback
-        # The server presented a certificate we have not pinned.
+        # The server kept presenting another identity: the loop stops.
         self.stale_cert_callback = stale_cert_callback
         # The server closed the connection right after TLS: with TLS 1.3 this is
         # how it rejects a client certificate it has not pinned.
         self.rejected_callback = rejected_callback
         self._rejection_reported = False
-        # Invoked with the server's UID once it arrives in the handshake
-        # ack. The Client service uses this to persist the UID locally so
-        # the certificate mapping has a stable, non-empty key even when
-        # mDNS discovery wasn't the entry point.
-        self.server_uid_callback = server_uid_callback
+        # Another paired server answered: called with its device id, taken
+        # from its certificate.
+        self.server_changed_callback = server_changed_callback
 
         self.host = host
         self.port = port
@@ -144,6 +147,7 @@ class ConnectionHandler(BaseConnectionHandler):
 
         self.identity = identity
         self.trust = trust
+        self.server_id = server_id
         self.use_ssl = use_ssl
         self._ssl_context: Optional[ssl.SSLContext] = None
 
@@ -277,6 +281,7 @@ class ConnectionHandler(BaseConnectionHandler):
         # loop tick / backoff sleep). Reset on a successful handshake so the
         # next disconnect->reconnect streak announces again.
         announced_connecting = False
+        identity_failures = 0
 
         while self._running:
             try:
@@ -322,6 +327,7 @@ class ConnectionHandler(BaseConnectionHandler):
                         if await self._handshake():
                             self._connected = True
                             error_count = 0
+                            identity_failures = 0
                             self._backoff.reset()
                             self._rejection_reported = False
                             # A new disconnect streak should re-announce.
@@ -395,18 +401,23 @@ class ConnectionHandler(BaseConnectionHandler):
                 await self.stop()
                 break
             except StaleCertificateError as e:
-                # Stop the loop, the cert can't verify and retrying would
-                # just produce the same error. Hand control to the upper
-                # layer via the callback so it can wipe the cert, surface a
-                # notification, and (optionally) re-pair.
-                self._logger.log(
-                    f"Stale CA certificate detected ({e}); stopping reconnect loop.",
-                    Logger.WARNING,
+                identity_failures += 1
+                if identity_failures < self.MAX_IDENTITY_FAILURES:
+                    delay = self._backoff.get_next_delay()
+                    self._logger.warning(
+                        "Server identity check failed, retrying",
+                        attempt=identity_failures,
+                        max_attempts=self.MAX_IDENTITY_FAILURES,
+                        retry_in=delay,
+                    )
+                    await self._close_all_streams()
+                    await asyncio.sleep(delay)
+                    continue
+                self._logger.warning(
+                    "Server identity check failed too many times, stopping",
+                    error=str(e),
                 )
-                # Full disconnection path: closes streams, marks the client
-                # as disconnected and - critically - fires
-                # disconnected_callback so the upper layer transitions out
-                # of the "connecting" UI state instead of staying pending.
+                # Fires disconnected_callback so the GUI leaves "connecting".
                 await self._handle_disconnection(err=e)
                 if self.stale_cert_callback:
                     try:
@@ -470,6 +481,7 @@ class ConnectionHandler(BaseConnectionHandler):
                 timeout=self.CONNECTION_ATTEMPT_TIMEOUT,
             )
             set_socket_nodelay(_command_writer)
+            await self._adopt_server_identity(_command_writer)
 
             self._command_stream = StreamWrapper(
                 reader=_command_reader, writer=_command_writer
@@ -495,15 +507,50 @@ class ConnectionHandler(BaseConnectionHandler):
             return False
         except ssl.SSLCertVerificationError as e:
             self._logger.error(
-                "Server is not the paired device",
+                "Server is not a paired device",
                 host=self.host,
                 port=self.port,
                 reason=e.verify_message,
             )
             raise StaleCertificateError(str(e)) from e
+        except StaleCertificateError:
+            raise
         except Exception as e:
             self._logger.error("Connection error", error=str(e))
             return False
+
+    @staticmethod
+    def _peer_id(writer: asyncio.StreamWriter) -> str:
+        der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        return device_id_from_der(der)
+
+    async def _adopt_server_identity(self, writer: asyncio.StreamWriter) -> None:
+        """Follow the paired server that answered, as proven by its certificate."""
+        if not self.use_ssl:
+            return
+        peer_id = self._peer_id(writer)
+        if peer_id == self.server_id:
+            return
+        self._logger.info(
+            "Connected to another paired server",
+            previous=self.server_id,
+            current=peer_id,
+        )
+        self.server_id = peer_id
+        if self.server_changed_callback is None:
+            return
+        try:
+            result = self.server_changed_callback(peer_id)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception as e:
+            self._logger.error("Error in server changed callback", error=str(e))
+
+    def _check_same_server(self, writer: asyncio.StreamWriter) -> None:
+        """Every stream of a connection must reach the server of its command stream."""
+        if self.use_ssl and self._peer_id(writer) != self.server_id:
+            writer.close()
+            raise StaleCertificateError("stream reached another server")
 
     async def _handshake(self) -> bool:
         """Perform handshake with server"""
@@ -627,22 +674,6 @@ class ConnectionHandler(BaseConnectionHandler):
                 handshake_ack.payload.get("screen_position", "unknown")
             )
 
-            # Server now advertises its UID in the ack so the client can
-            # persist a stable identifier (used as the cert-mapping key)
-            # without depending on mDNS discovery. Fire the callback once
-            # per handshake; the upstream Client service decides whether
-            # to write it to disk.
-            server_uid = handshake_ack.payload.get("server_uid", "")
-            if server_uid and self.server_uid_callback:
-                try:
-                    result = self.server_uid_callback(server_uid)
-                    if asyncio.iscoroutine(result):
-                        await result
-                except Exception as e:
-                    self._logger.log(
-                        f"Error in server_uid_callback ({e})", Logger.ERROR
-                    )
-
             # Open additional streams
             if self.open_streams:
                 success = await self._open_additional_streams(streams=self.open_streams)
@@ -722,6 +753,7 @@ class ConnectionHandler(BaseConnectionHandler):
                     timeout=self.CONNECTION_ATTEMPT_TIMEOUT,
                 )
                 set_socket_nodelay(writer)
+                self._check_same_server(writer)
 
                 # Store connected stream readers and writers in ClientConnection
                 if self._client_obj is None:
@@ -745,11 +777,13 @@ class ConnectionHandler(BaseConnectionHandler):
                 return False
             except ssl.SSLCertVerificationError as e:
                 self._logger.error(
-                    "Server is not the paired device",
+                    "Server is not a paired device",
                     stream_type=stream_type,
                     reason=e.verify_message,
                 )
                 raise StaleCertificateError(str(e)) from e
+            except StaleCertificateError:
+                raise
             except ssl.SSLError as e:
                 self._logger.error(
                     "TLS error on stream", stream_type=stream_type, error=str(e)

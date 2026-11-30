@@ -1302,7 +1302,6 @@ class Server:
             ssl_enabled=self.config.ssl_enabled,
             approval_callback=self._request_client_approval,
             rejected_callback=self._on_client_rejected,
-            server_uid=self.config.uid,
         )
 
         try:

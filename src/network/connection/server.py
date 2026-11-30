@@ -86,7 +86,6 @@ class ConnectionHandler(BaseConnectionHandler):
             Callable[[str, str, str], Awaitable[Optional["ClientObj"]]]
         ] = None,
         rejected_callback: Optional[Callable[[str, str, str, str], Any]] = None,
-        server_uid: Optional[str] = None,
     ):
         self.identity = identity
         self.trust = trust
@@ -96,11 +95,6 @@ class ConnectionHandler(BaseConnectionHandler):
         self.ssl_enabled = ssl_enabled
         if ssl_enabled and (identity is None or trust is None):
             raise ValueError("SSL is enabled but no device identity provided")
-        # Sent to clients in the handshake ack so they can persist a stable
-        # identifier for this server (used as the cert mapping key). Without
-        # this, manual-config clients never learn the UID and their cert
-        # files end up named after the IP / hostname only.
-        self.server_uid = server_uid
         self.clients = allowlist if allowlist is not None else ClientsManager()
 
         self.connected_callback = connected_callback
@@ -170,16 +164,6 @@ class ConnectionHandler(BaseConnectionHandler):
                 f"rejected_callback raised for {peer_ip} ({e})",
                 Logger.ERROR,
             )
-
-    def set_server_uid(self, uid: Optional[str]) -> None:
-        """Update the advertised server UID at runtime.
-
-        The Server service initialises the connection handler before the
-        mDNS UID is resolved on first launch, so this setter is used to
-        backfill the identifier as soon as it becomes available. Subsequent
-        handshakes will include it in the ack payload.
-        """
-        self.server_uid = uid
 
     async def start(self) -> bool:
         """Avvia il server asyncio con heartbeat monitoring"""
@@ -862,16 +846,12 @@ class ConnectionHandler(BaseConnectionHandler):
                     client=client.to_dict(),
                 )
 
-                # Send position info back to client. ``server_uid`` lets the
-                # client persist a stable identifier for this server even
-                # when mDNS discovery wasn't used (manual-config case),
-                # keeping subsequent certificate lookups consistent.
+                # Send position info back to client.
                 await client_msg_exchange.send_handshake_message(
                     ack=True,
                     source="server",
                     screen_position=client.screen_position,
                     target=client.screen_position,
-                    server_uid=self.server_uid or "",
                 )
 
                 conn = ClientConnection(client_addr)
