@@ -19,15 +19,15 @@
 
 import {ReactNode} from 'react';
 import {Lock, ShieldAlert, ShieldOff} from 'lucide-react';
-import {abbreviateText, CopyableBadge} from './copyable-badge';
+import {CopyableBadge} from './copyable-badge';
 
 /** One "label: value" line of a Security section. */
 export function SecurityRow({label, children}: {label: string; children: ReactNode}) {
     // No overflow clipping here: the copy badge grows slightly on hover.
     return (
         <div className="flex items-center justify-between gap-3 text-xs">
-            <div style={{color: 'var(--app-text-muted)'}}>{label}</div>
-            <div className="flex min-w-0 justify-end text-right" style={{color: 'var(--app-text-secondary)'}}>
+            <div className="shrink-0" style={{color: 'var(--app-text-muted)'}}>{label}</div>
+            <div className="flex flex-1 min-w-0 justify-end text-right" style={{color: 'var(--app-text-secondary)'}}>
                 {children}
             </div>
         </div>
@@ -55,7 +55,6 @@ export function DeviceIdBadge({deviceId, owner}: {deviceId: string; owner: strin
     return (
         <CopyableBadge
             fullText={deviceId}
-            displayText={abbreviateText(deviceId, 6, 4)}
             titleText={`Click to copy the ${owner} Device ID: ${deviceId}`}
         />
     );

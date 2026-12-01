@@ -23,7 +23,7 @@ import {ScrollArea} from './scrollbar';
 import {CommandType, EventType, PairedServer} from '../../api/Interface';
 import {listenCommand} from '../../api/Listener';
 import {listPairedServers, unpairServer} from '../../api/Sender';
-import {abbreviateText, CopyableBadge} from './copyable-badge';
+import {CopyableBadge} from './copyable-badge';
 
 interface PairedServersPanelProps {
     onError: (message: string, detail?: string) => void;
@@ -126,7 +126,6 @@ export function PairedServersPanel({onError}: PairedServersPanelProps) {
                             </p>
                             <CopyableBadge
                                 fullText={server.device_id}
-                                displayText={abbreviateText(server.device_id, 6, 4)}
                                 titleText={`Click to copy the server Device ID: ${server.device_id}`}
                                 className="mt-1"
                             />

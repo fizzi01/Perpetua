@@ -21,7 +21,7 @@ import {AnimatePresence, motion} from 'motion/react';
 import {CheckCircle2, Globe, Hash, Server, Wifi, XCircle} from 'lucide-react';
 import {useState} from 'react';
 import {ServerFound} from '../../api/Interface';
-import {abbreviateText, CopyableBadge} from './copyable-badge';
+import {CopyableBadge} from './copyable-badge';
 
 interface ServerSelectionPanelProps {
     /** Server choice data containing available servers */
@@ -317,10 +317,9 @@ function ServerCard({server, index, isSelected, isProcessing, onSelect}: ServerC
                                 color: isSelected ? 'rgba(255, 255, 255, 0.8)' : 'var(--app-text-muted)',
                             }}
                         />
-                        <div onClick={(e) => e.stopPropagation()}>
+                        <div className="flex-1 min-w-0" onClick={(e) => e.stopPropagation()}>
                             <CopyableBadge
                                 fullText={server.uid}
-                                displayText={abbreviateText(server.uid, 6, 4)}
                                 label=""
                                 titleText={`Device ID: ${server.uid}`}
                                 style={{

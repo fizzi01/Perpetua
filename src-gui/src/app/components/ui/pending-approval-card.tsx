@@ -89,9 +89,9 @@ export function PendingApprovalCard({request, onApprove, onDeny}: PendingApprova
 
             {request.uid && (
                 <CopyableBadge
-                    label="Client UID"
+                    label=""
                     fullText={request.uid}
-                    className="mb-4 w-full text-left [&>span]:min-w-0 [&>span]:break-all [&>svg]:shrink-0"
+                    className="mb-4"
                 />
             )}
 

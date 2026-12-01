@@ -64,7 +64,7 @@ import {
 
 import {ServerTabProps} from '../commons/Tab'
 import {parseStreams} from '../api/Utility'
-import {abbreviateText, CopyableBadge} from './ui/copyable-badge';
+import {CopyableBadge} from './ui/copyable-badge';
 import {DeviceIdBadge, EncryptionStatus, formatKey, SecurityRow} from './ui/security-details';
 import {NetworkAddressesPopover} from './ui/network-addresses-popover';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from './ui/select';
@@ -1304,7 +1304,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                         initial={{opacity: 0, x: -20}}
                                         animate={{opacity: 1, x: 0}}
                                         exit={{opacity: 0, x: 20}}
-                                        className="p-3 rounded-lg border grid grid-cols-[1fr_auto_auto] gap-3 items-center"
+                                        className="p-3 rounded-lg border grid grid-cols-[minmax(0,1fr)_auto_auto] gap-3 items-center"
                                         style={{
                                             backgroundColor: client.status === 'online' ? 'var(--app-success-bg)' : 'var(--app-input-bg)',
                                             borderColor: client.status === 'online' ? 'var(--app-success)' : 'var(--app-input-bg)'
@@ -1323,7 +1323,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                         </div>
 
                                         {/* Badges Section */}
-                                        <div className="flex flex-col items-end gap-2">
+                                        <div className="flex flex-col min-w-0 items-end gap-2">
                                             <div className="flex items-center gap-2">
                                                 {(() => {
                                                     const placementCount = client.placements?.length ?? 0;
@@ -1379,7 +1379,6 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                                 <CopyableBadge
                                                     key={client.uid}
                                                     fullText={client.uid}
-                                                    displayText={abbreviateText(client.uid, 4, 4)}
                                                     label=""
                                                     titleText={`Click to copy the client Device ID: ${client.uid}`}
                                                     style={

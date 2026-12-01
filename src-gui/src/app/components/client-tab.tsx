@@ -44,7 +44,7 @@ import {useEventListeners} from '../hooks/useEventListeners';
 
 import {parseStreams, isValidIpAddress} from '../api/Utility'
 import {PermissionsPanel} from './ui/permissions-panel';
-import {abbreviateText, CopyableBadge} from './ui/copyable-badge';
+import {CopyableBadge} from './ui/copyable-badge';
 import {NetworkAddressesPopover, NetworkAddressEntry} from './ui/network-addresses-popover';
 import {ServerSelectionPanel} from './ui/server-selection-panel';
 import {OtpInputPanel} from './ui/otp-input-panel';
@@ -829,7 +829,6 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                   <CopyableBadge
                     key={currentConnection.uid}
                     fullText={currentConnection.uid}
-                    displayText={abbreviateText(currentConnection.uid, 5, 4)}
                     label=""
                     titleText={`Click to copy the server Device ID: ${currentConnection.uid}`}
                   />
@@ -894,7 +893,6 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                                             <CopyableBadge
                                                 key={currentConnection.uid}
                                                 fullText={currentConnection.uid}
-                                                displayText={abbreviateText(currentConnection.uid, 5, 4)}
                                                 label=""
                                                 titleText={`Click to copy the server Device ID: ${currentConnection.uid}`}
                                             />

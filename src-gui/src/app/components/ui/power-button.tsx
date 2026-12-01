@@ -19,7 +19,7 @@
 
 import {motion} from 'motion/react';
 import {Power, X} from 'lucide-react';
-import {abbreviateText, CopyableBadge} from './copyable-badge';
+import {CopyableBadge} from './copyable-badge';
 
 type PowerButtonStatus = 'stopped' | 'running' | 'pending' | 'connecting';
 
@@ -231,7 +231,6 @@ export function PowerButton({
                 <CopyableBadge
                     key={uid}
                     fullText={uid}
-                    displayText={abbreviateText(uid)}
                     label="Device ID"
                     className="mt-2"
                 />
