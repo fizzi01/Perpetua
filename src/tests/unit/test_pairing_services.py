@@ -20,6 +20,7 @@ server trusts the client without a restart."""
 
 import asyncio
 import ssl
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -217,3 +218,29 @@ async def test_identity_probe_reads_the_server_without_alerting_it(services):
     finally:
         await handler.stop()
     assert await client._probe_identity("127.0.0.1", port) is None
+
+
+async def test_paired_servers_are_listed_and_can_be_unpaired(services):
+    server, client = services
+    assert await pair(server, client) is True
+    server_id = server._identity.device_id
+
+    [listed] = client.get_paired_servers()
+    assert listed["device_id"] == server_id and listed["in_use"] is False
+
+    assert await client.unpair_server(server_id) is True
+    assert client.get_paired_servers() == []
+    assert client._needs_pairing() is True
+    assert await client.unpair_server(server_id) is False
+
+
+async def test_unpairing_the_server_in_use_ends_the_session(services, monkeypatch):
+    server, client = services
+    assert await pair(server, client) is True
+    stop = AsyncMock()
+    monkeypatch.setattr(client, "stop", stop)
+    client._running = True
+
+    assert await client.unpair_server(server._identity.device_id) is True
+    await asyncio.sleep(0)
+    stop.assert_awaited_once()

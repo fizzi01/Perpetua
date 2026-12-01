@@ -478,6 +478,40 @@ class Client:
             "private_key_present": private_key_present,
         }
 
+    def get_paired_servers(self) -> list[Dict[str, object]]:
+        """Paired servers for the GUI, most recently used first."""
+        servers = []
+        for device_id in self._trust.device_ids():
+            info = self._trust.get(device_id)
+            if info is None or info.role != ROLE_SERVER:
+                continue
+            servers.append(
+                {
+                    "device_id": device_id,
+                    "name": info.hostname,
+                    "added_at": info.added_at,
+                    "last_connected": info.last_connected,
+                    "last_address": info.last_address,
+                    "in_use": self._connected and device_id == self._target_id,
+                }
+            )
+        return sorted(servers, key=lambda server: -server["last_connected"])
+
+    async def unpair_server(self, device_id: str) -> bool:
+        """Forget a paired server. A session with it ends."""
+        info = self._trust.get(device_id)
+        if info is None or info.role != ROLE_SERVER:
+            return False
+        self._trust.remove(device_id)
+        if self.connection_handler is not None:
+            self.connection_handler.invalidate_ssl_context()
+        self._logger.info("Server unpaired", device_id=device_id)
+        if device_id == self._target_id:
+            self._target_id = None
+            if self._running:
+                self._bg_tasks.spawn(self.stop(), name="stop_after_unpair")
+        return True
+
     def connection_info(self) -> Dict[str, object]:
         """Connection data sent to GUI events, without private key material."""
         info = self.config.server_info.to_dict()

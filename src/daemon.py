@@ -131,6 +131,8 @@ class DaemonCommand(StrEnum):
     CHECK_SERVER_CHOICE_NEEDED = "check_server_choice_needed"
     GET_FOUND_SERVERS = "get_found_servers"
     CHOOSE_SERVER = "choose_server"
+    LIST_PAIRED_SERVERS = "list_paired_servers"
+    UNPAIR_SERVER = "unpair_server"
     CHECK_OTP_NEEDED = "check_otp_needed"
 
     # Service discovery
@@ -2563,6 +2565,56 @@ class Daemon:
                 command,
                 "Found servers retrieved",
                 result_data={"servers": servers_data, "count": len(servers_data)},
+            )
+        except Exception as e:
+            await self._notification_manager.notify_command_error(command, f"{str(e)}")
+
+    @CommandHandler.register(DaemonCommand.LIST_PAIRED_SERVERS)
+    async def _handle_list_paired_servers(self, params: Dict[str, Any]) -> None:
+        """List the servers this client is paired with."""
+        command = DaemonCommand.LIST_PAIRED_SERVERS.value
+
+        if not self._client:
+            await self._notification_manager.notify_command_error(
+                command, "Client not initialized"
+            )
+            return
+
+        try:
+            servers = self._client.get_paired_servers()
+            await self._notification_manager.notify_command_success(
+                command,
+                "Paired servers retrieved",
+                result_data={"servers": servers},
+            )
+        except Exception as e:
+            await self._notification_manager.notify_command_error(command, f"{str(e)}")
+
+    @CommandHandler.register(DaemonCommand.UNPAIR_SERVER)
+    async def _handle_unpair_server(self, params: Dict[str, Any]) -> None:
+        """Forget a paired server: the next connection to it needs pairing."""
+        command = DaemonCommand.UNPAIR_SERVER.value
+
+        if not self._client:
+            await self._notification_manager.notify_command_error(
+                command, "Client not initialized"
+            )
+            return
+
+        try:
+            device_id = params.get("device_id")
+            if not device_id:
+                await self._notification_manager.notify_command_error(
+                    command, "Must provide device_id"
+                )
+                return
+            if not await self._client.unpair_server(device_id):
+                await self._notification_manager.notify_command_error(
+                    command, f"Server {device_id} is not paired"
+                )
+                return
+            await self._notification_manager.notify_command_success(
+                command, "Server unpaired", result_data={"device_id": device_id}
             )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")

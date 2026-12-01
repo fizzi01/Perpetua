@@ -16,9 +16,9 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
 
-use ipc::event::{CommandEvent, CommandType, EventParser, Parser};
-use ipc::log_reader::{get_log_file_path, read_all_lines, read_last_n_lines, LogResponse};
 use ipc::AtomicAsyncWriter;
+use ipc::event::{CommandEvent, CommandType, EventParser, Parser};
+use ipc::log_reader::{LogResponse, get_log_file_path, read_all_lines, read_last_n_lines};
 use local_ip_address::local_ip;
 
 /**
@@ -408,6 +408,55 @@ pub async fn choose_server(
         format!(
             "Failed to send {} command ({})",
             CommandType::ChooseServer,
+            e
+        )
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_paired_servers(s: tauri::State<'_, AtomicAsyncWriter>) -> Result<(), String> {
+    let command = CommandEvent::build(CommandType::ListPairedServers, "{}");
+    let command = EventParser::serialize(&command).map_err(|e| {
+        format!(
+            "Failed to serialize {} command: {}",
+            CommandType::ListPairedServers,
+            e
+        )
+    })?;
+    s.send(command).await.map_err(|e| {
+        format!(
+            "Failed to send {} command ({})",
+            CommandType::ListPairedServers,
+            e
+        )
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn unpair_server(
+    device_id: String,
+    s: tauri::State<'_, AtomicAsyncWriter>,
+) -> Result<(), String> {
+    if device_id.is_empty() {
+        return Err("device_id must be provided".to_string());
+    }
+    let command = CommandEvent::build(
+        CommandType::UnpairServer,
+        &format!(r#"{{ "device_id": {} }}"#, handle_string_param(device_id)),
+    );
+    let command = EventParser::serialize(&command).map_err(|e| {
+        format!(
+            "Failed to serialize {} command: {}",
+            CommandType::UnpairServer,
+            e
+        )
+    })?;
+    s.send(command).await.map_err(|e| {
+        format!(
+            "Failed to send {} command ({})",
+            CommandType::UnpairServer,
             e
         )
     })?;

@@ -207,6 +207,8 @@ pub enum CommandType {
     CheckServerChoiceNeeded,
     GetFoundServers,
     ChooseServer,
+    ListPairedServers,
+    UnpairServer,
     CheckOtpNeeded,
 
     // Service discovery

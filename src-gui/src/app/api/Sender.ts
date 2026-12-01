@@ -35,6 +35,14 @@ export function removeClient(client_uid: string): Promise<void> {
     return invoke(getType(CommandType, CommandType.RemoveClient), {clientUid: client_uid});
 }
 
+export function listPairedServers(): Promise<void> {
+    return invoke(getType(CommandType, CommandType.ListPairedServers));
+}
+
+export function unpairServer(device_id: string): Promise<void> {
+    return invoke(getType(CommandType, CommandType.UnpairServer), {deviceId: device_id});
+}
+
 export function approveClient(client_uid: string): Promise<void> {
     return invoke(getType(CommandType, CommandType.ApproveClient), {
         clientUid: client_uid,

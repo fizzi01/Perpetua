@@ -25,16 +25,16 @@ use tauri::tray::{MouseButton, TrayIconEvent};
 use tauri::Listener;
 
 use tauri::{
+    AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder,
     menu::{CheckMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use handler::{EventHandler, Handable};
 use ipc::{
-    connection::{connect, ConnectionError},
     AtomicAsyncWriter,
+    connection::{ConnectionError, connect},
 };
 use ipc::{ConnectionHandler, DataListener};
 use std::{panic, sync::Mutex, time::Duration};
@@ -597,6 +597,8 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
             commands::set_otp,
             commands::request_pairing,
             commands::choose_server,
+            commands::list_paired_servers,
+            commands::unpair_server,
             commands::set_client_config,
             // -- General Commands --
             commands::status,

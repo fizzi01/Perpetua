@@ -18,7 +18,7 @@
  */
 
 import {useState, useEffect, useRef} from 'react';
-import {Settings, Wifi, Clock, Lock, Shield, ShieldAlert, Info, User} from 'lucide-react';
+import {Settings, Server, Wifi, Clock, Lock, Shield, ShieldAlert, Info, User} from 'lucide-react';
 import {motion, AnimatePresence} from 'motion/react';
 
 import {Switch} from "./ui/switch";
@@ -48,6 +48,7 @@ import {abbreviateText, CopyableBadge} from './ui/copyable-badge';
 import {NetworkAddressesPopover, NetworkAddressEntry} from './ui/network-addresses-popover';
 import {ServerSelectionPanel} from './ui/server-selection-panel';
 import {OtpInputPanel} from './ui/otp-input-panel';
+import {PairedServersPanel} from './ui/paired-servers-panel';
 import {ActionButton} from './ui/action-button';
 import { getLocalIpAddress, listNetworkInterfaces } from '../api/Sender';
 
@@ -92,6 +93,7 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
     const [isConnecting, setIsConnecting] = useState(false);
     const [showSecurity, setShowSecurity] = useState(false);
     const [showOptions, setShowOptions] = useState(false);
+    const [showServers, setShowServers] = useState(false);
     const [showOtpInput, setShowOtpInput] = useState(state.otp_needed);
     const [showServerChoice, setShowServerChoice] = useState(state.service_choice_needed);
     const [availableServers, setAvailableServers] = useState<ServerFound[] | null>(() => {
@@ -208,11 +210,19 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
     const handleToggleSecurity = () => {
         setShowSecurity(!showSecurity);
         setShowOptions(false);
+        setShowServers(false);
     };
 
     const handleToggleOptions = () => {
         setShowOptions(!showOptions);
         setShowSecurity(false);
+        setShowServers(false);
+    };
+
+    const handleToggleServers = () => {
+        setShowServers(!showServers);
+        setShowSecurity(false);
+        setShowOptions(false);
     };
 
     useEffect(() => {
@@ -1033,10 +1043,15 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
       </motion.button> */}
 
             {/* Action Buttons */}
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
                 <ActionButton onClick={handleToggleSecurity} clicked={showSecurity}>
                     <Shield size={20}/>
                     <span className="text-xs">Security</span>
+                </ActionButton>
+
+                <ActionButton onClick={handleToggleServers} clicked={showServers}>
+                    <Server size={20}/>
+                    <span className="text-xs">Servers</span>
                 </ActionButton>
 
                 <ActionButton onClick={handleToggleOptions} clicked={showOptions}>
@@ -1183,6 +1198,36 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                                     </div>
                                 )}
                             </div>
+                        </div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+
+            {/* Paired Servers Panel */}
+            <AnimatePresence>
+                {showServers && (
+                    <motion.div
+                        initial={{opacity: 0, height: 0}}
+                        animate={{opacity: 1, height: 'auto'}}
+                        exit={{opacity: 0, height: 0}}
+                        transition={{duration: 0.3}}
+                        className="overflow-hidden"
+                    >
+                        <div className="space-y-4 p-4 rounded-lg border"
+                             style={{
+                                 backgroundColor: 'var(--app-card-bg)',
+                                 borderColor: 'var(--app-card-border)'
+                             }}
+                        >
+                            <h3 className="font-semibold flex items-center gap-2"
+                                style={{color: 'var(--app-text-primary)'}}
+                            >
+                                <Server size={18}/>
+                                Paired Servers
+                            </h3>
+                            <PairedServersPanel
+                                onError={(message, detail) => addNotification('error', message, detail)}
+                            />
                         </div>
                     </motion.div>
                 )}

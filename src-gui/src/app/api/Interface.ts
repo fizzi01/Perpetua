@@ -187,6 +187,8 @@ export enum CommandType {
     CheckServerChoiceNeeded,
     GetFoundServers,
     ChooseServer,
+    ListPairedServers,
+    UnpairServer,
     CheckOtpNeeded,
 
     // Service discovery
@@ -392,6 +394,16 @@ export interface ClientStatus {
     // The server in use, while running. server_info holds only the settings.
     connection?: ClientConnectionInfo;
     security_info?: ClientSecurityInfo;
+}
+
+export interface PairedServer {
+    device_id: string;
+    // Reported by the server, not verified.
+    name: string;
+    added_at: number;
+    last_connected: number;
+    last_address: string;
+    in_use: boolean;
 }
 
 export interface ServiceStatus {
