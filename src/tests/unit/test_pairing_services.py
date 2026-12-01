@@ -31,6 +31,7 @@ from network.connection.server import ConnectionHandler
 from service.client import Client
 from service.server import Server
 from utils.crypto.tls import build_context
+from utils.net.channel import Channel, open_channel
 
 
 def _app_config(path):
@@ -68,9 +69,7 @@ async def first_byte(port, client):
     """What the server sends after TLS, or b"" when it refuses the client."""
     context = build_context(ssl.Purpose.SERVER_AUTH, client._identity, client._trust)
     try:
-        reader, writer = await asyncio.open_connection(
-            "127.0.0.1", port, ssl=context, server_hostname="server"
-        )
+        reader, writer = await open_channel("127.0.0.1", port, Channel.SESSION, context)
     except (OSError, ssl.SSLError):
         return b""
     try:

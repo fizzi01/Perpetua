@@ -39,6 +39,7 @@ from utils.crypto.trust import TrustStore
 from utils.logging import Logger, get_logger
 from utils import ExponentialBackoff
 from utils.net import set_socket_nodelay
+from utils.net.channel import Channel, open_channel
 
 from .handler import CallbackError, BaseConnectionHandler
 
@@ -467,17 +468,8 @@ class ConnectionHandler(BaseConnectionHandler):
             host, port = self._target
 
             # Connect to server
-            if ssl_context is not None:
-                open_coro = asyncio.open_connection(
-                    host,
-                    port,
-                    ssl=ssl_context,
-                    server_hostname=host,
-                )
-            else:
-                open_coro = asyncio.open_connection(host, port)
             _command_reader, _command_writer = await asyncio.wait_for(
-                open_coro,
+                open_channel(host, port, Channel.SESSION, ssl_context),
                 timeout=self.CONNECTION_ATTEMPT_TIMEOUT,
             )
             set_socket_nodelay(_command_writer)
@@ -733,23 +725,11 @@ class ConnectionHandler(BaseConnectionHandler):
 
         for stream_type in streams:
             try:
-                # Connect to server for this stream. When TLS is on the stream
-                # is wrapped from the start (matching the server listener), so
-                # there is no separate start_tls upgrade step.
                 # Same endpoint the command stream used, not whatever
                 # update_target may have written in the meantime.
                 s_host, s_port = self._target or (self.host, self.port)
-                if ssl_context is not None:
-                    open_coro = asyncio.open_connection(
-                        s_host,
-                        s_port,
-                        ssl=ssl_context,
-                        server_hostname=s_host,
-                    )
-                else:
-                    open_coro = asyncio.open_connection(s_host, s_port)
                 reader, writer = await asyncio.wait_for(
-                    open_coro,
+                    open_channel(s_host, s_port, Channel.SESSION, ssl_context),
                     timeout=self.CONNECTION_ATTEMPT_TIMEOUT,
                 )
                 set_socket_nodelay(writer)

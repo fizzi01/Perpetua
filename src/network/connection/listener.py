@@ -15,7 +15,11 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-"""TLS listener that hands out connections with the verified peer identity.
+"""Listener of the data port: TLS sessions and pairing on one port.
+
+Each connection opens with a channel preamble (``utils.net.channel``). Sessions
+get mutual TLS and are handed out with the verified peer identity; pairing
+connections are handed out in plaintext, CPace protects them.
 
 The handshake runs here, not inside ``start_server(ssl=...)``: there a rejected
 client certificate fails before any callback exists and asyncio drops the error.
@@ -34,6 +38,7 @@ from typing import Awaitable, Callable, Optional
 from utils import BackgroundTasks
 from utils.crypto.identity import device_id_from_der
 from utils.logging import get_logger
+from utils.net.channel import Channel, read_channel
 
 # OpenSSL X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: the peer certificate is not pinned.
 X509_V_ERR_UNPAIRED = 18
@@ -48,10 +53,13 @@ ConnectionCallback = Callable[
     [asyncio.StreamReader, asyncio.StreamWriter, Optional[str], tuple], Awaitable[None]
 ]
 RejectedCallback = Callable[[tuple, str], Awaitable[None]]
+PairingCallback = Callable[
+    [asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]
+]
 
 
 class TlsListener:
-    """Accept TLS connections and pass on the peer device id."""
+    """Accept sessions with the peer device id, and pairing connections."""
 
     HANDSHAKE_TIMEOUT = 5.0
     # The per-IP limit is what protects: a client probes every advertised
@@ -70,12 +78,14 @@ class TlsListener:
         ssl_context: ssl.SSLContext,
         on_connection: ConnectionCallback,
         on_rejected: RejectedCallback,
+        on_pairing: Optional[PairingCallback] = None,
     ):
         self._host = host
         self._port = port
         self._ssl_context = ssl_context
         self._on_connection = on_connection
         self._on_rejected = on_rejected
+        self.on_pairing = on_pairing
         # Own task set: stop() cancels it, which must not touch daemon tasks.
         self._bg_tasks = BackgroundTasks()
         self._pending: collections.Counter[str] = collections.Counter()
@@ -167,7 +177,7 @@ class TlsListener:
                 conn.close()
                 return
             try:
-                result = await self._handshake(conn, addr)
+                result = await self._open(conn, addr)
             finally:
                 slots.release()
         finally:
@@ -177,9 +187,41 @@ class TlsListener:
             if self._pending[ip] == 0:
                 del self._pending[ip]
                 self._slots.pop(ip, None)
-        if result is not None:
-            reader, writer, peer_id = result
+        if result is None:
+            return
+        channel, reader, writer, peer_id = result
+        if channel is Channel.PAIRING:
+            await self.on_pairing(reader, writer)
+        else:
             await self._on_connection(reader, writer, peer_id, addr)
+
+    async def _open(self, conn: socket.socket, addr: tuple):
+        """Read the preamble, then open the channel it names."""
+        channel = await read_channel(conn, self.HANDSHAKE_TIMEOUT)
+        if channel is Channel.PAIRING and self.on_pairing is not None:
+            try:
+                return channel, *await self._plain(conn), None
+            except OSError as e:
+                self._logger.debug(
+                    "Pairing connection lost", address=addr, error=str(e)
+                )
+                conn.close()
+                return None
+        if channel is not Channel.SESSION:
+            # TCP probe, foreign traffic or pairing while it is unavailable.
+            self._logger.debug("No usable channel", address=addr)
+            conn.close()
+            return None
+        session = await self._handshake(conn, addr)
+        return None if session is None else (channel, *session)
+
+    @staticmethod
+    async def _plain(conn: socket.socket):
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(loop=loop)
+        protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
+        transport, _ = await loop.connect_accepted_socket(lambda: protocol, conn)
+        return reader, asyncio.StreamWriter(transport, protocol, reader, loop)
 
     async def _handshake(self, conn: socket.socket, addr: tuple):
         loop = asyncio.get_running_loop()

@@ -23,6 +23,7 @@ from typing import Optional
 
 from utils.crypto.identity import DeviceIdentity, device_id_from_der
 from utils.crypto.trust import TrustStore
+from utils.net.channel import Channel, open_channel
 
 # OpenSSL X509_V_FLAG_NO_CHECK_TIME, missing from ssl.VerifyFlags. Identity is
 # the pinned certificate, so dates carry no meaning and skewed clocks must not
@@ -62,8 +63,7 @@ async def read_peer_device_id(host: str, port: int, timeout: float) -> Optional[
     context.verify_mode = ssl.CERT_NONE
     try:
         _, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=context, server_hostname=host),
-            timeout=timeout,
+            open_channel(host, port, Channel.SESSION, context), timeout=timeout
         )
     except (OSError, asyncio.TimeoutError):
         return None

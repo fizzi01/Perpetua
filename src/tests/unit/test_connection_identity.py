@@ -33,6 +33,7 @@ from network.stream import StreamType
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.tls import build_context
 from utils.crypto.trust import ROLE_CLIENT, ROLE_SERVER, TrustStore
+from utils.net.channel import Channel, open_channel
 
 
 class Device:
@@ -85,8 +86,8 @@ async def handshake(port, device, uid, hostname):
 
     Returns the server answer, or None when the connection is closed first.
     """
-    reader, writer = await asyncio.open_connection(
-        "127.0.0.1", port, ssl=device.client_context(), server_hostname="server"
+    reader, writer = await open_channel(
+        "127.0.0.1", port, Channel.SESSION, device.client_context()
     )
     exchange = MessageExchange(
         MessageExchangeConfig(max_chunk_size=4096, auto_chunk=True, auto_dispatch=False)
@@ -129,8 +130,8 @@ async def test_stream_from_another_device_at_the_same_ip_is_refused(devices, ser
     writers = []
     try:
         for device in (attacker, victim):
-            _, writer = await asyncio.open_connection(
-                "127.0.0.1", port, ssl=device.client_context(), server_hostname="server"
+            _, writer = await open_channel(
+                "127.0.0.1", port, Channel.SESSION, device.client_context()
             )
             writers.append(writer)
             await asyncio.sleep(0.3)
@@ -308,11 +309,11 @@ async def test_server_never_hands_a_stream_to_an_unpaired_device(
     server._pending_streams[victim.id] = {StreamType.MOUSE: pending}
 
     try:
-        _, writer = await asyncio.open_connection(
+        _, writer = await open_channel(
             "127.0.0.1",
             server._listener.port,
-            ssl=stranger.client_context(),
-            server_hostname="server",
+            Channel.SESSION,
+            stranger.client_context(),
         )
         await asyncio.sleep(0.3)
         writer.close()

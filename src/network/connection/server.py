@@ -40,7 +40,8 @@ from utils.logging import Logger, get_logger
 from utils.net import set_socket_nodelay
 
 from .handler import CallbackError, BaseConnectionHandler
-from .listener import TlsListener
+from .listener import PairingCallback, TlsListener
+from utils.net.channel import PREAMBLE_SIZE, Channel, decode
 
 
 class ConnectionHandler(BaseConnectionHandler):
@@ -117,6 +118,8 @@ class ConnectionHandler(BaseConnectionHandler):
 
         self.server = None
         self._listener: Optional[TlsListener] = None
+        # Serves the pairing channel of the data port (TLS mode only).
+        self._pairing_handler: Optional[PairingCallback] = None
         self._ssl_context: Optional[ssl.SSLContext] = None
         self._running = False
         self._heartbeat_task = None
@@ -176,11 +179,12 @@ class ConnectionHandler(BaseConnectionHandler):
                     self._get_ssl_context(),
                     on_connection=self._on_tls_connection,
                     on_rejected=self._on_tls_rejected,
+                    on_pairing=self._pairing_handler,
                 )
                 await self._listener.start()
             else:
                 self.server = await asyncio.start_server(
-                    self._handle_client, self.host, self.port
+                    self._on_plain_connection, self.host, self.port
                 )
                 self._server_task = asyncio.create_task(self._serve_forever())
 
@@ -360,6 +364,27 @@ class ConnectionHandler(BaseConnectionHandler):
         addr: tuple,
     ) -> None:
         await self._handle_client(reader, writer, peer_id)
+
+    def set_pairing_handler(self, handler: Optional[PairingCallback]) -> None:
+        """Serve the pairing channel of the data port (TLS mode only)."""
+        self._pairing_handler = handler
+        if self._listener is not None:
+            self._listener.on_pairing = handler
+
+    async def _on_plain_connection(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Without TLS only sessions are served, still behind the preamble."""
+        try:
+            preamble = await asyncio.wait_for(
+                reader.readexactly(PREAMBLE_SIZE), self.HANDSHAKE_MSG_TIMEOUT
+            )
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
+            preamble = b""
+        if decode(preamble) is not Channel.SESSION:
+            await self._clean_on_connection_lost(writer)
+            return
+        await self._handle_client(reader, writer)
 
     async def _on_tls_rejected(self, addr: tuple, reason: str) -> None:
         await self._notify_rejection(addr[0], None, None, reason)

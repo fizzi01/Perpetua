@@ -34,6 +34,7 @@ from network.connection.listener import TlsListener
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.tls import build_context
 from utils.crypto.trust import ROLE_CLIENT, ROLE_SERVER, TrustStore
+from utils.net.channel import Channel, open_channel
 
 
 class Recorder:
@@ -118,13 +119,7 @@ async def harness(devices):
 async def tls_request(port, context, local_addr=None):
     try:
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(
-                "127.0.0.1",
-                port,
-                ssl=context,
-                server_hostname="peer",
-                local_addr=local_addr,
-            ),
+            open_channel("127.0.0.1", port, Channel.SESSION, context, local_addr),
             4,
         )
         data = await asyncio.wait_for(reader.readline(), 4)
@@ -286,3 +281,49 @@ async def test_flood_from_one_host_does_not_block_others(devices, harness):
     finally:
         for writer in silent:
             writer.close()
+
+
+async def test_pairing_channel_reaches_its_handler_in_plaintext(harness):
+    received = []
+
+    async def on_pairing(reader, writer):
+        received.append(await reader.readline())
+        writer.write(b"pairing-ok\n")
+        await writer.drain()
+        writer.close()
+
+    harness.listener.on_pairing = on_pairing
+    reader, writer = await open_channel("127.0.0.1", harness.port, Channel.PAIRING)
+    writer.write(b"REQUEST_PAIRING\n")
+    await writer.drain()
+    assert await asyncio.wait_for(reader.readline(), 3) == b"pairing-ok\n"
+    writer.close()
+    assert received == [b"REQUEST_PAIRING\n"]
+    assert harness.sessions == []
+
+
+async def test_pairing_is_refused_without_a_handler(harness):
+    reader, writer = await open_channel("127.0.0.1", harness.port, Channel.PAIRING)
+    assert await asyncio.wait_for(reader.read(), 3) == b""
+    writer.close()
+    assert harness.log.levels() <= {"DEBUG"}
+
+
+async def test_tls_without_preamble_gets_no_session(devices, harness):
+    """A peer of the previous version opens TLS straight away."""
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(
+                "127.0.0.1",
+                harness.port,
+                ssl=devices[0].context(ssl.Purpose.SERVER_AUTH),
+                server_hostname="peer",
+            ),
+            4,
+        )
+        writer.close()
+    except (OSError, asyncio.TimeoutError):
+        pass
+    await asyncio.sleep(0.2)
+    assert harness.sessions == []
+    assert harness.log.levels() <= {"DEBUG"}
