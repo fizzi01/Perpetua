@@ -1433,12 +1433,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                 Security
                             </h3>
 
-                            <EncryptionStatus
-                                secure={requireSSL}
-                                detail={requireSSL
-                                    ? 'Mutual TLS: only paired devices can connect, and each proves its identity.'
-                                    : 'Turned off in Options: traffic is not encrypted and devices are not verified.'}
-                            />
+                            <EncryptionStatus secure={requireSSL}/>
 
                             <div className="space-y-2">
                                 <SecurityRow label="This device">
@@ -1615,28 +1610,24 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                 />
                             </div>
 
-                            <div className="space-y-1">
-                                <div className="flex items-center justify-between">
-                                    <label className="flex items-center gap-2"
-                                           style={{color: 'var(--app-text-primary)'}}
-                                    >
-                                        <Lock size={18}/>
-                                        <span>Secure connection</span>
-                                    </label>
-                                    <Switch
-                                        id="requireSSL"
-                                        checked={requireSSL}
-                                        disabled={otp !== '' || otpRequested}
-                                        onCheckedChange={(checked) => {
-                                            if (otp !== '' || otpRequested) return;
-                                            setRequireSSL(checked);
-                                            scheduleOptionsSave({requireSSL: checked});
-                                        }}
-                                    />
-                                </div>
-                                <p className="text-xs" style={{color: 'var(--app-text-muted)'}}>
-                                    Encrypts every connection and lets only paired devices in.
-                                </p>
+                            <div className="flex items-center justify-between">
+                                <label className="flex items-center gap-2"
+                                       style={{color: 'var(--app-text-primary)'}}
+                                       title="Encrypts every connection and lets only paired devices in"
+                                >
+                                    <Lock size={18}/>
+                                    <span>Secure connection</span>
+                                </label>
+                                <Switch
+                                    id="requireSSL"
+                                    checked={requireSSL}
+                                    disabled={otp !== '' || otpRequested}
+                                    onCheckedChange={(checked) => {
+                                        if (otp !== '' || otpRequested) return;
+                                        setRequireSSL(checked);
+                                        scheduleOptionsSave({requireSSL: checked});
+                                    }}
+                                />
                             </div>
                         </div>
                     </motion.div>

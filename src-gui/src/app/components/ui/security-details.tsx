@@ -18,34 +18,33 @@
  */
 
 import {ReactNode} from 'react';
-import {Lock, ShieldAlert} from 'lucide-react';
+import {Lock, Shield, ShieldAlert} from 'lucide-react';
 import {abbreviateText, CopyableBadge} from './copyable-badge';
 
 /** One "label: value" line of a Security section. */
 export function SecurityRow({label, children}: {label: string; children: ReactNode}) {
+    // No overflow clipping here: the copy badge grows slightly on hover.
     return (
         <div className="flex items-center justify-between gap-3 text-xs">
             <div style={{color: 'var(--app-text-muted)'}}>{label}</div>
-            <div className="min-w-0 truncate text-right" style={{color: 'var(--app-text-secondary)'}}>
+            <div className="flex min-w-0 justify-end text-right" style={{color: 'var(--app-text-secondary)'}}>
                 {children}
             </div>
         </div>
     );
 }
 
-/** Whether traffic is encrypted and peers verified, with a short explanation. */
-export function EncryptionStatus({secure, detail}: {secure: boolean; detail: string}) {
+/** Encryption state: protected, not protected, or no session (null). */
+export function EncryptionStatus({secure}: {secure: boolean | null}) {
+    const [Icon, color, text] = secure === null
+        ? [Shield, 'var(--app-text-muted)', 'Not connected']
+        : secure
+            ? [Lock, 'var(--app-success, #22c55e)', 'Encrypted and verified']
+            : [ShieldAlert, 'var(--app-warning, #f59e0b)', 'Not protected'];
     return (
-        <div className="flex items-start gap-2">
-            {secure
-                ? <Lock size={18} style={{color: 'var(--app-success, #22c55e)', flexShrink: 0}}/>
-                : <ShieldAlert size={18} style={{color: 'var(--app-warning, #f59e0b)', flexShrink: 0}}/>}
-            <div>
-                <p style={{color: 'var(--app-text-primary)'}}>
-                    {secure ? 'Encrypted and verified' : 'Not protected'}
-                </p>
-                <p className="text-xs" style={{color: 'var(--app-text-muted)'}}>{detail}</p>
-            </div>
+        <div className="flex items-center gap-2">
+            <Icon size={18} style={{color, flexShrink: 0}}/>
+            <span style={{color: 'var(--app-text-primary)'}}>{text}</span>
         </div>
     );
 }

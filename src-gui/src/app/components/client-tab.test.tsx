@@ -365,3 +365,12 @@ describe('device identity', () => {
         expect(screen.getAllByText(/EEEEEE/).length).toBeGreaterThan(0);
     });
 });
+
+describe('security section', () => {
+    it('reports no session instead of an unprotected one while disconnected', async () => {
+        await renderClientTab(clientState({connected: false}));
+        fireEvent.click(screen.getByRole('button', {name: /security/i}));
+        expect(screen.getByText('Not connected')).toBeTruthy();
+        expect(screen.queryByText('Not protected')).toBeNull();
+    });
+});

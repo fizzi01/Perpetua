@@ -1058,14 +1058,7 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                                 Security Settings
                             </h3>
 
-                            <EncryptionStatus
-                                secure={securityAvailable}
-                                detail={securityAvailable
-                                    ? 'Mutual TLS with a paired server: both sides prove their identity.'
-                                    : isConnected
-                                        ? 'This connection is not encrypted: enable the secure connection on the server.'
-                                        : 'Connect to a paired server to start an encrypted session.'}
-                            />
+                            <EncryptionStatus secure={isConnected ? securityAvailable : null}/>
 
                             <div className="space-y-2">
                                 <SecurityRow label="This device">
