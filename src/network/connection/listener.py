@@ -15,11 +15,12 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-"""Listener of the data port: TLS sessions and pairing on one port.
+"""Listener of the data port: sessions and pairing on one port.
 
-Each connection opens with a channel preamble (``utils.net.channel``). Sessions
-get mutual TLS and are handed out with the verified peer identity; pairing
-connections are handed out in plaintext, CPace protects them.
+Each connection opens with a channel preamble (``utils.net.channel``), read
+only here. Sessions get mutual TLS and are handed out with the verified peer
+identity, or stay plaintext when TLS is off; pairing connections are handed
+out in plaintext, CPace protects them.
 
 The handshake runs here, not inside ``start_server(ssl=...)``: there a rejected
 client certificate fails before any callback exists and asyncio drops the error.
@@ -58,8 +59,8 @@ PairingCallback = Callable[
 ]
 
 
-class TlsListener:
-    """Accept sessions with the peer device id, and pairing connections."""
+class DataListener:
+    """Accept sessions, with the peer device id under TLS, and pairing."""
 
     HANDSHAKE_TIMEOUT = 5.0
     # The per-IP limit is what protects: a client probes every advertised
@@ -75,7 +76,7 @@ class TlsListener:
         self,
         host: str,
         port: int,
-        ssl_context: ssl.SSLContext,
+        ssl_context: Optional[ssl.SSLContext],
         on_connection: ConnectionCallback,
         on_rejected: RejectedCallback,
         on_pairing: Optional[PairingCallback] = None,
@@ -101,14 +102,16 @@ class TlsListener:
         """Bound port, useful when listening on port 0."""
         return self._sock.getsockname()[1] if self._sock else self._port
 
-    def set_ssl_context(self, ssl_context: ssl.SSLContext) -> None:
+    def set_ssl_context(self, ssl_context: Optional[ssl.SSLContext]) -> None:
         """Use a new context for the next handshakes (e.g. after a revocation)."""
         self._ssl_context = ssl_context
 
     async def start(self) -> None:
         self._sock = self._bind()
         self._running = True
-        self._accept_task = self._bg_tasks.spawn(self._accept_loop(), name="tls-accept")
+        self._accept_task = self._bg_tasks.spawn(
+            self._accept_loop(), name="data-accept"
+        )
 
     async def stop(self) -> None:
         self._running = False
@@ -162,7 +165,7 @@ class TlsListener:
                 continue
             self._pending_total += 1
             self._pending[ip] += 1
-            self._bg_tasks.spawn(self._admit(conn, addr), name=f"tls:{ip}")
+            self._bg_tasks.spawn(self._admit(conn, addr), name=f"data:{ip}")
 
     async def _admit(self, conn: socket.socket, addr: tuple) -> None:
         ip = addr[0]
@@ -199,29 +202,29 @@ class TlsListener:
         """Read the preamble, then open the channel it names."""
         channel = await read_channel(conn, self.HANDSHAKE_TIMEOUT)
         if channel is Channel.PAIRING and self.on_pairing is not None:
-            try:
-                return channel, *await self._plain(conn), None
-            except OSError as e:
-                self._logger.debug(
-                    "Pairing connection lost", address=addr, error=str(e)
-                )
-                conn.close()
-                return None
-        if channel is not Channel.SESSION:
+            stream = await self._plain(conn, addr)
+        elif channel is Channel.SESSION and self._ssl_context is None:
+            stream = await self._plain(conn, addr)
+        elif channel is Channel.SESSION:
+            stream = await self._handshake(conn, addr)
+        else:
             # TCP probe, foreign traffic or pairing while it is unavailable.
             self._logger.debug("No usable channel", address=addr)
             conn.close()
             return None
-        session = await self._handshake(conn, addr)
-        return None if session is None else (channel, *session)
+        return None if stream is None else (channel, *stream)
 
-    @staticmethod
-    async def _plain(conn: socket.socket):
+    async def _plain(self, conn: socket.socket, addr: tuple):
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(loop=loop)
         protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
-        transport, _ = await loop.connect_accepted_socket(lambda: protocol, conn)
-        return reader, asyncio.StreamWriter(transport, protocol, reader, loop)
+        try:
+            transport, _ = await loop.connect_accepted_socket(lambda: protocol, conn)
+        except OSError as e:
+            self._logger.debug("Connection lost", address=addr, error=str(e))
+            conn.close()
+            return None
+        return reader, asyncio.StreamWriter(transport, protocol, reader, loop), None
 
     async def _handshake(self, conn: socket.socket, addr: tuple):
         loop = asyncio.get_running_loop()

@@ -15,7 +15,7 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-"""Tests for the TLS listener: admission, failure classification, robustness.
+"""Tests for the data listener: admission, failure classification, robustness.
 
 Connection counts are kept small: each closed loopback connection holds an
 ephemeral port for about 30 s.
@@ -30,7 +30,7 @@ import time
 import pytest
 
 import network.connection.listener as listener_module
-from network.connection.listener import TlsListener
+from network.connection.listener import DataListener
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.tls import build_context
 from utils.crypto.trust import ROLE_CLIENT, ROLE_SERVER, TrustStore
@@ -80,12 +80,12 @@ def devices(tmp_path):
 
 
 class Harness:
-    def __init__(self, server, handshake_timeout=None):
+    def __init__(self, server, handshake_timeout=None, tls=True):
         self.sessions, self.rejections = [], []
-        self.listener = TlsListener(
+        self.listener = DataListener(
             "127.0.0.1",
             0,
-            server.context(ssl.Purpose.CLIENT_AUTH),
+            server.context(ssl.Purpose.CLIENT_AUTH) if tls else None,
             self._on_connection,
             self._on_rejected,
         )
@@ -277,7 +277,7 @@ async def test_flood_from_one_host_does_not_block_others(devices, harness):
             )
         )
         assert results == [b"ok\n"] * 5
-        assert time.perf_counter() - start < TlsListener.WAIT_BUDGET
+        assert time.perf_counter() - start < DataListener.WAIT_BUDGET
     finally:
         for writer in silent:
             writer.close()
@@ -327,3 +327,20 @@ async def test_tls_without_preamble_gets_no_session(devices, harness):
     await asyncio.sleep(0.2)
     assert harness.sessions == []
     assert harness.log.levels() <= {"DEBUG"}
+
+
+async def test_without_tls_sessions_stay_plaintext_behind_the_preamble(devices):
+    harness = Harness(devices[1], tls=False)
+    await harness.listener.start()
+    try:
+        assert await tls_request(harness.port, None) == b"ok\n"
+        assert harness.sessions == [None]
+
+        _, writer = await asyncio.open_connection("127.0.0.1", harness.port)
+        writer.write(b"no preamble\n")
+        await writer.drain()
+        writer.close()
+        await asyncio.sleep(0.2)
+        assert harness.sessions == [None]
+    finally:
+        await harness.listener.stop()

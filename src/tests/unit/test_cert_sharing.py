@@ -23,7 +23,7 @@ import struct
 
 import pytest
 
-from network.connection.listener import TlsListener
+from network.connection.listener import DataListener
 from utils.crypto import cpace
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import (
@@ -98,7 +98,7 @@ async def serve(device, sharing):
         return None
 
     sharing.start()
-    listener = TlsListener(
+    listener = DataListener(
         "127.0.0.1",
         0,
         build_context(ssl.Purpose.CLIENT_AUTH, device.identity, device.trust),

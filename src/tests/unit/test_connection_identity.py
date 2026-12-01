@@ -81,14 +81,13 @@ async def server(devices):
     await handler.stop()
 
 
-async def handshake(port, device, uid, hostname):
+async def handshake(port, device, uid, hostname, tls=True):
     """Answer the server handshake as ``device``, declaring ``uid``.
 
     Returns the server answer, or None when the connection is closed first.
     """
-    reader, writer = await open_channel(
-        "127.0.0.1", port, Channel.SESSION, device.client_context()
-    )
+    context = device.client_context() if tls else None
+    reader, writer = await open_channel("127.0.0.1", port, Channel.SESSION, context)
     exchange = MessageExchange(
         MessageExchangeConfig(max_chunk_size=4096, auto_chunk=True, auto_dispatch=False)
     )
@@ -112,6 +111,31 @@ async def test_paired_device_with_its_own_uid_is_admitted(devices, server):
     ack = await handshake(server._listener.port, victim, victim.id, "victim")
     assert ack is not None and ack.payload["ack"] is True
     assert server.rejections == []
+
+
+async def test_without_tls_the_same_listener_serves_plaintext(devices):
+    server_dev, victim, _ = devices
+    clients = ClientsManager()
+    clients.add_client(
+        ClientObj(uid=victim.id, ip_addresses=["127.0.0.1"], hostname="victim")
+    )
+    handler = ServerHandler(
+        host="127.0.0.1",
+        port=0,
+        allowlist=clients,
+        identity=server_dev.identity,
+        trust=server_dev.trust,
+        ssl_enabled=False,
+    )
+    assert await handler.start()
+    try:
+        handler.reload_trust()
+        ack = await handshake(
+            handler._listener.port, victim, victim.id, "victim", False
+        )
+        assert ack is not None and ack.payload["ack"] is True
+    finally:
+        await handler.stop()
 
 
 async def test_declaring_another_uid_is_rejected(devices, server):

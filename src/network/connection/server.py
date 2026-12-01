@@ -40,8 +40,7 @@ from utils.logging import Logger, get_logger
 from utils.net import set_socket_nodelay
 
 from .handler import CallbackError, BaseConnectionHandler
-from .listener import PairingCallback, TlsListener
-from utils.net.channel import PREAMBLE_SIZE, Channel, decode
+from .listener import DataListener, PairingCallback
 
 
 class ConnectionHandler(BaseConnectionHandler):
@@ -116,14 +115,12 @@ class ConnectionHandler(BaseConnectionHandler):
         self.port = port
         self.heartbeat_interval = heartbeat_interval
 
-        self.server = None
-        self._listener: Optional[TlsListener] = None
+        self._listener: Optional[DataListener] = None
         # Serves the pairing channel of the data port (TLS mode only).
         self._pairing_handler: Optional[PairingCallback] = None
         self._ssl_context: Optional[ssl.SSLContext] = None
         self._running = False
         self._heartbeat_task = None
-        self._server_task = None
         # {stream key: {stream_type: Future}}, see _stream_key().
         self._pending_streams: dict[str, dict[int, Future]] = {}
 
@@ -172,21 +169,15 @@ class ConnectionHandler(BaseConnectionHandler):
         try:
             self._running = True
 
-            if self.ssl_enabled:
-                self._listener = TlsListener(
-                    self.host,
-                    self.port,
-                    self._get_ssl_context(),
-                    on_connection=self._on_tls_connection,
-                    on_rejected=self._on_tls_rejected,
-                    on_pairing=self._pairing_handler,
-                )
-                await self._listener.start()
-            else:
-                self.server = await asyncio.start_server(
-                    self._on_plain_connection, self.host, self.port
-                )
-                self._server_task = asyncio.create_task(self._serve_forever())
+            self._listener = DataListener(
+                self.host,
+                self.port,
+                self._get_ssl_context() if self.ssl_enabled else None,
+                on_connection=self._on_session,
+                on_rejected=self._on_tls_rejected,
+                on_pairing=self._pairing_handler,
+            )
+            await self._listener.start()
 
             self._logger.info(
                 "Started", host=self.host, port=self.port, tls=self.ssl_enabled
@@ -233,45 +224,8 @@ class ConnectionHandler(BaseConnectionHandler):
             await self._listener.stop()
             self._listener = None
 
-        # Cancella server task
-        if self._server_task and not self._server_task.done():
-            self._server_task.cancel()
-            try:
-                if self.server:
-                    self.server.close()
-                    # Not working properly in 3.12 (but yes in 3.11)
-                    try:
-                        await asyncio.wait_for(self.server.wait_closed(), timeout=5.0)
-                    except asyncio.TimeoutError:
-                        self._logger.log(
-                            "Timeout while waiting for server to close.", Logger.WARNING
-                        )
-                self._server_task.cancel()
-                # await self._server_task
-            except asyncio.TimeoutError:
-                self._logger.log("Timeout while closing server.", Logger.WARNING)
-            except asyncio.CancelledError:
-                pass
-
         self._logger.log("Stopped.", Logger.INFO)
         return True
-
-    async def _serve_forever(self):
-        """Serve forever loop"""
-        if self.server is None:
-            self._logger.log("Server not started.", Logger.ERROR)
-            return
-
-        try:
-            async with self.server:
-                await self.server.serve_forever()
-        except asyncio.CancelledError:
-            self._logger.log("Server loop cancelled.", Logger.INFO)
-        except Exception:
-            self._logger.log("Server encountered an error.", Logger.CRITICAL)
-            import traceback
-
-            self._logger.log(traceback.format_exc(), Logger.ERROR)
 
     async def force_disconnect_client(self, client: ClientObj):
         """
@@ -356,7 +310,7 @@ class ConnectionHandler(BaseConnectionHandler):
         """
         return client.uid if self.ssl_enabled else client.ip_address
 
-    async def _on_tls_connection(
+    async def _on_session(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
@@ -370,21 +324,6 @@ class ConnectionHandler(BaseConnectionHandler):
         self._pairing_handler = handler
         if self._listener is not None:
             self._listener.on_pairing = handler
-
-    async def _on_plain_connection(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        """Without TLS only sessions are served, still behind the preamble."""
-        try:
-            preamble = await asyncio.wait_for(
-                reader.readexactly(PREAMBLE_SIZE), self.HANDSHAKE_MSG_TIMEOUT
-            )
-        except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
-            preamble = b""
-        if decode(preamble) is not Channel.SESSION:
-            await self._clean_on_connection_lost(writer)
-            return
-        await self._handle_client(reader, writer)
 
     async def _on_tls_rejected(self, addr: tuple, reason: str) -> None:
         await self._notify_rejection(addr[0], None, None, reason)
@@ -1048,7 +987,7 @@ class ConnectionHandler(BaseConnectionHandler):
     def reload_trust(self) -> None:
         """Apply trust store changes (pairing, removal) to the next handshakes."""
         self._ssl_context = None
-        if self._listener is not None:
+        if self._listener is not None and self.ssl_enabled:
             self._listener.set_ssl_context(self._get_ssl_context())
 
     def _get_ssl_context(self) -> ssl.SSLContext:
