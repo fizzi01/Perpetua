@@ -19,6 +19,7 @@
 
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {Server} from 'lucide-react';
+import {ScrollArea} from './scrollbar';
 import {CommandType, EventType, PairedServer} from '../../api/Interface';
 import {listenCommand} from '../../api/Listener';
 import {listPairedServers, unpairServer} from '../../api/Sender';
@@ -101,50 +102,52 @@ export function PairedServersPanel({onError}: PairedServersPanelProps) {
     }
 
     return (
-        <ul className="space-y-2">
-            {servers.map((server) => (
-                <li key={server.device_id}
-                    className="flex items-center gap-3 p-3 rounded-lg border"
-                    style={{backgroundColor: 'var(--app-bg-secondary)', borderColor: 'var(--app-border)'}}
-                >
-                    <Server size={18} style={{color: 'var(--app-primary)', flexShrink: 0}}/>
-                    <div className="flex-1 min-w-0">
-                        <p className="text-sm font-semibold truncate"
-                           style={{color: 'var(--app-text-primary)'}}
-                        >
-                            {server.name || 'Unnamed server'}
-                            {server.in_use && (
-                                <span className="ml-2 text-xs font-normal" style={{color: 'var(--app-success, #22c55e)'}}>
-                                    in use
-                                </span>
-                            )}
-                        </p>
-                        <p className="text-xs truncate" style={{color: 'var(--app-text-muted)'}}>
-                            {lastUsed(server)}
-                        </p>
-                        <CopyableBadge
-                            fullText={server.device_id}
-                            displayText={abbreviateText(server.device_id, 6, 4)}
-                            titleText={`Click to copy the server Device ID: ${server.device_id}`}
-                            className="mt-1"
-                        />
-                    </div>
-                    <button
-                        type="button"
-                        onClick={() => handleUnpair(server.device_id)}
-                        disabled={busy === server.device_id}
-                        className="cursor-pointer px-3 py-1.5 rounded-md text-xs font-semibold transition-opacity"
-                        style={{
-                            backgroundColor: confirming === server.device_id ? 'var(--app-danger)' : 'var(--app-bg-tertiary)',
-                            color: confirming === server.device_id ? 'white' : 'var(--app-danger)',
-                            opacity: busy === server.device_id ? 0.6 : 1,
-                        }}
-                        title="Forget this server: connecting again will need its OTP"
+        <ScrollArea extraPadding="pl-2.5" className="max-h-60 overflow-y-auto custom-scrollbar w-full">
+            <ul className="space-y-2">
+                {servers.map((server) => (
+                    <li key={server.device_id}
+                        className="flex items-center gap-3 p-3 rounded-lg border"
+                        style={{backgroundColor: 'var(--app-bg-secondary)', borderColor: 'var(--app-border)'}}
                     >
-                        {confirming === server.device_id ? 'Confirm' : 'Unpair'}
-                    </button>
-                </li>
-            ))}
-        </ul>
+                        <Server size={18} style={{color: 'var(--app-primary)', flexShrink: 0}}/>
+                        <div className="flex-1 min-w-0">
+                            <p className="text-sm font-semibold truncate"
+                               style={{color: 'var(--app-text-primary)'}}
+                            >
+                                {server.name || 'Unnamed server'}
+                                {server.in_use && (
+                                    <span className="ml-2 text-xs font-normal" style={{color: 'var(--app-success, #22c55e)'}}>
+                                        in use
+                                    </span>
+                                )}
+                            </p>
+                            <p className="text-xs break-words [overflow-wrap:anywhere]" style={{color: 'var(--app-text-muted)'}}>
+                                {lastUsed(server)}
+                            </p>
+                            <CopyableBadge
+                                fullText={server.device_id}
+                                displayText={abbreviateText(server.device_id, 6, 4)}
+                                titleText={`Click to copy the server Device ID: ${server.device_id}`}
+                                className="mt-1"
+                            />
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => handleUnpair(server.device_id)}
+                            disabled={busy === server.device_id}
+                            className="cursor-pointer shrink-0 px-3 py-1.5 rounded-md text-xs font-semibold transition-opacity"
+                            style={{
+                                backgroundColor: confirming === server.device_id ? 'var(--app-danger)' : 'var(--app-bg-tertiary)',
+                                color: confirming === server.device_id ? 'white' : 'var(--app-danger)',
+                                opacity: busy === server.device_id ? 0.6 : 1,
+                            }}
+                            title="Forget this server: connecting again will need its OTP"
+                        >
+                            {confirming === server.device_id ? 'Confirm' : 'Unpair'}
+                        </button>
+                    </li>
+                ))}
+            </ul>
+        </ScrollArea>
     );
 }
