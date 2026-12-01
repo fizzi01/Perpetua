@@ -358,7 +358,6 @@ export interface DeviceIdentityInfo {
 
 export interface ServerSecurityInfo extends DeviceIdentityInfo {
     paired_clients: number;
-    pairing_port: number;
 }
 
 export interface ClientSecurityInfo extends DeviceIdentityInfo {

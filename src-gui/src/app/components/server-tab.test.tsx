@@ -481,7 +481,7 @@ describe('clients and identity', () => {
             running: false,
             security_info: {
                 device_id: 'D'.repeat(52), key_algorithm: 'EC', key_size: 256,
-                ssl_enabled: true, paired_clients: 0, pairing_port: 55653,
+                ssl_enabled: true, paired_clients: 0,
             },
         }));
         expect(screen.getAllByText(/DDDDDD/).length).toBeGreaterThan(0);

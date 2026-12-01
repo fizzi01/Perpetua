@@ -155,7 +155,6 @@ class TestListenerIntegration:
             props={
                 b"hostname": b"server-host",
                 b"addresses": b"10.0.0.1,192.168.1.20",
-                b"pairing_port": b"5553",
             },
         )
 
@@ -166,7 +165,6 @@ class TestListenerIntegration:
         assert svc.uid == "uid1"
         assert svc.addresses == ["10.0.0.1", "192.168.1.20"]
         assert svc.hostname == "server-host"
-        assert svc.pairing_port == 5553
 
     @pytest.mark.anyio
     async def test_re_announcement_does_not_duplicate_the_server(self):
@@ -252,7 +250,7 @@ class TestRegistrationLogging:
             host="0.0.0.0",
             port=5555,
             uid="uid1",
-            extra_props={"pairing_port": "5553", "addresses": "10.0.0.1,192.168.1.20"},
+            extra_props={"addresses": "10.0.0.1,192.168.1.20"},
             interface_addresses=["10.0.0.1", "192.168.1.20"],
         )
 

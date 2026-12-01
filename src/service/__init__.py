@@ -38,17 +38,6 @@ from utils.logging import get_logger
 from utils.net import is_usable_ip, CommonNetInfo
 
 
-def _txt_int(props: dict, key: bytes) -> Optional[int]:
-    """Extract an integer value from a zeroconf TXT record, gracefully."""
-    raw = props.get(key)
-    if raw is None or raw == b"":
-        return None
-    try:
-        return int(raw.decode())
-    except (UnicodeDecodeError, ValueError):
-        return None
-
-
 class Service:
     """
     It represents a discovered service on the network.
@@ -61,7 +50,6 @@ class Service:
         port: Optional[int] = None,
         hostname: Optional[str] = None,
         uid: Optional[str] = None,
-        pairing_port: Optional[int] = None,
         addresses: Optional[List[str]] = None,
     ):
         """
@@ -73,8 +61,6 @@ class Service:
             port: Service port.
             hostname: Service hostname.
             uid: Service unique identifier.
-            pairing_port: Optional plaintext pairing/cert-sharing port
-                advertised in the TXT record. ``None`` for legacy servers.
             addresses: Every address the server advertised, preferred first.
                 A multi-homed server publishes them all so a client that
                 cannot reach the first can fall back instead of giving up.
@@ -87,7 +73,6 @@ class Service:
         )
         self.hostname: Optional[str] = hostname
         self.port = port
-        self.pairing_port: Optional[int] = pairing_port
 
     @property
     def address(self) -> str:
@@ -112,7 +97,6 @@ class Service:
             "addresses": list(self.addresses),
             "hostname": self.hostname,
             "port": self.port,
-            "pairing_port": self.pairing_port,
         }
 
 
@@ -179,7 +163,6 @@ class _ServiceListener(ServiceListener):
             addresses = self._candidate_addresses(info)
             uid = name.split(".")[0]
             hostname = self._txt_hostname(info)
-            pairing_port = _txt_int(info.properties, b"pairing_port")
 
             service = Service(
                 name,
@@ -187,7 +170,6 @@ class _ServiceListener(ServiceListener):
                 info.port,
                 uid=uid,
                 hostname=hostname,
-                pairing_port=pairing_port,
                 addresses=addresses,
             )
 
@@ -222,9 +204,6 @@ class _ServiceListener(ServiceListener):
                     hostname = self._txt_hostname(info)
                     if hostname is not None:
                         service.hostname = hostname
-                    pp = _txt_int(info.properties, b"pairing_port")
-                    if pp is not None:
-                        service.pairing_port = pp
                     break
 
     def update_service(self, zc: Zeroconf, type_: str, name: str) -> None:
@@ -555,7 +534,7 @@ class ServiceDiscovery:
             port: The port where the service is running.
             uid: The server device id, used as the service instance name.
             extra_props: Additional TXT record entries to advertise (e.g.
-                ``{"pairing_port": "55653"}``). Values are coerced to ``str``.
+                ``{"addresses": "10.0.0.1,192.168.1.20"}``). Values are coerced to ``str``.
 
         Raises:
             ValueError: If the host is an empty string, or if the service type or name

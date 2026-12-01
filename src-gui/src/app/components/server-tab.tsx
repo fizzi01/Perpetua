@@ -1445,9 +1445,6 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                 <SecurityRow label="Paired clients">
                                     {state.security_info?.paired_clients ?? 0}
                                 </SecurityRow>
-                                <SecurityRow label="Pairing port">
-                                    {state.security_info?.pairing_port ?? 'Unknown'}
-                                </SecurityRow>
                             </div>
 
                             {requireSSL && isRunning && (

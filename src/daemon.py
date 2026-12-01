@@ -1636,7 +1636,6 @@ class Daemon:
             "uid": self._server_config.uid,
             "host": self._server_config.host,
             "port": self._server_config.port,
-            "pairing_port": self._server_config.pairing_port,
             "heartbeat_interval": self._server_config.heartbeat_interval,
             "ssl_enabled": self._server_config.ssl_enabled,
             "log_level": self._server_config.log_level,

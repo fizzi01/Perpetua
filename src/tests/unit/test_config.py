@@ -235,15 +235,16 @@ class TestServerConfigSerialization:
         assert server_config.is_stream_enabled(12) is False
 
     def test_to_dict_carries_fields_the_daemon_hand_builds(self, server_config):
-        """``pairing_port`` was already missing from the daemon's config dicts.
-
-        Lock both keys in: a field absent there is a field the GUI cannot read
-        back, so it silently overwrites it on the next save.
-        """
+        """A field absent there is a field the GUI cannot read back."""
         data = server_config.to_dict()
 
-        assert "pairing_port" in data
         assert "host" in data
+        assert "pairing_port" not in data  # pairing rides the data port
+
+    def test_an_old_pairing_port_is_ignored(self, server_config):
+        server_config.from_dict({"port": 55655, "pairing_port": 55653})
+        assert server_config.port == 55655
+        assert "pairing_port" not in server_config.to_dict()
 
 
 class TestServerConfigAdvertise:
