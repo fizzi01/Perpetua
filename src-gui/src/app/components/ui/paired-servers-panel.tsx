@@ -111,7 +111,6 @@ export function PairedServersPanel({onError}: PairedServersPanelProps) {
                     <div className="flex-1 min-w-0">
                         <p className="text-sm font-semibold truncate"
                            style={{color: 'var(--app-text-primary)'}}
-                           title="Name reported by the server, not verified: the device ID is what identifies it"
                         >
                             {server.name || 'Unnamed server'}
                             {server.in_use && (
