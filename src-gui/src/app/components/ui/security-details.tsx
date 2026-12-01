@@ -18,7 +18,7 @@
  */
 
 import {ReactNode} from 'react';
-import {Lock, Shield, ShieldAlert} from 'lucide-react';
+import {Lock, ShieldAlert, ShieldOff} from 'lucide-react';
 import {abbreviateText, CopyableBadge} from './copyable-badge';
 
 /** One "label: value" line of a Security section. */
@@ -37,7 +37,7 @@ export function SecurityRow({label, children}: {label: string; children: ReactNo
 /** Encryption state: protected, not protected, or no session (null). */
 export function EncryptionStatus({secure}: {secure: boolean | null}) {
     const [Icon, color, text] = secure === null
-        ? [Shield, 'var(--app-text-muted)', 'Not connected']
+        ? [ShieldOff, 'var(--app-text-muted)', 'Not connected']
         : secure
             ? [Lock, 'var(--app-success, #22c55e)', 'Encrypted and verified']
             : [ShieldAlert, 'var(--app-warning, #f59e0b)', 'Not protected'];

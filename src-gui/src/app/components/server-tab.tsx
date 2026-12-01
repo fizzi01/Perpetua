@@ -1290,7 +1290,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                             {clientManager.clients.length === 0 && (
                                 <p className="text-xs leading-relaxed"
                                    style={{color: 'var(--app-text-secondary)'}}>
-                                    No clients yet. A client joins by pairing with the OTP shown here, then by your approval.
+                                    No clients yet. Connect and pair with a client to see it here.
                                 </p>
                             )}
 
