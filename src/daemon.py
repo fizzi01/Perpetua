@@ -1592,6 +1592,7 @@ class Daemon:
                 "start_time": self._state["server"].get_timestamp(),
                 "monitors": server_monitors,
                 "pending_approvals": pending_approvals,
+                "security_info": self._server.get_security_info(),
             }  # ty:ignore[invalid-assignment]
 
         if self._client_config and self._client:

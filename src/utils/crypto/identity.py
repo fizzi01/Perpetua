@@ -103,6 +103,17 @@ class DeviceIdentity:
     def device_id(self) -> str:
         return device_id_from_pem(self.cert_pem)
 
+    def describe(self) -> dict[str, Any]:
+        """Device id and key type for the GUI; empty when there is no identity."""
+        info = certificate_metadata(self.cert_path)
+        if not info["present"]:
+            return {"device_id": "", "key_algorithm": "", "key_size": None}
+        return {
+            "device_id": self.device_id,
+            "key_algorithm": info["public_key_algorithm"],
+            "key_size": info["public_key_size"],
+        }
+
     def ensure(self) -> bool:
         """Create the identity if it is missing or unusable.
 

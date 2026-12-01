@@ -244,3 +244,24 @@ async def test_unpairing_the_server_in_use_ends_the_session(services, monkeypatc
     assert await client.unpair_server(server._identity.device_id) is True
     await asyncio.sleep(0)
     stop.assert_awaited_once()
+
+
+async def test_security_info_before_and_after_pairing(services):
+    server, client = services
+    before = server.get_security_info()
+    assert before["device_id"] == server._identity.device_id == server.config.uid
+    assert (before["key_algorithm"], before["key_size"]) == ("EC", 256)
+    assert before["paired_clients"] == 0
+    assert before["pairing_port"] == server.get_pairing_actual_port()
+
+    info = client.get_security_info()
+    assert info["device_id"] == client._identity.device_id
+    assert info["paired_servers"] == 0 and info["server"] is None
+    assert info["mutual_tls_available"] is False
+
+    assert await pair(server, client) is True
+    assert server.get_security_info()["paired_clients"] == 1
+    info = client.get_security_info()
+    assert info["paired_servers"] == 1
+    assert info["server"]["device_id"] == server._identity.device_id
+    assert info["mutual_tls_available"] is True

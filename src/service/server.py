@@ -76,7 +76,7 @@ from utils.metrics import PerformanceMonitor
 from utils.net import list_local_interfaces_async
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import CertificateSharing
-from utils.crypto.trust import TrustStore
+from utils.crypto.trust import ROLE_CLIENT, TrustStore
 
 from utils.logging import get_logger
 
@@ -140,14 +140,15 @@ class Server:
         self._advertised_addresses: List[str] = []
         self._advertise_watch_task: Optional[asyncio.Task] = None
 
-        if self.config.ssl_enabled:
-            try:
-                self._identity.ensure()
-            except OSError as e:
-                # Construction must never fail
-                self._logger.error(
-                    "Deferring device identity setup to server start", error=str(e)
-                )
+        # The identity exists before the first start, so the GUI can show it.
+        try:
+            self._identity.ensure()
+            self.config.uid = self._identity.device_id
+        except OSError as e:
+            # Construction must never fail
+            self._logger.error(
+                "Deferring device identity setup to server start", error=str(e)
+            )
 
         self.event_bus = AsyncEventBus()
 
@@ -328,6 +329,16 @@ class Server:
                 f"(preferred {bind_port} was occupied)"
             )
         return True
+
+    def get_security_info(self) -> Dict[str, object]:
+        """What the GUI shows in the Security section."""
+        return {
+            **self._identity.describe(),
+            "ssl_enabled": self.config.ssl_enabled,
+            "paired_clients": self._trust.count(ROLE_CLIENT),
+            "pairing_port": self.get_pairing_actual_port()
+            or self.config.get_pairing_port(),
+        }
 
     def get_pairing_actual_port(self) -> Optional[int]:
         """Port the pairing listener actually bound to (after fallback), or None."""

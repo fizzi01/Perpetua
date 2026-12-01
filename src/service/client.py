@@ -65,7 +65,7 @@ from input.mouse import ClientMouseController
 from input.keyboard import ClientKeyboardController
 from input.clipboard import ClipboardListener, ClipboardController
 from service import ServiceDiscovery, Service
-from utils.crypto.identity import DeviceIdentity, certificate_metadata
+from utils.crypto.identity import DeviceIdentity
 from utils.crypto.tls import read_peer_device_id
 from utils.crypto.trust import ROLE_SERVER, TrustStore
 from utils.crypto.sharing import (
@@ -456,21 +456,15 @@ class Client:
         return self._trust.cert_path(self._server_id())
 
     def get_security_info(self) -> Dict[str, object]:
-        """Return UI-safe metadata about the pinned server and this device."""
-        server_ca = certificate_metadata(self.get_certificate_path())
-        client_certificate = certificate_metadata(self._identity.cert_path)
-        private_key_present = self._identity.key_path.exists()
+        """What the GUI shows in the Security section."""
+        server_id = self._server_id()
+        peer = self._trust.get(server_id) if server_id else None
         return {
+            **self._identity.describe(),
             "ssl_enabled": self.config.ssl_enabled,
-            "mutual_tls_available": bool(
-                self.config.ssl_enabled
-                and server_ca.get("present")
-                and client_certificate.get("present")
-                and private_key_present
-            ),
-            "server_ca": server_ca,
-            "client_certificate": client_certificate,
-            "private_key_present": private_key_present,
+            "mutual_tls_available": bool(self.config.ssl_enabled and peer),
+            "paired_servers": self._trust.count(ROLE_SERVER),
+            "server": {"device_id": server_id, "name": peer.hostname} if peer else None,
         }
 
     def get_paired_servers(self) -> list[Dict[str, object]]:

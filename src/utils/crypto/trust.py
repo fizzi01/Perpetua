@@ -119,6 +119,14 @@ class TrustStore:
             self._info_path(device_id), msgspec.json.encode(info), mode=0o644
         )
 
+    def count(self, role: str) -> int:
+        """Number of paired peers with this role."""
+        return sum(
+            1
+            for device_id in self.device_ids()
+            if (info := self.get(device_id)) and info.role == role
+        )
+
     def device_ids(self) -> list[str]:
         return sorted(p.stem for p in self._dir.glob("*.pem") if is_device_id(p.stem))
 
