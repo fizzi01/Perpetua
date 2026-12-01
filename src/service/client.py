@@ -22,7 +22,6 @@ Provides a clean interface to configure and manage client components.
 #
 
 import asyncio
-import ssl
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Optional, Dict, Callable, Awaitable, Tuple
@@ -67,7 +66,8 @@ from input.keyboard import ClientKeyboardController
 from input.clipboard import ClipboardListener, ClipboardController
 from service import ServiceDiscovery, Service
 from utils.crypto import CertificateManager
-from utils.crypto.identity import DeviceIdentity, device_id_from_der
+from utils.crypto.identity import DeviceIdentity
+from utils.crypto.tls import read_peer_device_id
 from utils.crypto.trust import ROLE_SERVER, TrustStore
 from utils.crypto.sharing import (
     CertificateReceiver,
@@ -744,27 +744,8 @@ class Client:
         return False
 
     async def _probe_identity(self, host: str, port: int) -> Optional[str]:
-        """Device id of the server at ``host:port``, read without trusting it.
-
-        It only decides whether pairing is needed: the connection verifies
-        everything. No client certificate is sent, so the peer does not learn
-        who is asking.
-        """
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        try:
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=context, server_hostname=host),
-                timeout=self.PROBE_TIMEOUT * 2,
-            )
-        except (OSError, asyncio.TimeoutError):
-            return None
-        try:
-            der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
-        finally:
-            writer.close()
-        return device_id_from_der(der) if der else None
+        """Device id of the server at ``host:port``: only decides whether to pair."""
+        return await read_peer_device_id(host, port, self.PROBE_TIMEOUT * 2)
 
     DISCOVERY_REFRESH_INTERVAL = 60.0
     # While disconnected (initial connect or reconnect in progress) poll mDNS

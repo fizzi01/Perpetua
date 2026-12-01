@@ -17,9 +17,11 @@
 
 """Mutual TLS contexts pinned to the paired devices."""
 
+import asyncio
 import ssl
+from typing import Optional
 
-from utils.crypto.identity import DeviceIdentity
+from utils.crypto.identity import DeviceIdentity, device_id_from_der
 from utils.crypto.trust import TrustStore
 
 # OpenSSL X509_V_FLAG_NO_CHECK_TIME, missing from ssl.VerifyFlags. Identity is
@@ -43,3 +45,30 @@ def build_context(
     if pems:  # with no anchors every peer is rejected, which is correct
         context.load_verify_locations(cadata=b"".join(pems).decode("ascii"))
     return context
+
+
+async def read_peer_device_id(host: str, port: int, timeout: float) -> Optional[str]:
+    """Device id of the peer at ``host:port``, read without trusting it.
+
+    The only unverified TLS in the project, and an allowed exception to the
+    "never CERT_NONE" rule: the handshake is closed before any data is
+    exchanged and only the id comes back, never the connection. The result
+    proves nothing (a public certificate can be copied): it may only choose
+    between connecting and offering pairing, and the verified connection
+    decides. No client certificate is sent, so the peer learns nothing.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=context, server_hostname=host),
+            timeout=timeout,
+        )
+    except (OSError, asyncio.TimeoutError):
+        return None
+    try:
+        der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+    finally:
+        writer.close()
+    return device_id_from_der(der) if der else None
