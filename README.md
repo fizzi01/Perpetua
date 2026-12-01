@@ -62,12 +62,9 @@ Install Perpetua on both machines, then run through these steps once. After this
 
 1. On the machine that owns the keyboard and mouse, open Perpetua and pick `Server`. Press the power button to start it.
 2. On the other machine, open Perpetua and pick `Client`. Press the power button. The client auto-discovers the server on the local network.
-3. Pair the two machines using the one-time code shown on the server. The full flow (OTP, Allow/Deny, manual pre-registration) is described in [First Connection and OTP Pairing](#configuration).
+3. Pair the two machines using the one-time code shown on the server, then allow the client on the server. The full flow is described in [First Connection and OTP Pairing](#first-connection-and-otp-pairing).
 4. After approval, the server opens the **Layout Editor**: drag each client monitor next to your server monitors and press **Save**. Details and edge cases in [Multi-monitor & layout](#multi-monitor--layout).
 5. Done!
-
-> [!TIP]
-> You can pre-register clients in `Server > Clients` to skip the Allow/Deny prompt entirely. See [Server Configuration](#configuration).
 
 > [!NOTE]
 > If the cursor gets stuck on the wrong machine, press `Ctrl + Shift + Q` on the server to force-quit Perpetua. Full hotkey list in [Keyboard Shortcuts](#keyboard-shortcuts).
@@ -201,12 +198,9 @@ Perpetua uses JSON to define client and server settings. The configuration file 
 <details>
 <summary><b>Server Configuration</b></summary>
 
-Basic server setup (certificates, network binding) is handled automatically. The server listens on every interface; if the machine has more than one network you can choose a single address to listen on (see [Listening address](#listening-address)). To accept client connections you have two options:
+Basic server setup (device identity, network binding) is handled automatically. The server listens on every interface; if the machine has more than one network you can choose a single address to listen on (see [Listening address](#listening-address)).
 
-- **Let the GUI handle it**: when a new client tries to connect, the `Server` shows an Allow/Deny card. Approving opens the Layout Editor. The full flow is described in [First Connection and OTP Pairing](#first-connection-and-otp-pairing).
-- **Pre-register each client manually** in `Server > Clients` (or by editing the config file). Identify each entry by its `host_name` and/or `ip_addresses`, you **cannot** set the client's `uid` yourself, the server assigns it during pairing (see [First Connection and OTP Pairing](#first-connection-and-otp-pairing)). Optionally add a list of `placements` to position the client's monitors (recommended for multi-monitor, see [Manual placements](#manual-placements)); the legacy `screen_position` (`left`, `right`, `top`, `bottom`) still works as a single-monitor fallback.
-
-**Note:** pre-registering a client by hostname/IP only skips the **Allow/Deny** prompt. The one-time **OTP certificate exchange still has to happen once** (TLS mode) before the client can connect, and that step currently goes through the GUI.
+A client joins in one way only: it pairs with the OTP shown on the server, then the `Server` shows an Allow/Deny card, and approving opens the Layout Editor. The full flow is described in [First Connection and OTP Pairing](#first-connection-and-otp-pairing). Removing a client from `Server > Clients` also forgets its pairing: to come back it has to pair and be approved again.
 
 **Clipboard-only clients:** a client that is authorized and connected but has **no `placements`** (and no meaningful `screen_position`, e.g. `center`) is not part of the mouse/keyboard layout, yet it **still stays in clipboard sync**. Clipboard is broadcast to every connected client; only mouse and keyboard follow the layout. This lets you keep any number of machines synchronized on the clipboard without positioning them for cursor/keyboard control. (Clipboard delivery still respects `streams_enabled`.)
 
@@ -229,7 +223,7 @@ The address is applied at startup, like `port`, so it can only be changed while 
 
 If the selected address is no longer on the machine, the server does not start and says so. Pick another one, or go back to `Auto`.
 
-The TLS certificate covers every advertised address and is re-issued when that set changes. The CA is left untouched, so paired clients keep working and don't have to re-pair.
+Devices are recognized by their identity, not by their addresses: changing the address, the network or the interface never requires pairing again.
 
 </details>
 
@@ -245,8 +239,11 @@ Auto Discovery (Default):
 Manual Configuration:
 - Set the server's hostname or IP address directly in the config file (or in the appropriate field in `Client > Options`)
 - Use this when auto-discovery doesn't work or you have a static network setup
+- The client then connects only to that address. Perpetua never changes this field on its own
 
-A server with several addresses advertises all of them, the client tries them and keeps the first that answers. An address you set by hand is only replaced once it stops responding and another one works.
+With the field empty, the client connects to any server it is paired with, the most recently used first, and remembers the last address of each one, so it can reconnect even where auto-discovery does not reach. A server with several addresses advertises all of them, and the client keeps the first that answers. If no paired server is around, a single new server is offered for pairing; with several, you pick one.
+
+`Client > Servers` lists the paired servers. **Unpair** forgets one: connecting to it again needs a new OTP.
 
 The **Network addresses** button next to the client's hostname lists the machine's own addresses, useful to match the one shown in the server's Allow/Deny card.
 
@@ -256,7 +253,7 @@ The **Network addresses** button next to the client's hostname lists the machine
 <details>
 <summary><b>First Connection and OTP Pairing</b></summary>
 
-When a client connects to a new server for the first time, it needs to get the server's TLS certificate to establish a secure connection. Here's how it works:
+Every Perpetua installation has its own identity, a key pair created on first launch. Its **Device ID** is shown under the power button. A client and a server trust each other once they are paired. Here's how it works:
 
 1. The `Client` starts the connection process and signals the `Server` it wants to pair ("*Secure connection*" must be **enabled**, it is by default).
 2. The `Server` generates an OTP automatically and shows it on the GUI under the power button.
@@ -264,11 +261,15 @@ When a client connects to a new server for the first time, it needs to get the s
 4. The `Server` shows an Allow/Deny card. Picking **Allow** adds the client to the allowlist and opens the **Layout Editor** to position the client's monitors; picking Deny rejects the handshake.
 5. Done!
 
-You can also generate the OTP manually from the `Security` section on the `Server` (the same card appears under the power button). This is useful when pre-registering clients without waiting for an incoming request.
+You can also generate the OTP manually from the `Security` section on the `Server` (the same card appears under the power button).
 
-The OTP is just for the initial certificate exchange. During pairing the server **assigns the client a unique UID** and issues it its own certificate (signed by the server's CA, with that server-assigned UID as the identity); the client's private key never leaves the client, and the UID is delivered only inside the encrypted certificate - it never travels in cleartext. On every later connection the two sides perform **mutual TLS**: the client verifies the server, and the server verifies the client's certificate and checks that its identity matches the claimed UID. This is what prevents another machine on the LAN from impersonating a client - it can neither reuse a UID (the server assigns them and won't sign one you choose) nor connect without the client's private key. The OTP itself never travels over the network - it is shown only on the server's screen.
+The OTP never travels over the network. The two machines prove they know it with **CPace**, a password-authenticated key exchange: someone listening on the LAN learns nothing, and anyone trying to guess it gets one attempt per exchange. The OTP expires quickly (30 seconds by default, see `OTP Timeout` in `Server > Options`), works once, and is burned after five wrong attempts. With that exchange each side receives the other's certificate. From then on every connection uses **mutual TLS** against those certificates only: no other device can connect, or pass itself off as a paired one, without its private key, which never leaves its machine. Names and addresses identify nothing; the Device ID does.
 
-> **Security note:** the identity guarantee above depends on TLS. If you disable **Secure connection**, the daemon runs in a best-effort, plaintext mode: clients are authenticated only by their self-asserted UID/hostname and the IP allowlist, and an attacker on the same LAN can impersonate a client. Leave `Secure connection` enabled (the default) unless you fully trust the network. Clients paired before this change must re-pair once to obtain a client certificate.
+The identity belongs to the user account: two users on the same machine are two different devices.
+
+> **Security note:** the identity guarantee above depends on TLS. If you turn off **Secure connection** (`Server > Options`), connections are not encrypted and devices are not verified: anyone on the same LAN can pass itself off as a client. Leave it on (the default) unless you fully trust the network.
+
+> **Upgrading from a version with a CA:** on the first launch the old certificates are moved to the `legacy` folder next to the new identity, and every device pairs once more. Clients approved before the upgrade stay in `Server > Clients` as offline entries: remove them by hand.
 
 </details>
 
@@ -297,19 +298,20 @@ The configuration [json file](#file-structure) is split into three sections: `se
 
 `host` is the address the server listens on. `0.0.0.0` (the default) listens on every interface and advertises all of them; any other value must be an IPv4 address present on the machine, and is the only one advertised. Anything that is not an IPv4 address falls back to `0.0.0.0` and a warning is logged.
 
-`pairing_port` is the port used for the initial OTP-based certificate exchange. Leave it `null` to derive it as `port - 2`. The value is advertised over mDNS so clients discover it automatically.
+`uid` is the server's Device ID. It is set automatically and cannot be chosen.
 
-`authorized_clients` lists the clients that can connect. To pre-register a client by hand, you only need to specify:
+`pairing_port` is the port used for OTP pairing. Leave it `null` to derive it as `port - 2`. If that port is busy the server takes the next free one, and the port in use is advertised over mDNS. Without auto-discovery the client only tries `port - 2` (see [Pairing port](#pairing-port-troubleshooting)).
 
-- `host_name` and/or `ip_addresses`: the client's network identity, used to recognize it on connect.
+`authorized_clients` lists the approved clients. Entries are created by the Allow/Deny prompt and identified by `uid`, the client's Device ID. You can edit these fields by hand:
+
 - `placements` *(optional)*: where the client's monitors sit in the server's layout, for mouse/keyboard cross-screen routing (see [Manual placements](#manual-placements)). Omit it to keep the client in **clipboard-only** sync.
 - `screen_position` *(optional, legacy)*: single-monitor fallback used only when `placements` is empty, `left`/`right`/`top`/`bottom` place the client next to the server's primary monitor; `center` means "no position" (no mouse/keyboard routing). For multi-monitor use `placements`.
 
-You do **not** set `uid`: the server assigns it during pairing (the client cannot choose its own identity). All the remaining fields (`uid`, dates, `monitors`, `screen_resolution`, `ssl`, `is_connected`, …) are populated automatically. Clients can also be added on the fly from the GUI via the Allow/Deny prompt.
+Everything else (`host_name` and `ip_addresses`, which are only shown for reference, dates, `monitors`, `screen_resolution`, `ssl`, `is_connected`, …) is filled in automatically.
 
 #### Client Section
 
-The same field names have the same meaning as in the server section. The `server_info` block tells the client which server to connect to (leave it empty for auto-discovery or fill in the `host` field for manual configuration).
+The same field names have the same meaning as in the server section. The `server_info` block tells the client which server to connect to: leave `host` and `hostname` empty for auto-discovery, or set one of them to always use that server. The paired servers are not stored here but in the `peers` folder next to the device identity.
 
 #### General Section
 
@@ -319,7 +321,7 @@ These parameters affect the application's internal behavior. Only modify them if
 ```json
 {
     "server": {
-        "uid": "...",
+        "uid": "OHI3XN4KE5T3QZJDA2V7NWLSIZ6YXGCQB4PKF2MRJ7TUE5VADLQA",
         "host": "0.0.0.0",
         "port": 55655,
         "pairing_port": null,
@@ -334,7 +336,7 @@ These parameters affect the application's internal behavior. Only modify them if
         "log_level": 1,
         "authorized_clients": [
             {
-                "uid": "4ea910668be0ca80c8d3b5203b35b19339e25182f5122b4d",
+                "uid": "Q7RZK2C4FMXW6NTPJ3E5HYVLBD2AOUGI5S4KMXQF7WZ3CRPEYLTA",
                 "host_name": "MYCLIENT",
                 "ip_addresses": [
                     "192.168.1.66"
@@ -372,7 +374,6 @@ These parameters affect the application's internal behavior. Only modify them if
     },
     "client": {
         "server_info": {
-            "uid": "",
             "host": "",
             "hostname": null,
             "port": 55655,
@@ -565,11 +566,12 @@ The configured TCP `port` (default `55655`) is occupied by another process. Open
 </details>
 
 <details>
-<summary><b>Pairing port collision</b></summary>
+<summary><b>Pairing port</b></summary>
+<a id="pairing-port-troubleshooting"></a>
 
-The pairing listener (default `port - 2`) auto-falls-back to the next free adjacent port when busy. The actual port is advertised over mDNS so clients pick it up automatically.
+The pairing listener uses `port - 2` unless `pairing_port` is set. When that port is busy it moves to the next free one, and the port in use is shown in `Server > Security` and advertised over mDNS, so auto-discovering clients follow it.
 
-To pin a specific port, set `pairing_port` in the server config.
+A client that does not receive the mDNS announcement (manual address across networks, VPN, multicast blocked) only tries `port - 2`. Pairing then fails if the server moved to another port or `pairing_port` points elsewhere. In that case keep `port - 2` free on the server, or pair once on a network where auto-discovery works.
 
 </details>
 
