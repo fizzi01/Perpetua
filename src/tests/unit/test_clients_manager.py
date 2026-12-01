@@ -19,7 +19,7 @@
 
 import pytest
 
-from model.client import MAX_NAME_LEN, ClientObj, ClientsManager
+from model.client import MAX_KNOWN_IPS, MAX_NAME_LEN, ClientObj, ClientsManager
 from service.client import Client
 
 
@@ -71,3 +71,20 @@ async def test_client_starts_with_a_long_name(app_config, client_config):
         app_config=app_config, client_config=client_config, auto_load_config=False
     )
     assert client.main_client.host_name == "n" * MAX_NAME_LEN
+
+
+def test_known_addresses_drop_the_oldest_first():
+    client = ClientObj(uid="A", ip_addresses=["10.0.0.1"])
+    for i in range(2, MAX_KNOWN_IPS + 3):
+        client.add_ip(f"10.0.0.{i}")
+    expected = [f"10.0.0.{i}" for i in range(3, MAX_KNOWN_IPS + 3)]
+    assert client.ip_addresses == expected
+
+    client.add_ip(expected[0])  # already known: nothing moves
+    assert client.ip_addresses == expected
+
+
+def test_long_saved_lists_keep_the_most_recent():
+    saved = [f"10.0.1.{i}" for i in range(MAX_KNOWN_IPS + 5)]
+    client = ClientObj.from_dict({"uid": "A", "ip_addresses": saved})
+    assert client.ip_addresses == saved[-MAX_KNOWN_IPS:]

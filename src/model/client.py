@@ -28,6 +28,9 @@ from model.monitor import MonitorInfo
 # The client name is a label shown to the user, not a DNS name. The cap only
 # guards against a peer sending huge strings; it matches the old hostname limit.
 MAX_NAME_LEN = 255
+# Addresses remembered per client, oldest dropped first. Information only:
+# identity is the device id.
+MAX_KNOWN_IPS = 8
 
 
 class ScreenPosition(StrEnum):
@@ -103,7 +106,9 @@ class ClientObj:
         # Normalize ip_addresses: accept a single str (backward compat) or a list
         if isinstance(ip_addresses, str):
             ip_addresses = [ip_addresses]
-        self.ip_addresses: list[str] = list(ip_addresses) if ip_addresses else []
+        self.ip_addresses: list[str] = (
+            list(ip_addresses)[-MAX_KNOWN_IPS:] if ip_addresses else []
+        )
 
         # Validate all IPs (only when hostname is not set as fallback)
         if not self.host_name:
@@ -160,10 +165,12 @@ class ClientObj:
         return ip in self.ip_addresses
 
     def add_ip(self, ip: str) -> None:
+        """Remember an address; past MAX_KNOWN_IPS the oldest one is dropped."""
         if ip not in self.ip_addresses:
             if not self._check_ip(ip):
                 raise ValueError(f"Invalid IP address: {ip}")
             self.ip_addresses.append(ip)
+            del self.ip_addresses[:-MAX_KNOWN_IPS]
 
     def set_connection_status(self, status: bool) -> None:
         self.is_connected = status
