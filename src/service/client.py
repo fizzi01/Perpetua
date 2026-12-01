@@ -65,8 +65,7 @@ from input.mouse import ClientMouseController
 from input.keyboard import ClientKeyboardController
 from input.clipboard import ClipboardListener, ClipboardController
 from service import ServiceDiscovery, Service
-from utils.crypto import CertificateManager
-from utils.crypto.identity import DeviceIdentity
+from utils.crypto.identity import DeviceIdentity, certificate_metadata
 from utils.crypto.tls import read_peer_device_id
 from utils.crypto.trust import ROLE_SERVER, TrustStore
 from utils.crypto.sharing import (
@@ -458,12 +457,8 @@ class Client:
 
     def get_security_info(self) -> Dict[str, object]:
         """Return UI-safe metadata about the pinned server and this device."""
-        server_ca = CertificateManager.read_certificate_metadata(
-            self.get_certificate_path()
-        )
-        client_certificate = CertificateManager.read_certificate_metadata(
-            self._identity.cert_path
-        )
+        server_ca = certificate_metadata(self.get_certificate_path())
+        client_certificate = certificate_metadata(self._identity.cert_path)
         private_key_present = self._identity.key_path.exists()
         return {
             "ssl_enabled": self.config.ssl_enabled,

@@ -26,6 +26,7 @@ import datetime
 import hashlib
 import ssl
 from pathlib import Path
+from typing import Any, Optional
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -55,6 +56,34 @@ def device_id_from_pem(pem: bytes) -> str:
     """Return the device id of a PEM encoded certificate."""
     cert = x509.load_pem_x509_certificate(pem)
     return device_id_from_der(cert.public_bytes(serialization.Encoding.DER))
+
+
+def certificate_metadata(cert_path: Optional[str | Path]) -> dict[str, Any]:
+    """UI-safe details of a certificate file, without paths or key material."""
+    if not cert_path or not Path(cert_path).exists():
+        return {"present": False}
+    try:
+        cert = x509.load_pem_x509_certificate(Path(cert_path).read_bytes())
+    except (OSError, ValueError):
+        return {"present": False, "error": "unreadable"}
+
+    def common_name(name: x509.Name) -> Optional[str]:
+        attrs = name.get_attributes_for_oid(NameOID.COMMON_NAME)
+        return str(attrs[0].value) if attrs else None
+
+    key = cert.public_key()
+    return {
+        "present": True,
+        "subject_common_name": common_name(cert.subject),
+        "issuer_common_name": common_name(cert.issuer),
+        "valid_from": cert.not_valid_before_utc.isoformat(),
+        "valid_until": cert.not_valid_after_utc.isoformat(),
+        # Dates carry no meaning: the pinned certificate is the identity.
+        "expired": False,
+        "sha256_fingerprint": cert.fingerprint(hashes.SHA256()).hex().upper(),
+        "public_key_algorithm": type(key).__name__.replace("PublicKey", "").lstrip("_"),
+        "public_key_size": getattr(key, "key_size", None),
+    }
 
 
 class DeviceIdentity:

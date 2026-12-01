@@ -508,7 +508,7 @@ class ServerConfig:
         # Stream management
         self.streams_enabled: Dict[int, bool] = {}
 
-        # SSL configuration (managed by CertificateManager)
+        # SSL configuration (the device identity lives in the ssl directory)
         self.ssl_enabled: bool = True
 
         # Logging configuration
@@ -554,7 +554,7 @@ class ServerConfig:
 
     # SSL Configuration
     def enable_ssl(self) -> None:
-        """Enable SSL (certificates managed by CertificateManager)"""
+        """Enable SSL"""
         self.ssl_enabled = True
 
     def disable_ssl(self) -> None:
@@ -830,7 +830,7 @@ class ClientConfig:
         # Stream management
         self.streams_enabled: Dict[int, bool] = {}
 
-        # SSL configuration (managed by CertificateManager)
+        # SSL configuration (the device identity lives in the ssl directory)
         self.ssl_enabled: bool = True
 
         # Logging configuration
@@ -920,7 +920,7 @@ class ClientConfig:
 
     # SSL Configuration
     def enable_ssl(self) -> None:
-        """Enable SSL (certificates managed by CertificateManager)"""
+        """Enable SSL"""
         self.ssl_enabled = True
         self.server_info.ssl = True
 

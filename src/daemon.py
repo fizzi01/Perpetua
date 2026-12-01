@@ -37,6 +37,7 @@ from config import ApplicationConfig, ServerConfig, ClientConfig
 from model.client import MAX_NAME_LEN, ClientObj
 from service.client import Client
 from service.server import Server, ServerStartError
+from utils.crypto.legacy import archive_legacy_files
 from utils.crypto.sharing import CertificateReceiveError
 from utils import BackgroundTasks
 from utils.logging import Logger, get_logger
@@ -606,6 +607,19 @@ class Daemon:
             )
             os._exit(0)
 
+    def _archive_legacy_certificates(self) -> None:
+        """Set aside the files of the old CA scheme: every device pairs again once."""
+        try:
+            moved = archive_legacy_files(self.app_config.get_certificate_path())
+        except OSError as e:
+            self._logger.warning("Could not archive old certificates", error=str(e))
+            return
+        if moved:
+            self._logger.warning(
+                "Old certificates archived: pair each device again once",
+                files=moved,
+            )
+
     def _pre_configure(self):
         """Backfill missing hostname/UID on Client/Server configs before start."""
         if self._client_config:
@@ -654,6 +668,7 @@ class Daemon:
                 self._logger.warning("Could not load configurations", error=str(e))
 
         self._pre_configure()
+        self._archive_legacy_certificates()
 
         try:
             if IS_WINDOWS:

@@ -22,7 +22,7 @@ import struct
 
 import pytest
 
-from utils.crypto import CertificateManager, cpace
+from utils.crypto import cpace
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import (
     ERR_INVALID_OTP,
@@ -339,69 +339,3 @@ async def test_silent_server_times_out(devices, monkeypatch):
         assert await pair(port, devices[1], "123456") == (None, ERR_PROTOCOL)
     finally:
         server.close()
-
-
-# ---------------------------------------------------------------------------
-# CertificateManager atomic writes (was TestCertificateManagerAtomicWrites)
-# ---------------------------------------------------------------------------
-@pytest.fixture
-def cert_manager(tmp_path):
-    """A bare CertificateManager rooted at an isolated temp directory."""
-    return CertificateManager(tmp_path)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX-only chmod semantics")
-def test_generate_ca_sets_key_mode_0o600(cert_manager):
-    import stat
-
-    assert cert_manager.generate_ca()
-    mode = stat.S_IMODE(os.stat(cert_manager.ca_key_path).st_mode)
-    assert mode == 0o600, f"CA private key has perms {oct(mode)}, expected 0o600"
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX-only chmod semantics")
-def test_generate_ca_sets_cert_mode_0o644(cert_manager):
-    import stat
-
-    assert cert_manager.generate_ca()
-    mode = stat.S_IMODE(os.stat(cert_manager.ca_cert_path).st_mode)
-    assert mode == 0o644, f"CA cert has perms {oct(mode)}, expected 0o644"
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX-only chmod semantics")
-def test_generate_server_cert_sets_key_mode_0o600(cert_manager):
-    import stat
-
-    assert cert_manager.generate_ca()
-    assert cert_manager.generate_server_certificate(
-        hostname="test.local", ip_addresses=["127.0.0.1"]
-    )
-    mode = stat.S_IMODE(os.stat(cert_manager.server_key_path).st_mode)
-    assert mode == 0o600, f"server private key has perms {oct(mode)}, expected 0o600"
-
-
-def test_atomic_write_preserves_old_cert_on_crash(cert_manager):
-    """A failing rename leaves the previous CA on disk intact (atomicity)."""
-    import unittest.mock as mock
-
-    # First successful generation as a baseline.
-    assert cert_manager.generate_ca()
-    original_key = cert_manager.ca_key_path.read_bytes()
-
-    # Force a regeneration; mock os.replace to fail mid-flight on the key.
-    original_replace = os.replace
-    ca_key_str = str(cert_manager.ca_key_path)
-
-    def failing_replace(src, dst):
-        if str(dst) == ca_key_str:
-            raise OSError("simulated rename failure")
-        return original_replace(src, dst)
-
-    with mock.patch("utils.fs.os.replace", side_effect=failing_replace):
-        ok = cert_manager.generate_ca(force=True)
-        assert not ok, "generate_ca should report failure"
-
-    # Old key is intact, no torn temp left behind.
-    assert cert_manager.ca_key_path.read_bytes() == original_key
-    leftovers = [p for p in cert_manager.cert_dir.iterdir() if p.name.endswith(".tmp")]
-    assert leftovers == [], f"temp files leaked: {leftovers}"
