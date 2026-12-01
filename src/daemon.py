@@ -859,24 +859,50 @@ class Daemon:
                 self._endpoint_url = format_tcp_endpoint(host, port)
                 return
             except OSError as e:
-                # errno 48 on macOS, 98 on Linux, 10048 on Windows
+                # Busy (48 macOS, 98 Linux, 10048 Windows) and denied
+                # (13 EACCES, 10013 WSAEACCES) are both "unusable port".
+                # On Windows a port inside an excluded range (Hyper-V, WSL,
+                # winnat) denies the bind instead of reporting it in use.
+                msg = str(e).lower()
                 if (
-                    e.errno in (48, 98, 10048)
-                    or "address already in use" in str(e).lower()
+                    e.errno in (48, 98, 10048, errno.EACCES, 10013)
+                    or "address already in use" in msg
+                    or "permission" in msg
                 ):
                     last_err = e
-                    self._logger.info("Port busy, trying next fallback", port=port)
+                    self._logger.info(
+                        "Port unusable, trying next fallback",
+                        port=port,
+                        error=str(e),
+                    )
                     continue
                 self._logger.error("Failed to start TCP server", error=str(e))
                 raise
 
-        # Exhausted all candidates.
-        error_msg = (
-            f"Could not bind any port in range "
-            f"{preferred_port}..{preferred_port + self.TCP_FALLBACK_PORT_RANGE}"
+        # Excluded ranges are often wider than the fallback window, so land on
+        # an ephemeral port rather than refusing to start. The GUI reads the
+        # bound port from the endpoint file anyway.
+        try:
+            self._socket_server = await asyncio.start_server(
+                self._handle_client_connection, host=host, port=0
+            )
+        except OSError as e:
+            error_msg = (
+                f"Could not bind any port in range "
+                f"{preferred_port}..{preferred_port + self.TCP_FALLBACK_PORT_RANGE} "
+                f"nor an ephemeral one"
+            )
+            self._logger.error(error_msg, error=str(e))
+            raise DaemonPortOccupiedException(error_msg) from (last_err or e)
+
+        port = self._socket_server.sockets[0].getsockname()[1]
+        self._logger.warning(
+            "No port available in the preferred range; bound an ephemeral port",
+            preferred_port=preferred_port,
+            port=port,
         )
-        self._logger.error(error_msg)
-        raise DaemonPortOccupiedException(error_msg) from last_err
+        self.socket_path = f"{host}:{port}"
+        self._endpoint_url = format_tcp_endpoint(host, port)
 
     async def stop(self):
         """Stop the daemon and cleanup resources."""
