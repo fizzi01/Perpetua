@@ -26,6 +26,7 @@ import pytest
 from model.client import ClientObj, ClientsManager
 from model.connection import StreamWrapper
 from network.connection.client import ConnectionHandler as ClientHandler
+from network.connection.client import StaleCertificateError
 from network.connection.server import ConnectionHandler as ServerHandler
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from network.stream import StreamType
@@ -262,3 +263,61 @@ async def test_a_renamed_device_from_a_new_address_is_admitted(devices, server):
     assert ack.payload["ack"] is True
     assert record.host_name == "Mac di Fede"
     assert record.has_ip("127.0.0.1")
+
+
+async def test_client_refuses_a_stream_that_reaches_another_server(
+    devices, server, tmp_path
+):
+    """R9, client side: every stream must reach the server of the command one."""
+    server_dev, victim, _ = devices
+    other = Device(tmp_path / "other")
+    other.trust.add(victim.identity.cert_pem, victim.id, ROLE_CLIENT)
+    victim.trust.add(other.identity.cert_pem, "other", ROLE_SERVER)
+    other_server = ServerHandler(
+        host="127.0.0.1",
+        port=0,
+        identity=other.identity,
+        trust=other.trust,
+        ssl_enabled=True,
+    )
+    assert await other_server.start()
+    client = ClientHandler(
+        host="127.0.0.1",
+        port=other_server._listener.port,
+        identity=victim.identity,
+        trust=victim.trust,
+        server_id=server_dev.id,
+        use_ssl=True,
+    )
+    client._client_obj = ClientObj(uid=victim.id, hostname="victim")
+    try:
+        with pytest.raises(StaleCertificateError):
+            await client._open_additional_streams([StreamType.MOUSE])
+    finally:
+        await other_server.stop()
+
+
+async def test_server_never_hands_a_stream_to_an_unpaired_device(
+    devices, server, tmp_path
+):
+    """R9, server side: the TLS listener rejects it before any stream matching."""
+    _, victim, _ = devices
+    stranger = Device(tmp_path / "stranger")
+    stranger.trust.add(devices[0].identity.cert_pem, "server", ROLE_SERVER)
+    pending = asyncio.get_running_loop().create_future()
+    server._pending_streams[victim.id] = {StreamType.MOUSE: pending}
+
+    try:
+        _, writer = await asyncio.open_connection(
+            "127.0.0.1",
+            server._listener.port,
+            ssl=stranger.client_context(),
+            server_hostname="server",
+        )
+        await asyncio.sleep(0.3)
+        writer.close()
+    except (ConnectionError, ssl.SSLError):
+        pass
+    assert not pending.done()
+    assert server.rejections == ["untrusted device"]
+    pending.cancel()
