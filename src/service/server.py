@@ -278,56 +278,24 @@ class Server:
             return False
         return True
 
-    def _new_pairing_listener(
-        self, host: str, port: int, timeout: int
-    ) -> CertificateSharing:
-        return CertificateSharing(
-            self._identity,
-            self._trust,
-            host=host,
-            port=port,
-            timeout=timeout,
-            pairing_request_callback=self._on_pairing_requested,
-            paired_callback=self._on_device_paired,
-        )
+    async def start_pairing_service(self) -> bool:
+        """Serve pairing on the data port, through its pairing channel.
 
-    async def start_pairing_service(
-        self,
-        host: Optional[str] = None,
-        port: Optional[int] = None,
-    ) -> bool:
-        """Start the always-on pairing/cert-sharing listener.
-
-        While running, clients can send ``REQUEST_PAIRING`` (server
-        auto-generates an OTP shown on the admin GUI) and ``PAIR_DEVICE``
-        (prove the OTP and exchange device certificates). Idempotent.
+        Clients send ``REQUEST_PAIRING`` (an OTP shows up on the admin GUI)
+        and ``PAIR_DEVICE`` (prove the OTP and exchange device certificates).
+        Needs the connection handler running in TLS mode. Idempotent.
         """
-        if not self._ensure_identity():
+        if self.connection_handler is None or not self._ensure_identity():
             return False
-
-        if self._cert_sharing and self._cert_sharing.is_sharing_active():
-            # Refresh the callback in case it changed since last start.
-            self._cert_sharing.set_pairing_request_callback(self._on_pairing_requested)
-            return True
-
-        bind_host = host if host is not None else "0.0.0.0"
-        # Pairing port precedence: explicit arg, config override, legacy
-        # "port - 2" convention. Centralised so server.py and mDNS agree.
-        bind_port = port if port is not None else self.config.get_pairing_port()
-        self._cert_sharing = self._new_pairing_listener(bind_host, bind_port, 30)
-
-        ok = await self._cert_sharing.start_service()
-        if not ok:
-            self._logger.error("Failed to start pairing service")
-            self._cert_sharing = None
-            return False
-
-        actual = self._cert_sharing.get_actual_port()
-        if actual is not None and actual != bind_port:
-            self._logger.info(
-                f"Pairing service bound to fallback port {actual} "
-                f"(preferred {bind_port} was occupied)"
+        if self._cert_sharing is None:
+            self._cert_sharing = CertificateSharing(
+                self._identity,
+                self._trust,
+                pairing_request_callback=self._on_pairing_requested,
+                paired_callback=self._on_device_paired,
             )
+        self._cert_sharing.start()
+        self.connection_handler.set_pairing_handler(self._cert_sharing.handle)
         return True
 
     def get_security_info(self) -> Dict[str, object]:
@@ -336,15 +304,7 @@ class Server:
             **self._identity.describe(),
             "ssl_enabled": self.config.ssl_enabled,
             "paired_clients": self._trust.count(ROLE_CLIENT),
-            "pairing_port": self.get_pairing_actual_port()
-            or self.config.get_pairing_port(),
         }
-
-    def get_pairing_actual_port(self) -> Optional[int]:
-        """Port the pairing listener actually bound to (after fallback), or None."""
-        if self._cert_sharing is None:
-            return None
-        return self._cert_sharing.get_actual_port()
 
     async def _on_pairing_requested(self, info: Dict[str, str]) -> None:
         """Bridge a pairing request from CertificateSharing into notifications.
@@ -405,59 +365,16 @@ class Server:
             )
         )
 
-    async def share_certificate(
-        self,
-        host: str = "0.0.0.0",
-        port: Optional[int] = None,
-        timeout: int = 30,
-    ) -> Tuple[bool, Optional[str]]:
-        """Start or refresh certificate sharing with an OTP.
-
-        If the always-on pairing service is running, refreshes the OTP
-        in place. Otherwise falls back to the legacy one-shot flow.
-        """
-        if not self._ensure_identity():
+    async def share_certificate(self, timeout: int = 30) -> Tuple[bool, Optional[str]]:
+        """Show an OTP for pairing, reusing the active one if any."""
+        if self._cert_sharing is None or not self._cert_sharing.is_active():
+            self._logger.warning("Pairing needs the server running with TLS")
             return False, None
-
-        bind_port = port if port is not None else self.config.get_pairing_port()
-
-        # Fast path: pairing service already up - just refresh the OTP.
-        if self._cert_sharing and self._cert_sharing.is_sharing_active():
-            otp, remaining = await self._cert_sharing.ensure_active_otp(timeout=timeout)
-            if otp:
-                self._logger.info(
-                    f"Refreshed OTP via pairing service (valid {remaining}s)"
-                )
-                return True, otp
+        otp, remaining = await self._cert_sharing.ensure_active_otp(timeout=timeout)
+        if otp is None:
             return False, None
-
-        try:
-            self._cert_sharing = self._new_pairing_listener(host, bind_port, timeout)
-
-            success, otp = await self._cert_sharing.start_sharing()
-
-            if success and otp:
-                return True, otp
-            else:
-                self._logger.error("Failed to start certificate sharing")
-                return False, None
-
-        except Exception as e:
-            self._logger.error("Error starting certificate sharing", error=str(e))
-            return False, None
-
-    async def stop_cert_sharing(self):
-        if self._cert_sharing:
-            await self._cert_sharing.stop_sharing()
-            self._logger.info("Certificate sharing stopped")
-
-    def get_sharing_otp(self) -> Optional[str]:
-        if self._cert_sharing:
-            return self._cert_sharing.get_otp()
-        return None
-
-    def is_cert_sharing_active(self) -> bool:
-        return self._cert_sharing is not None and self._cert_sharing.is_sharing_active()
+        self._logger.info("OTP ready", valid_seconds=remaining)
+        return True, otp
 
     async def remove_client(self, uid: str, auto_save: bool = True) -> bool:
         """Remove a client: its pinned certificate and its configuration."""
@@ -1223,28 +1140,17 @@ class Server:
             await self.stop(True)
             return False
 
-        # Pairing listener comes up BEFORE mDNS so the service record
-        # advertises the port we actually bound (may have fallen back
-        # to an adjacent port). Failure is non-fatal.
-        if self.config.ssl_enabled:
-            try:
-                await self.start_pairing_service(host=self.config.host)
-            except Exception as e:
-                self._logger.warning("Pairing service did not start", error=str(e))
+        # Pairing rides the data port, on its own channel. Non-fatal.
+        if self.config.ssl_enabled and not await self.start_pairing_service():
+            self._logger.warning("Pairing is not available")
 
-        # Advertise the actually-bound pairing port over mDNS so clients
-        # don't rely on the legacy ``port - 2`` convention.
-        actual_pairing = self.get_pairing_actual_port()
-        advertised_pairing = (
-            actual_pairing if actual_pairing else self.config.get_pairing_port()
-        )
         # One enumeration, reused for the SAN check above and the record
         # below, so the certificate and the advertisement can never disagree.
         addresses = self._advertised_addresses or self.config.get_advertise_addresses(
             self._iface_snapshot
         )
         self._advertised_addresses = addresses
-        extra_props = {"pairing_port": str(advertised_pairing)}
+        extra_props = {}
         if addresses:
             # Full candidate list for clients that know to look: a client that
             # cannot reach the A record can fall back without the admin having
@@ -1364,12 +1270,7 @@ class Server:
 
         self._iface_snapshot = interfaces
 
-        actual_pairing = self.get_pairing_actual_port()
-        advertised_pairing = (
-            actual_pairing if actual_pairing else self.config.get_pairing_port()
-        )
         extra_props = {
-            "pairing_port": str(advertised_pairing),
             "addresses": ",".join(addresses[: self.MAX_TXT_ADDRESSES]),
         }
 
@@ -1422,10 +1323,7 @@ class Server:
             await self.connection_handler.stop()
 
         if self._cert_sharing:
-            try:
-                await self._cert_sharing.stop_sharing()
-            except Exception as e:
-                self._logger.warning("Error stopping pairing service", error=str(e))
+            await self._cert_sharing.stop()
             self._cert_sharing = None
 
         for component_name, component in list(self._components.items()):

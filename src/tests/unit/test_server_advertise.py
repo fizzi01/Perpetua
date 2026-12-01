@@ -95,15 +95,11 @@ class TestBind:
         assert captured["connection_host"] == "10.0.0.1"
 
     @pytest.mark.anyio
-    async def test_pairing_listener_binds_the_same_address(
+    async def test_pairing_rides_the_data_listener(
         self, app_config, server_config, monkeypatch
     ):
-        """Otherwise pairing stays reachable everywhere while the data port
-        does not, which is the confusing half-open state.
-
-        The handler is allowed to start so ``start()`` actually reaches the
-        pairing call: asserting a value this test passed in itself would prove
-        nothing about production.
+        """Pairing has no socket of its own: it is a channel of the data port,
+        so it listens exactly where the data port does.
         """
         captured = _stub_start(monkeypatch, handler_starts=True)
         server_config.enable_ssl()
@@ -113,8 +109,9 @@ class TestBind:
         assert await server.start() is True
         await server.stop(True)
 
-        assert "pairing_host" in captured, "start() never reached the pairing listener"
-        assert captured["pairing_host"] == "10.0.0.1"
+        assert "pairing_on" in captured, "start() never enabled pairing"
+        assert captured["pairing_on"] is not None
+        assert captured["connection_host"] == "10.0.0.1"
 
     @pytest.mark.anyio
     async def test_port_probe_uses_the_bind_address(
@@ -403,8 +400,8 @@ def _stub_start(monkeypatch, handler_starts: bool = False, bind_result=None) -> 
         Server, "_reconcile_layouts_with_monitors", _async_returning([])
     )
 
-    async def _pairing(self, host=None, port=None):
-        captured["pairing_host"] = host
+    async def _pairing(self):
+        captured["pairing_on"] = self.connection_handler
         return True
 
     monkeypatch.setattr(Server, "start_pairing_service", _pairing)

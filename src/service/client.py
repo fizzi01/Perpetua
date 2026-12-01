@@ -312,23 +312,11 @@ class Client:
                 return False
             return await self._otp_needed
 
-    def _resolve_pairing_port(self, explicit: Optional[int] = None) -> int:
-        """Pick the right plaintext pairing port for the current server.
-
-        Precedence:
-        1. Explicit ``explicit`` argument (caller knows best).
-        2. ``pairing_port`` advertised by the server in its mDNS TXT record
-           (preferred - the server is the source of truth).
-        3. Legacy convention ``server_port - 2`` for back-compat with
-           servers that don't advertise the field yet.
-        """
-        if explicit is not None and explicit > 0:
+    def _pairing_port(self, explicit: Optional[int] = None) -> int:
+        """Pairing runs on the server data port, on its own channel."""
+        if explicit:
             return explicit
-        for svc in self._found_services or []:
-            if svc.uid and svc.uid == self._target_id and svc.pairing_port:
-                return svc.pairing_port
-        port = self._target[1] if self._target else self.config.get_server_port()
-        return port - 2
+        return self._target[1] if self._target else self.config.get_server_port()
 
     async def request_pairing(
         self,
@@ -346,7 +334,7 @@ class Client:
 
         Args:
             server_host: Server host to contact (default: configured server).
-            server_port: Pairing port (default: configured server port - 2).
+            server_port: Server data port (default: the chosen server).
             timeout: Connection/IO timeout in seconds.
 
         Returns:
@@ -362,7 +350,7 @@ class Client:
             self._logger.warning("Cannot request pairing without a server host")
             return False, 0, "NO_SERVER_HOST"
 
-        port = self._resolve_pairing_port(server_port)
+        port = self._pairing_port(server_port)
         receiver = CertificateReceiver(
             server_host=server_host, server_port=port, timeout=timeout
         )
@@ -409,7 +397,7 @@ class Client:
         Args:
             otp: One-time password provided by server
             server_host: Server host for pairing (default: same as connection host)
-            server_port: Pairing port (default: advertised one)
+            server_port: Server data port (default: the chosen server)
             timeout: Connection timeout in seconds (default: 30)
 
         Returns:
@@ -432,7 +420,7 @@ class Client:
         if server_host is None:
             server_host = self._target[0] if self._target else ""
 
-        port = self._resolve_pairing_port(server_port)
+        port = self._pairing_port(server_port)
         self._logger.info("Pairing with server", host=server_host, port=port)
 
         receiver = CertificateReceiver(
@@ -1115,9 +1103,7 @@ class Client:
         path may be parked inside ``_guarded_handler`` waiting on a server
         choice, so taking ``_handler_lock`` here would deadlock the two.
 
-        Only ever aimed at the data port. The pairing port is plaintext and
-        would sit in ``readuntil`` until its 30s timeout, and it is rate
-        limited per peer IP.
+        It sends no channel preamble, so the server drops it at once.
         """
         if not host or not port:
             return False

@@ -18,10 +18,12 @@
 
 import asyncio
 import os
+import ssl
 import struct
 
 import pytest
 
+from network.connection.listener import TlsListener
 from utils.crypto import cpace
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import (
@@ -37,7 +39,9 @@ from utils.crypto.sharing import (
     CertificateReceiver,
     CertificateSharing,
 )
+from utils.crypto.tls import build_context
 from utils.crypto.trust import TrustStore
+from utils.net.channel import PREAMBLE_SIZE, Channel, open_channel
 
 
 class Device:
@@ -76,16 +80,35 @@ async def sharing(devices):
     sharing = CertificateSharing(
         server.identity,
         server.trust,
-        host="127.0.0.1",
-        port=0,
         timeout=10,
         paired_callback=on_paired,
         pairing_cooldown=0,
     )
-    assert await sharing.start_service()
+    listener = await serve(server, sharing)
     sharing.paired = paired
     yield sharing
-    await sharing.stop_sharing()
+    await listener.stop()
+    await sharing.stop()
+
+
+async def serve(device, sharing):
+    """The data port listener, serving pairing on its channel."""
+
+    async def ignore(*_args):
+        return None
+
+    sharing.start()
+    listener = TlsListener(
+        "127.0.0.1",
+        0,
+        build_context(ssl.Purpose.CLIENT_AUTH, device.identity, device.trust),
+        ignore,
+        ignore,
+        on_pairing=sharing.handle,
+    )
+    await listener.start()
+    sharing.port = listener.port
+    return listener
 
 
 async def pair(port, client, otp):
@@ -104,7 +127,7 @@ def test_otp_generation():
 async def test_right_otp_pins_both_devices(devices, sharing):
     server, client = devices
     otp, _ = await sharing.ensure_active_otp()
-    assert await pair(sharing.get_actual_port(), client, otp) == (server.id, None)
+    assert await pair(sharing.port, client, otp) == (server.id, None)
     assert client.trust.device_ids() == [server.id]
     assert server.trust.device_ids() == [client.id]
     assert server.trust.get(client.id).hostname == "client"
@@ -113,7 +136,7 @@ async def test_right_otp_pins_both_devices(devices, sharing):
 
 async def test_otp_is_single_use(devices, sharing, tmp_path):
     otp, _ = await sharing.ensure_active_otp()
-    port = sharing.get_actual_port()
+    port = sharing.port
     assert (await pair(port, devices[1], otp))[1] is None
     late = Device(tmp_path / "late")
     assert await pair(port, late, otp) == (None, ERR_NO_ACTIVE_OTP)
@@ -124,7 +147,7 @@ async def test_wrong_otp_pins_nothing(devices, sharing):
     server, client = devices
     otp, _ = await sharing.ensure_active_otp()
     wrong = f"{(int(otp) + 1) % 10**6:06d}"
-    assert await pair(sharing.get_actual_port(), client, wrong) == (
+    assert await pair(sharing.port, client, wrong) == (
         None,
         ERR_INVALID_OTP,
     )
@@ -136,7 +159,7 @@ async def test_wrong_otp_pins_nothing(devices, sharing):
 async def test_too_many_wrong_otps_burn_it(devices, sharing):
     otp, _ = await sharing.ensure_active_otp()
     wrong = f"{(int(otp) + 1) % 10**6:06d}"
-    port = sharing.get_actual_port()
+    port = sharing.port
     codes = [(await pair(port, devices[1], wrong))[1] for _ in range(MAX_OTP_ATTEMPTS)]
     assert codes == [ERR_INVALID_OTP] * (MAX_OTP_ATTEMPTS - 1) + [ERR_TOO_MANY_ATTEMPTS]
     assert await pair(port, devices[1], otp) == (None, ERR_NO_ACTIVE_OTP)
@@ -145,14 +168,14 @@ async def test_too_many_wrong_otps_burn_it(devices, sharing):
 async def test_expired_otp_is_refused(devices, sharing):
     otp, _ = await sharing.ensure_active_otp(timeout=1)
     await asyncio.sleep(1.2)
-    assert await pair(sharing.get_actual_port(), devices[1], otp) == (
+    assert await pair(sharing.port, devices[1], otp) == (
         None,
         ERR_OTP_EXPIRED,
     )
 
 
 async def test_no_otp_is_refused(devices, sharing):
-    assert await pair(sharing.get_actual_port(), devices[1], "123456") == (
+    assert await pair(sharing.port, devices[1], "123456") == (
         None,
         ERR_NO_ACTIVE_OTP,
     )
@@ -187,7 +210,7 @@ class Relay:
 async def test_observer_sees_neither_otp_nor_certificates(devices, sharing):
     server, client = devices
     otp, _ = await sharing.ensure_active_otp()
-    relay = Relay(sharing.get_actual_port())
+    relay = Relay(sharing.port)
     port = await relay.start()
     try:
         assert (await pair(port, client, otp))[1] is None
@@ -202,7 +225,7 @@ async def test_observer_sees_neither_otp_nor_certificates(devices, sharing):
 
 
 async def raw_session(port):
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    reader, writer = await open_channel("127.0.0.1", port, Channel.PAIRING)
     writer.write(f"{REQ_PAIR_DEVICE}\n\n".encode())
     return reader, writer
 
@@ -215,7 +238,7 @@ async def read_frame(reader):
 @pytest.mark.parametrize("point", [bytes(32), (1).to_bytes(32, "little")])
 async def test_low_order_share_is_not_an_attempt(devices, sharing, point):
     otp, _ = await sharing.ensure_active_otp()
-    reader, writer = await raw_session(sharing.get_actual_port())
+    reader, writer = await raw_session(sharing.port)
     await read_frame(reader)
     writer.write(struct.pack("!I", len(point)) + point)
     assert await read_frame(reader) == b"\x01" + ERR_PROTOCOL.encode()
@@ -227,7 +250,7 @@ async def test_low_order_share_is_not_an_attempt(devices, sharing, point):
 
 async def test_oversized_frame_is_dropped(sharing):
     otp, _ = await sharing.ensure_active_otp()
-    reader, writer = await raw_session(sharing.get_actual_port())
+    reader, writer = await raw_session(sharing.port)
     await read_frame(reader)
     writer.write(struct.pack("!I", 1 << 20))
     assert await asyncio.wait_for(reader.read(), 3) == b""
@@ -239,6 +262,7 @@ async def test_client_rejects_a_server_without_the_otp(devices):
     """A fake server that answers like the real one but never knew the OTP."""
 
     async def impostor(reader, writer):
+        await reader.readexactly(PREAMBLE_SIZE)
         await reader.readuntil(b"\n\n")
         sid = os.urandom(16)
         writer.write(struct.pack("!I", 17) + b"\x00" + sid)
@@ -267,7 +291,7 @@ async def test_client_rejects_a_server_without_the_otp(devices):
 async def test_otp_is_never_logged(devices, sharing):
     server_log, client_log = LogCapture(), LogCapture()
     sharing._logger = server_log
-    port = sharing.get_actual_port()
+    port = sharing.port
     receiver = CertificateReceiver("127.0.0.1", port, timeout=3)
     receiver._logger = client_log
     assert (await receiver.request_pairing(hostname="client"))[0]
@@ -284,15 +308,11 @@ async def test_callback_failure_invalidates_the_otp(devices):
 
     server = devices[0]
     sharing = CertificateSharing(
-        server.identity,
-        server.trust,
-        host="127.0.0.1",
-        port=0,
-        pairing_request_callback=boom,
+        server.identity, server.trust, pairing_request_callback=boom
     )
-    assert await sharing.start_service()
+    listener = await serve(server, sharing)
     try:
-        receiver = CertificateReceiver("127.0.0.1", sharing.get_actual_port(), 3)
+        receiver = CertificateReceiver("127.0.0.1", sharing.port, 3)
         assert await receiver.request_pairing(hostname="client") == (
             False,
             0,
@@ -300,20 +320,15 @@ async def test_callback_failure_invalidates_the_otp(devices):
         )
         assert sharing.get_otp() is None
     finally:
-        await sharing.stop_sharing()
+        await listener.stop()
 
 
-async def test_one_shot_sharing_lifecycle(devices):
-    server = devices[0]
-    sharing = CertificateSharing(
-        server.identity, server.trust, host="127.0.0.1", port=0, timeout=1
-    )
-    ok, otp = await sharing.start_sharing()
-    assert ok and sharing.get_otp() == otp
-    assert await sharing.start_sharing() == (False, None)
-    await asyncio.sleep(1.5)
-    assert not sharing.is_sharing_active()
+async def test_stopped_pairing_forgets_the_otp(devices, sharing):
+    otp, _ = await sharing.ensure_active_otp()
+    await sharing.stop()
     assert sharing.get_otp() is None
+    assert await sharing.ensure_active_otp() == (None, 0)
+    assert await pair(sharing.port, devices[1], otp) == (None, ERR_PROTOCOL)
 
 
 async def test_unreachable_server(devices):

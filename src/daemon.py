@@ -2471,12 +2471,8 @@ class Daemon:
             return
 
         try:
-            # This is a bind address for the pairing listener, not an advertise
-            # preference: it must stay the wildcard, or pairing would only be
-            # reachable on one interface while the data port listens on all.
-            host = params.get("host", self._server.config.host)
             timeout = params.get("timeout", 30)
-            res, otp = await self._server.share_certificate(host=host, timeout=timeout)
+            res, otp = await self._server.share_certificate(timeout=timeout)
             if res and otp:
                 await self._notification_manager.send(
                     OtpGeneratedEvent(otp=otp, timeout=timeout)

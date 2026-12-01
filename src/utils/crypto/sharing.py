@@ -37,6 +37,7 @@ from utils.crypto import cpace
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.trust import ROLE_CLIENT, ROLE_SERVER, TrustStore
 from utils.logging import Logger, get_logger
+from utils.net.channel import Channel, open_channel
 
 OTP_LENGTH = 6
 
@@ -74,9 +75,7 @@ _MAX_HEADER_BYTES = 1024
 MAX_OTP_ATTEMPTS = 5
 # Default per-IP cooldown between pairing requests (seconds).
 DEFAULT_PAIRING_COOLDOWN = 5.0
-# Default number of adjacent ports to try if the preferred one is occupied.
-# Set to 0 to disable fallback and fail fast.
-DEFAULT_PORT_FALLBACK_RANGE = 10
+
 
 # Pairing v2: CPace-X25519-SHA512 on the OTP, then each side sends its
 # certificate encrypted under the session key. Frames are a 4-byte big-endian
@@ -178,35 +177,28 @@ class CertificateReceiveError(Exception):
 
 class CertificateSharing:
     """
-    Server side of device pairing.
+    Server side of device pairing, on the pairing channel of the data port.
 
-    Runs a plaintext listener where clients ask for an OTP and then prove it
-    with CPace. On success both sides pin each other's device certificate.
+    Clients ask for an OTP and then prove it with CPace. On success both sides
+    pin each other's device certificate.
     """
 
     def __init__(
         self,
         identity: DeviceIdentity,
         trust: TrustStore,
-        host: str = "0.0.0.0",
-        port: int = 5556,
-        timeout: int = 10,
+        timeout: int = 30,
         pairing_request_callback: Optional[
             Callable[[Dict[str, str]], Awaitable[None]]
         ] = None,
         paired_callback: Optional[Callable[[str, str], Awaitable[None]]] = None,
         pairing_cooldown: float = DEFAULT_PAIRING_COOLDOWN,
-        port_fallback_range: int = DEFAULT_PORT_FALLBACK_RANGE,
     ):
         """
-        Initialize the pairing listener.
-
         Args:
             identity: This device's identity, sent to paired clients
             trust: Store where paired clients are pinned
-            host: Host address for temporary server
-            port: Port for temporary server
-            timeout: Default OTP validity window in seconds (default: 10)
+            timeout: Default OTP validity window in seconds
             pairing_request_callback: Optional async callback invoked whenever a
                 client sends ``REQUEST_PAIRING``. Receives a dict with keys
                 ``peer_ip``, ``peer_port``, ``hostname`` (best-effort, may be
@@ -216,31 +208,19 @@ class CertificateSharing:
                 pinned, with its device id and IP.
             pairing_cooldown: Per-IP minimum seconds between pairing requests.
                 Set to 0 to disable rate-limiting.
-            port_fallback_range: How many adjacent ports to try if the
-                preferred one is busy. Set to 0 to disable fallback and fail
-                fast. The actually bound port is exposed via
-                :meth:`get_actual_port`.
         """
         self._identity = identity
         self._trust = trust
-        self._host = host
-        self._port = port
-        self._actual_port: Optional[int] = None
-        self._port_fallback_range = max(0, port_fallback_range)
         self._timeout = timeout
 
         self._otp: Optional[str] = None
         self._otp_expiry: Optional[float] = None
         # Wrong-OTP attempts against the current OTP.
         self._otp_attempts = 0
-        self._server: Optional[asyncio.Server] = None
         self._running = False
-        self._shared = False
-        self._service_mode = False
         # OTP is regenerated on each request unless still valid. The lock keeps
         # concurrent pairing requests from racing each other.
         self._otp_lock = asyncio.Lock()
-        self._auto_shutdown_task: Optional[asyncio.Task] = None
 
         self._pairing_request_callback = pairing_request_callback
         self._paired_callback = paired_callback
@@ -249,6 +229,20 @@ class CertificateSharing:
 
         self._logger = get_logger(self.__class__.__name__)
 
+    def start(self) -> None:
+        """Accept pairing; the connections come from the data port listener."""
+        self._running = True
+
+    async def stop(self) -> None:
+        """Refuse pairing and invalidate the OTP."""
+        self._running = False
+        async with self._otp_lock:
+            self._otp = None
+            self._otp_expiry = None
+
+    def is_active(self) -> bool:
+        return self._running
+
     def set_pairing_request_callback(
         self,
         callback: Optional[Callable[[Dict[str, str]], Awaitable[None]]],
@@ -256,68 +250,18 @@ class CertificateSharing:
         """Update the pairing request callback. Safe to call at any time."""
         self._pairing_request_callback = callback
 
-    def get_actual_port(self) -> Optional[int]:
-        """Return the port the listener actually bound (post-fallback)."""
-        return self._actual_port
-
-    async def _bind_with_fallback(self) -> Optional[asyncio.Server]:
-        """Try the preferred port, then walk forward through adjacent ports.
-
-        Returns the asyncio.Server on success, or None if every candidate
-        port in ``[port, port + port_fallback_range]`` was busy. Logs each
-        attempt so the admin can see why we moved on.
-        """
-        last_err: Optional[OSError] = None
-        for offset in range(self._port_fallback_range + 1):
-            candidate = self._port + offset
-            try:
-                server = await asyncio.start_server(
-                    self._handle_client, self._host, candidate
-                )
-                if offset > 0:
-                    self._logger.log(
-                        f"Preferred port {self._port} busy; "
-                        f"using fallback port {candidate}",
-                        Logger.WARNING,
-                    )
-                self._actual_port = server.sockets[0].getsockname()[1]
-                return server
-            except OSError as e:
-                # errno 48 on macOS, 98 on Linux, 10048 on Windows
-                if (
-                    e.errno in (48, 98, 10048)
-                    or "address already in use" in str(e).lower()
-                ):
-                    last_err = e
-                    self._logger.log(
-                        f"Port {candidate} busy; trying next fallback",
-                        Logger.DEBUG,
-                    )
-                    continue
-                # Unrelated OS error: don't try further candidates.
-                self._logger.log(
-                    f"Failed to bind {self._host}:{candidate} ({e})",
-                    Logger.ERROR,
-                )
-                raise
-        if last_err is not None:
-            self._logger.log(
-                f"All {self._port_fallback_range + 1} candidate ports "
-                f"({self._port}..{self._port + self._port_fallback_range}) "
-                f"are occupied",
-                Logger.ERROR,
-            )
-        return None
-
     @staticmethod
     def _generate_otp() -> str:
         """Generate a secure OTP_LENGHT-digit OTP"""
         return "".join([str(secrets.randbelow(10)) for _ in range(OTP_LENGTH)])
 
-    async def _handle_client(
+    async def handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ):
-        """Dispatch one pre-auth connection on the pairing port."""
+    ) -> None:
+        """Serve one connection of the pairing channel."""
+        if not self._running:
+            writer.close()
+            return
         addr = writer.get_extra_info("peername")
         peer_ip = addr[0] if addr else "unknown"
         peer_port = addr[1] if addr and len(addr) > 1 else 0
@@ -423,7 +367,6 @@ class CertificateSharing:
                 self._otp = self._generate_otp()
                 self._otp_expiry = time.time() + self._timeout
                 self._otp_attempts = 0
-                self._shared = False
                 self._logger.info(
                     "Generated OTP for pairing request",
                     valid_seconds=self._timeout,
@@ -537,7 +480,6 @@ class CertificateSharing:
             session.tag(yb, _AD_SERVER)
             + session.seal(self._identity.cert_pem, _SERVER_CERT_LABEL),
         )
-        self._shared = True
         self._logger.info("Device paired", address=addr, device_id=device_id)
         if self._paired_callback is not None:
             await self._paired_callback(device_id, addr[0] if addr else "")
@@ -547,89 +489,6 @@ class CertificateSharing:
         if not self._otp or not self._otp_expiry:
             return False
         return time.time() < self._otp_expiry
-
-    async def start_sharing(self) -> Tuple[bool, Optional[str]]:
-        """
-        Start the temporary server and generate an OTP immediately.
-
-        Use this for one-shot flows where the admin manually triggers a share
-        and expects the OTP to be available right away. The server auto-shuts
-        down after ``timeout`` seconds.
-
-        Returns:
-            Tuple of (success, otp). OTP is None if failed.
-        """
-        if self._running:
-            self._logger.log("Sharing already in progress", Logger.WARNING)
-            return False, None
-
-        try:
-            self._otp = self._generate_otp()
-            self._otp_expiry = time.time() + self._timeout
-            self._otp_attempts = 0
-            self._shared = False
-
-            server = await self._bind_with_fallback()
-            if server is None:
-                self._otp = None
-                self._otp_expiry = None
-                return False, None
-            self._server = server
-
-            self._running = True
-            self._service_mode = False
-            self._logger.log(
-                f"Pairing server started on {self._host}:{self._actual_port}",
-                Logger.INFO,
-            )
-            self._logger.log(
-                f"OTP generated (len={len(self._otp)}, valid for {self._timeout}s)",
-                Logger.INFO,
-            )
-
-            self._auto_shutdown_task = asyncio.create_task(self._auto_shutdown())
-
-            return True, self._otp
-
-        except Exception as e:
-            self._logger.error("Failed to start sharing server", error=str(e))
-            self._otp = None
-            self._otp_expiry = None
-            return False, None
-
-    async def start_service(self) -> bool:
-        """
-        Start the pairing/cert-sharing listener in always-on mode.
-
-        Unlike :meth:`start_sharing`, no OTP is generated up-front: the OTP is
-        created lazily when a client sends ``REQUEST_PAIRING`` or the admin
-        invokes :meth:`ensure_active_otp`. The listener stays up until
-        :meth:`stop_sharing` is called.
-        """
-        if self._running:
-            self._logger.log(
-                "Sharing service already running, leaving as-is", Logger.DEBUG
-            )
-            return True
-
-        try:
-            server = await self._bind_with_fallback()
-            if server is None:
-                return False
-            self._server = server
-            self._running = True
-            self._service_mode = True
-            self._shared = False
-            self._otp = None
-            self._otp_expiry = None
-            self._logger.log(
-                f"Pairing service listening on {self._host}:{self._actual_port}",
-                Logger.INFO,
-            )
-            return True
-        except Exception as e:
-            self._logger.error("Failed to start pairing service", error=str(e))
-            return False
 
     async def ensure_active_otp(
         self, timeout: Optional[int] = None
@@ -657,49 +516,12 @@ class CertificateSharing:
             self._otp = self._generate_otp()
             self._otp_expiry = time.time() + ttl
             self._otp_attempts = 0
-            self._shared = False
             self._logger.log(
                 f"Generated OTP (len={len(self._otp)}, valid {ttl}s) "
                 "via ensure_active_otp",
                 Logger.INFO,
             )
             return self._otp, ttl
-
-    async def _auto_shutdown(self):
-        """Automatically shutdown the one-shot server after timeout."""
-        try:
-            await asyncio.sleep(self._timeout)
-        except asyncio.CancelledError:
-            return
-        if self._running and not self._service_mode:
-            self._logger.log(
-                "Timeout reached, shutting down sharing server", Logger.INFO
-            )
-            await self.stop_sharing()
-
-    async def stop_sharing(self):
-        """Stop server and invalidate OTP."""
-        if not self._running:
-            return
-
-        self._running = False
-        self._service_mode = False
-
-        if self._auto_shutdown_task and not self._auto_shutdown_task.done():
-            self._auto_shutdown_task.cancel()
-        self._auto_shutdown_task = None
-
-        if self._server:
-            self._server.close()
-            try:
-                await self._server.wait_closed()
-            except Exception:
-                pass
-
-        self._otp = None
-        self._otp_expiry = None
-
-        self._logger.log("Pairing server stopped", Logger.INFO)
 
     def get_otp(self) -> Optional[str]:
         """
@@ -714,27 +536,17 @@ class CertificateSharing:
             return self._otp
         return None
 
-    def is_sharing_active(self) -> bool:
-        """Check if sharing server is running"""
-        return self._running
-
-    def was_shared(self) -> bool:
-        """Check if certificate was successfully shared"""
-        return self._shared
-
 
 class CertificateReceiver:
     """
     Client side of device pairing.
     """
 
-    def __init__(self, server_host: str, server_port: int = 5556, timeout: int = 10):
+    def __init__(self, server_host: str, server_port: int, timeout: int = 10):
         """
-        Initialize certificate receiver.
-
         Args:
             server_host: Server host address
-            server_port: Server port
+            server_port: The server data port; pairing has its own channel there
             timeout: Connection timeout in seconds
         """
         self._server_host = server_host
@@ -784,7 +596,7 @@ class CertificateReceiver:
                 Logger.INFO,
             )
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self._server_host, self._server_port),
+                open_channel(self._server_host, self._server_port, Channel.PAIRING),
                 timeout=self._timeout,
             )
 
@@ -865,7 +677,7 @@ class CertificateReceiver:
         """
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self._server_host, self._server_port),
+                open_channel(self._server_host, self._server_port, Channel.PAIRING),
                 timeout=self._timeout,
             )
         except asyncio.TimeoutError:

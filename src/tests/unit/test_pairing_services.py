@@ -26,7 +26,6 @@ import pytest
 
 from config import ApplicationConfig, ClientConfig, ServerConfig
 from model.client import ClientObj
-from model.client import ClientsManager
 from network.connection.server import ConnectionHandler
 from service.client import Client
 from service.server import Server
@@ -53,15 +52,31 @@ async def services(tmp_path):
         client_config=ClientConfig(client_app),
         auto_load_config=False,
     )
-    assert await server.start_pairing_service(host="127.0.0.1", port=0)
+    rejections = []
+    server.connection_handler = ConnectionHandler(
+        host="127.0.0.1",
+        port=0,
+        allowlist=server.config.clients_manager,
+        identity=server._identity,
+        trust=server._trust,
+        ssl_enabled=True,
+        rejected_callback=lambda *args: rejections.append(args),
+    )
+    assert await server.connection_handler.start()
+    assert await server.start_pairing_service()
+    server.rejections = rejections
     yield server, client
-    await server.stop_cert_sharing()
+    await server.connection_handler.stop()
+
+
+def data_port(server):
+    return server.connection_handler._listener.port
 
 
 async def pair(server, client):
     otp, _ = await server._cert_sharing.ensure_active_otp()
     return await client.receive_certificate(
-        otp, server_host="127.0.0.1", server_port=server.get_pairing_actual_port()
+        otp, server_host="127.0.0.1", server_port=data_port(server)
     )
 
 
@@ -97,24 +112,20 @@ async def test_client_pins_the_server_and_uses_its_device_id(services):
 
 async def test_running_server_trusts_a_new_pairing(services):
     server, client = services
-    handler = ConnectionHandler(
-        host="127.0.0.1",
-        port=0,
-        allowlist=ClientsManager(),
-        identity=server._identity,
-        trust=server._trust,
-        ssl_enabled=True,
-    )
-    assert await handler.start()
-    server.connection_handler = handler
-    try:
-        port = handler._listener.port
-        assert await first_byte(port, client) == b""
-        assert await pair(server, client) is True
-        assert await first_byte(port, client) != b""
-    finally:
-        server.connection_handler = None
-        await handler.stop()
+    port = data_port(server)
+    assert await first_byte(port, client) == b""
+    assert await pair(server, client) is True
+    assert await first_byte(port, client) != b""
+
+
+async def test_pairing_needs_only_the_server_address(services):
+    """No mDNS and no port: pairing rides the data port of the chosen server."""
+    server, client = services
+    client._found_services = []
+    client._set_target("127.0.0.1", data_port(server), None)
+    otp, _ = await server._cert_sharing.ensure_active_otp()
+    assert await client.receive_certificate(otp) is True
+    assert client._target_id == server._identity.device_id
 
 
 @pytest.mark.parametrize("host", ["", "10.0.0.5"])
@@ -169,53 +180,24 @@ async def test_two_devices_from_one_address_get_two_prompts(services):
 
 async def test_removed_client_is_refused_by_tls(services):
     server, client = services
-    handler = ConnectionHandler(
-        host="127.0.0.1",
-        port=0,
-        allowlist=server.config.clients_manager,
-        identity=server._identity,
-        trust=server._trust,
-        ssl_enabled=True,
-    )
-    assert await handler.start()
-    server.connection_handler = handler
-    try:
-        assert await pair(server, client) is True
-        device_id = client._identity.device_id
-        server.config.add_client(client=ClientObj(uid=device_id))
-        port = handler._listener.port
-        assert await first_byte(port, client) != b""
+    assert await pair(server, client) is True
+    device_id = client._identity.device_id
+    server.config.add_client(client=ClientObj(uid=device_id))
+    port = data_port(server)
+    assert await first_byte(port, client) != b""
 
-        assert await server.remove_client(uid=device_id, auto_save=False)
-        assert not server._trust.contains(device_id)
-        assert await first_byte(port, client) == b""
-    finally:
-        server.connection_handler = None
-        await handler.stop()
+    assert await server.remove_client(uid=device_id, auto_save=False)
+    assert not server._trust.contains(device_id)
+    assert await first_byte(port, client) == b""
 
 
 async def test_identity_probe_reads_the_server_without_alerting_it(services):
     server, client = services
-    rejections = []
-    handler = ConnectionHandler(
-        host="127.0.0.1",
-        port=0,
-        allowlist=ClientsManager(),
-        identity=server._identity,
-        trust=server._trust,
-        ssl_enabled=True,
-        rejected_callback=lambda *args: rejections.append(args),
-    )
-    assert await handler.start()
-    try:
-        port = handler._listener.port
-        assert await client._probe_identity("127.0.0.1", port) == (
-            server._identity.device_id
-        )
-        await asyncio.sleep(0.2)
-        assert rejections == []
-    finally:
-        await handler.stop()
+    port = data_port(server)
+    assert await client._probe_identity("127.0.0.1", port) == server._identity.device_id
+    await asyncio.sleep(0.2)
+    assert server.rejections == []
+    await server.connection_handler.stop()
     assert await client._probe_identity("127.0.0.1", port) is None
 
 
@@ -251,7 +233,6 @@ async def test_security_info_before_and_after_pairing(services):
     assert before["device_id"] == server._identity.device_id == server.config.uid
     assert (before["key_algorithm"], before["key_size"]) == ("EC", 256)
     assert before["paired_clients"] == 0
-    assert before["pairing_port"] == server.get_pairing_actual_port()
 
     info = client.get_security_info()
     assert info["device_id"] == client._identity.device_id
