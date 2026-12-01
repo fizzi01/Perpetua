@@ -226,8 +226,8 @@ export function PowerButton({
                 {getStatusLabel()}
             </motion.p>
 
-            {/* Device ID Badge (optional) */}
-            {(isRunning || isConnecting) && uid && (
+            {/* Device ID Badge: shown as soon as the identity exists */}
+            {uid && (
                 <CopyableBadge
                     key={uid}
                     fullText={uid}

@@ -65,6 +65,7 @@ import {
 import {ServerTabProps} from '../commons/Tab'
 import {parseStreams} from '../api/Utility'
 import {abbreviateText, CopyableBadge} from './ui/copyable-badge';
+import {DeviceIdBadge, EncryptionStatus, formatKey, SecurityRow} from './ui/security-details';
 import {NetworkAddressesPopover} from './ui/network-addresses-popover';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from './ui/select';
 import {ActionButton} from './ui/action-button';
@@ -1058,7 +1059,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                 disabled={!lifecycleReady}
                 stoppedLabel="Server Stopped"
                 runningLabel="Server Running"
-                uid={isRunning ? uid : undefined}
+                uid={state.security_info?.device_id || uid}
             />
 
             {/* OTP Display Panel - mirrors the client-side OtpInputPanel
@@ -1286,10 +1287,12 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                 Manage Clients
                             </h3>
 
-                            <p className="text-xs leading-relaxed"
-                               style={{color: 'var(--app-text-secondary)'}}>
-                                A client joins by pairing with the OTP shown here, then by your approval.
-                            </p>
+                            {clientManager.clients.length === 0 && (
+                                <p className="text-xs leading-relaxed"
+                                   style={{color: 'var(--app-text-secondary)'}}>
+                                    No clients yet. A client joins by pairing with the OTP shown here, then by your approval.
+                                </p>
+                            )}
 
                             <ScrollArea
                                 extraPadding='pl-2.5'
@@ -1427,28 +1430,29 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                 style={{color: 'var(--app-text-primary)'}}
                             >
                                 <Shield size={18}/>
-                                Security Settings
+                                Security
                             </h3>
 
-                            <div className="space-y-3">
-                                <div className="flex items-center justify-between">
-                                    <label className="flex items-center gap-2"
-                                           style={{color: 'var(--app-text-primary)'}}
-                                    >
-                                        <Lock size={18}/>
-                                        <span>Secure connection</span>
-                                    </label>
-                                    <Switch
-                                        id="requireSSL"
-                                        checked={requireSSL}
-                                        disabled={otp !== '' || otpRequested}
-                                        onCheckedChange={(checked) => {
-                                            if (otp !== '' || otpRequested) return;
-                                            setRequireSSL(checked);
-                                            scheduleOptionsSave({requireSSL: checked});
-                                        }}
-                                    />
-                                </div>
+                            <EncryptionStatus
+                                secure={requireSSL}
+                                detail={requireSSL
+                                    ? 'Mutual TLS: only paired devices can connect, and each proves its identity.'
+                                    : 'Turned off in Options: traffic is not encrypted and devices are not verified.'}
+                            />
+
+                            <div className="space-y-2">
+                                <SecurityRow label="This device">
+                                    <DeviceIdBadge deviceId={state.security_info?.device_id || uid} owner="server"/>
+                                </SecurityRow>
+                                <SecurityRow label="Key">
+                                    {formatKey(state.security_info?.key_algorithm, state.security_info?.key_size)}
+                                </SecurityRow>
+                                <SecurityRow label="Paired clients">
+                                    {state.security_info?.paired_clients ?? 0}
+                                </SecurityRow>
+                                <SecurityRow label="Pairing port">
+                                    {state.security_info?.pairing_port ?? 'Unknown'}
+                                </SecurityRow>
                             </div>
 
                             {requireSSL && isRunning && (
@@ -1609,6 +1613,30 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                     }}
                                     className="app-input"
                                 />
+                            </div>
+
+                            <div className="space-y-1">
+                                <div className="flex items-center justify-between">
+                                    <label className="flex items-center gap-2"
+                                           style={{color: 'var(--app-text-primary)'}}
+                                    >
+                                        <Lock size={18}/>
+                                        <span>Secure connection</span>
+                                    </label>
+                                    <Switch
+                                        id="requireSSL"
+                                        checked={requireSSL}
+                                        disabled={otp !== '' || otpRequested}
+                                        onCheckedChange={(checked) => {
+                                            if (otp !== '' || otpRequested) return;
+                                            setRequireSSL(checked);
+                                            scheduleOptionsSave({requireSSL: checked});
+                                        }}
+                                    />
+                                </div>
+                                <p className="text-xs" style={{color: 'var(--app-text-muted)'}}>
+                                    Encrypts every connection and lets only paired devices in.
+                                </p>
                             </div>
                         </div>
                     </motion.div>

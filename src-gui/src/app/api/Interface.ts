@@ -346,27 +346,26 @@ export interface ServerStatus {
     // Snapshot of unknown clients currently awaiting admin approval.
     // Surfaced on STATUS so a late-launching GUI doesn't miss pending requests.
     pending_approvals?: ClientApprovalRequest[];
+    security_info?: ServerSecurityInfo;
 }
 
-export interface CertificateMetadata {
-    present: boolean;
-    subject_common_name?: string | null;
-    issuer_common_name?: string | null;
-    valid_from?: string;
-    valid_until?: string;
-    expired?: boolean;
-    sha256_fingerprint?: string;
-    public_key_algorithm?: string;
-    public_key_size?: number | null;
-    error?: string;
-}
-
-export interface ClientSecurityInfo {
+export interface DeviceIdentityInfo {
+    device_id: string;
+    key_algorithm: string;
+    key_size?: number | null;
     ssl_enabled: boolean;
+}
+
+export interface ServerSecurityInfo extends DeviceIdentityInfo {
+    paired_clients: number;
+    pairing_port: number;
+}
+
+export interface ClientSecurityInfo extends DeviceIdentityInfo {
     mutual_tls_available: boolean;
-    server_ca: CertificateMetadata;
-    client_certificate: CertificateMetadata;
-    private_key_present: boolean;
+    paired_servers: number;
+    // The server in use, else the last one used.
+    server: {device_id: string; name: string} | null;
 }
 
 export interface ClientConnectionInfo {

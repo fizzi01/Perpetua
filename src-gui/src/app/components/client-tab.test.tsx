@@ -358,3 +358,10 @@ describe('server address settings', () => {
         expect(port.value).toBe('');
     });
 });
+
+describe('device identity', () => {
+    it('shows the device id before the client is started', async () => {
+        await renderClientTab(clientState({running: false, uid: 'E'.repeat(52)}));
+        expect(screen.getAllByText(/EEEEEE/).length).toBeGreaterThan(0);
+    });
+});
