@@ -20,8 +20,6 @@ Service package provides server and client public APIs.
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-from utils import UIDGenerator
-
 import asyncio
 from typing import Dict, List, Optional, Tuple
 import socket
@@ -40,17 +38,6 @@ from utils.logging import get_logger
 from utils.net import is_usable_ip, CommonNetInfo
 
 
-def _txt_int(props: dict, key: bytes) -> Optional[int]:
-    """Extract an integer value from a zeroconf TXT record, gracefully."""
-    raw = props.get(key)
-    if raw is None or raw == b"":
-        return None
-    try:
-        return int(raw.decode())
-    except (UnicodeDecodeError, ValueError):
-        return None
-
-
 class Service:
     """
     It represents a discovered service on the network.
@@ -63,7 +50,6 @@ class Service:
         port: Optional[int] = None,
         hostname: Optional[str] = None,
         uid: Optional[str] = None,
-        pairing_port: Optional[int] = None,
         addresses: Optional[List[str]] = None,
     ):
         """
@@ -75,8 +61,6 @@ class Service:
             port: Service port.
             hostname: Service hostname.
             uid: Service unique identifier.
-            pairing_port: Optional plaintext pairing/cert-sharing port
-                advertised in the TXT record. ``None`` for legacy servers.
             addresses: Every address the server advertised, preferred first.
                 A multi-homed server publishes them all so a client that
                 cannot reach the first can fall back instead of giving up.
@@ -89,7 +73,6 @@ class Service:
         )
         self.hostname: Optional[str] = hostname
         self.port = port
-        self.pairing_port: Optional[int] = pairing_port
 
     @property
     def address(self) -> str:
@@ -114,7 +97,6 @@ class Service:
             "addresses": list(self.addresses),
             "hostname": self.hostname,
             "port": self.port,
-            "pairing_port": self.pairing_port,
         }
 
 
@@ -181,7 +163,6 @@ class _ServiceListener(ServiceListener):
             addresses = self._candidate_addresses(info)
             uid = name.split(".")[0]
             hostname = self._txt_hostname(info)
-            pairing_port = _txt_int(info.properties, b"pairing_port")
 
             service = Service(
                 name,
@@ -189,7 +170,6 @@ class _ServiceListener(ServiceListener):
                 info.port,
                 uid=uid,
                 hostname=hostname,
-                pairing_port=pairing_port,
                 addresses=addresses,
             )
 
@@ -224,9 +204,6 @@ class _ServiceListener(ServiceListener):
                     hostname = self._txt_hostname(info)
                     if hostname is not None:
                         service.hostname = hostname
-                    pp = _txt_int(info.properties, b"pairing_port")
-                    if pp is not None:
-                        service.pairing_port = pp
                     break
 
     def update_service(self, zc: Zeroconf, type_: str, name: str) -> None:
@@ -253,8 +230,6 @@ class ServiceDiscovery:
     It handles service discovery functionalities. It register a server service mDNS.
     It let a client discover servers on the network automatically.
     """
-
-    UID_LEN = 48
 
     def __init__(
         self, async_mdns: Optional[AsyncZeroconf] = None, timeout: float = 5.0
@@ -283,30 +258,6 @@ class ServiceDiscovery:
         self._iface_responders: List[Tuple[AsyncZeroconf, ServiceInfo]] = []
 
         self._logger = get_logger(self.__class__.__name__)
-
-    @staticmethod
-    def generate_uid(host: str) -> str:
-        """
-        It generates a unique identifier for the service instance.
-
-        Args:
-            host: An IP addr where the service is running.
-        Returns:
-            A unique identifier string.
-        """
-        try:
-            return UIDGenerator.generate_uid(host, ServiceDiscovery.UID_LEN)
-        except Exception as e:
-            raise RuntimeError(f"Failed to generate UID ({e})")
-
-    def get_uid(self) -> Optional[str]:
-        """
-        It returns the unique identifier for the service instance.
-
-        Returns:
-            A unique identifier string.
-        """
-        return self._uid
 
     @staticmethod
     async def resolve_hostname(hostname: str):
@@ -403,12 +354,6 @@ class ServiceDiscovery:
                 else:
                     host = CommonNetInfo.get_local_ip()
             hostname = socket.gethostname()
-
-        # Mint the UID *after* the address is settled: on a first run it is
-        # derived from it. Existing installs pass a persisted uid, so this
-        # never re-mints for them.
-        if self._uid is None:
-            self._uid = ServiceDiscovery.generate_uid(host)
 
         service_name = ".".join([self._uid, self._service_type])
         # Build service info
@@ -577,7 +522,7 @@ class ServiceDiscovery:
         self,
         host: str,
         port: int,
-        uid: Optional[str] = None,
+        uid: str,
         extra_props: Optional[Dict[str, str]] = None,
         interface_addresses: Optional[List[str]] = None,
     ) -> None:
@@ -587,9 +532,9 @@ class ServiceDiscovery:
         Args:
             host: An IP addr where the service is running.
             port: The port where the service is running.
-            uid: A unique identifier for the service instance. If None, a new UID will be generated.
+            uid: The server device id, used as the service instance name.
             extra_props: Additional TXT record entries to advertise (e.g.
-                ``{"pairing_port": "55653"}``). Values are coerced to ``str``.
+                ``{"addresses": "10.0.0.1,192.168.1.20"}``). Values are coerced to ``str``.
 
         Raises:
             ValueError: If the host is an empty string, or if the service type or name
@@ -598,8 +543,7 @@ class ServiceDiscovery:
                 registration fails due to an internal issue.
 
         """
-        if uid is not None:
-            self._uid = uid
+        self._uid = uid
         # TODO: We need to check if there is another service on same host/port
         await self._register_service(
             host,

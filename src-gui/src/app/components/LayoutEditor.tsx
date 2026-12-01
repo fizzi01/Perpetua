@@ -47,6 +47,7 @@ export interface LayoutEditorProps {
     placements: MonitorPlacement[];
     // Spotlight a client's monitors in the sidebar on mount (approve/add auto-open flow).
     preselectClientUid?: string;
+    waitingForClientMonitors?: boolean;
     onChange: (placements: MonitorPlacement[]) => void;
     onValidityChange?: (ok: boolean, errors: string[]) => void;
     height?: number;
@@ -105,6 +106,7 @@ export function LayoutEditor({
     clients,
     placements,
     preselectClientUid,
+    waitingForClientMonitors = false,
     onChange,
     onValidityChange,
     height = 360,
@@ -916,7 +918,7 @@ export function LayoutEditor({
             <div className="w-[150px] shrink-0 flex flex-col gap-2 min-h-0">
                 {unplaced.length === 0 ? (
                     <div className="text-[11px] opacity-55 m-auto text-center">
-                        All monitors placed
+                        {waitingForClientMonitors ? "Waiting for client monitors…" : "All monitors placed"}
                     </div>
                 ) : (
                     <div className="flex flex-col gap-2 overflow-y-auto p-1">

@@ -25,16 +25,16 @@ use tauri::tray::{MouseButton, TrayIconEvent};
 use tauri::Listener;
 
 use tauri::{
+    AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder,
     menu::{CheckMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use handler::{EventHandler, Handable};
 use ipc::{
-    connection::{connect, ConnectionError},
     AtomicAsyncWriter,
+    connection::{ConnectionError, connect},
 };
 use ipc::{ConnectionHandler, DataListener};
 use std::{panic, sync::Mutex, time::Duration};
@@ -278,14 +278,8 @@ where
     //   As Client -> autostart + start the client service at login
     // Checked state is hydrated asynchronously from the daemon once connected
     // (see ``hydrate_autostart_state``); start with "Off" selected.
-    let autostart_off = CheckMenuItem::with_id(
-        app,
-        "autostart_off",
-        "Off",
-        true,
-        true,
-        None::<&str>,
-    )?;
+    let autostart_off =
+        CheckMenuItem::with_id(app, "autostart_off", "Off", true, true, None::<&str>)?;
     let autostart_server = CheckMenuItem::with_id(
         app,
         "autostart_server",
@@ -384,13 +378,11 @@ where
         let data = &payload["data"];
         let mut role = confirmed_role.lock().unwrap();
         match data["command"].as_str() {
-            Some("service_choice") => {
-                match payload["message"].as_str() {
-                    Some("server") => *role = Some("server"),
-                    Some("client") => *role = Some("client"),
-                    _ => return,
-                }
-            }
+            Some("service_choice") => match payload["message"].as_str() {
+                Some("server") => *role = Some("server"),
+                Some("client") => *role = Some("client"),
+                _ => return,
+            },
             Some("status") => {
                 let result = &data["result"];
                 let server = result["server_info"].is_object();
@@ -594,7 +586,6 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
             commands::start_server,
             commands::stop_server,
             commands::share_certificate,
-            commands::add_client,
             commands::approve_client,
             commands::deny_client,
             commands::remove_client,
@@ -606,6 +597,8 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
             commands::set_otp,
             commands::request_pairing,
             commands::choose_server,
+            commands::list_paired_servers,
+            commands::unpair_server,
             commands::set_client_config,
             // -- General Commands --
             commands::status,
@@ -647,7 +640,7 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 let app_handle = window.app_handle();
                 let state = app_handle.state::<Mutex<AppState>>();
-                
+
                 let (hard_close, connected) = {
                     let s = state.lock().unwrap();
                     (s.hard_close, s.connected)
@@ -691,7 +684,7 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
     app.run(|_app_handle, _e| match _e {
         tauri::RunEvent::ExitRequested { api, .. } => {
             let state = _app_handle.state::<Mutex<AppState>>();
-            
+
             let (hard_close, connected) = {
                 let s = state.lock().unwrap();
                 (s.hard_close, s.connected)
@@ -761,24 +754,48 @@ mod tray_status_tests {
             (true, false, "Client: Disconnected"),
             (true, true, "Client: Connected"),
         ] {
-            assert_eq!(tray_status_label(Some("client"), &json!({
-                "client_info": {"running": running, "connected": connected}
-            })), expected);
+            assert_eq!(
+                tray_status_label(
+                    Some("client"),
+                    &json!({
+                        "client_info": {"running": running, "connected": connected}
+                    })
+                ),
+                expected
+            );
         }
         for (running, expected) in [(true, "Server: Running"), (false, "Server: Stopped")] {
-            assert_eq!(tray_status_label(Some("server"), &json!({
-                "server_info": {"running": running}
-            })), expected);
+            assert_eq!(
+                tray_status_label(
+                    Some("server"),
+                    &json!({
+                        "server_info": {"running": running}
+                    })
+                ),
+                expected
+            );
         }
     }
 
     #[test]
     fn unknown_state_is_not_reported_as_stopped() {
         assert_eq!(tray_status_label(None, &json!({})), "Loading status…");
-        assert_eq!(tray_status_label(Some("client"), &json!({})), "Loading status…");
-        assert_eq!(tray_status_label(Some("server"), &json!({})), "Loading status…");
-        assert_eq!(tray_status_label(Some("client"), &json!({
-            "client_info": {"running": true}
-        })), "Loading status…");
+        assert_eq!(
+            tray_status_label(Some("client"), &json!({})),
+            "Loading status…"
+        );
+        assert_eq!(
+            tray_status_label(Some("server"), &json!({})),
+            "Loading status…"
+        );
+        assert_eq!(
+            tray_status_label(
+                Some("client"),
+                &json!({
+                    "client_info": {"running": true}
+                })
+            ),
+            "Loading status…"
+        );
     }
 }

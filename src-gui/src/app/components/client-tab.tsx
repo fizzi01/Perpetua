@@ -18,7 +18,7 @@
  */
 
 import {useState, useEffect, useRef} from 'react';
-import {Settings, Wifi, Clock, Lock, Shield, ShieldAlert, Info, User} from 'lucide-react';
+import {Settings, Server, Wifi, Clock, Shield, Info, User} from 'lucide-react';
 import {motion, AnimatePresence} from 'motion/react';
 
 import {Switch} from "./ui/switch";
@@ -44,10 +44,12 @@ import {useEventListeners} from '../hooks/useEventListeners';
 
 import {parseStreams, isValidIpAddress} from '../api/Utility'
 import {PermissionsPanel} from './ui/permissions-panel';
-import {abbreviateText, CopyableBadge} from './ui/copyable-badge';
+import {CopyableBadge} from './ui/copyable-badge';
 import {NetworkAddressesPopover, NetworkAddressEntry} from './ui/network-addresses-popover';
 import {ServerSelectionPanel} from './ui/server-selection-panel';
 import {OtpInputPanel} from './ui/otp-input-panel';
+import {PairedServersPanel} from './ui/paired-servers-panel';
+import {DeviceIdBadge, EncryptionStatus, formatKey, SecurityRow} from './ui/security-details';
 import {ActionButton} from './ui/action-button';
 import { getLocalIpAddress, listNetworkInterfaces } from '../api/Sender';
 
@@ -92,6 +94,7 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
     const [isConnecting, setIsConnecting] = useState(false);
     const [showSecurity, setShowSecurity] = useState(false);
     const [showOptions, setShowOptions] = useState(false);
+    const [showServers, setShowServers] = useState(false);
     const [showOtpInput, setShowOtpInput] = useState(state.otp_needed);
     const [showServerChoice, setShowServerChoice] = useState(state.service_choice_needed);
     const [availableServers, setAvailableServers] = useState<ServerFound[] | null>(() => {
@@ -208,11 +211,19 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
     const handleToggleSecurity = () => {
         setShowSecurity(!showSecurity);
         setShowOptions(false);
+        setShowServers(false);
     };
 
     const handleToggleOptions = () => {
         setShowOptions(!showOptions);
         setShowSecurity(false);
+        setShowServers(false);
+    };
+
+    const handleToggleServers = () => {
+        setShowServers(!showServers);
+        setShowSecurity(false);
+        setShowOptions(false);
     };
 
     useEffect(() => {
@@ -260,7 +271,7 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
         switchTrayIcon(state.connected);
         setIsConnected(state.connected);
 
-        setCurrentConnection(state.server_info);
+        setCurrentConnection(state.connection ?? state.server_info);
         setClientHostname(state.client_hostname || '');
 
         setHost(state.server_info.host || '');
@@ -304,9 +315,9 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                 const newlyConnected = !connectedRef.current;
                 connectedRef.current = true;
                 let res = event.data as ClientConnectionInfo;
+                // The address in use goes to the status area, never into the
+                // settings fields: those belong to the user.
                 setCurrentConnection(res);
-                setHost(res.host);
-                setPort(res.port.toString());
                 setIsConnected(true);
                 setIsConnecting(false);
                 switchTrayIcon(true);
@@ -653,32 +664,6 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
         ? (currentConnection?.security_info ?? state.security_info)
         : state.security_info;
     const securityAvailable = isConnected && securityInfo?.mutual_tls_available === true;
-    const showConnectedServerDetails = isConnected && Boolean(currentConnection?.security_info);
-    const serverCa = showConnectedServerDetails ? securityInfo?.server_ca : undefined;
-    const clientCertificate = securityInfo?.client_certificate;
-    const hasCertificateDetails = Boolean(
-        securityInfo && (
-            clientCertificate?.present ||
-            securityInfo.private_key_present ||
-            (showConnectedServerDetails && serverCa?.present)
-        )
-    );
-
-    const formatSecurityDate = (value?: string) => {
-        if (!value) return 'Unknown';
-        const date = new Date(value);
-        if (Number.isNaN(date.getTime())) return 'Unknown';
-        return new Intl.DateTimeFormat(undefined, {
-            year: 'numeric',
-            month: 'short',
-            day: '2-digit',
-        }).format(date);
-    };
-
-    const formatPublicKey = (algorithm?: string, size?: number | null) => {
-        if (!algorithm) return 'Unknown key';
-        return size ? `${algorithm} ${size}` : algorithm;
-    };
 
     // const formatData = (mb: number) => {
     //   if (mb >= 1024) {
@@ -844,9 +829,8 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                   <CopyableBadge
                     key={currentConnection.uid}
                     fullText={currentConnection.uid}
-                    displayText={abbreviateText(currentConnection.uid, 5, 4)}
                     label=""
-                    titleText={`Click to copy Server UID: ${currentConnection.uid}`}
+                    titleText={`Click to copy the server Device ID: ${currentConnection.uid}`}
                   />
                 </div>
               )}
@@ -903,15 +887,14 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                                     <div className="text-sm font-bold" style={{color: 'var(--app-text-primary)'}}>
                                         {currentConnection ? `${currentConnection.host}:${currentConnection.port}` : 'Unknown'}
                                     </div>
-                                    {/* Server UID Badge */}
+                                    {/* Server Device ID Badge */}
                                     {currentConnection?.uid && (
                                         <div className="flex justify-center pt-1">
                                             <CopyableBadge
                                                 key={currentConnection.uid}
                                                 fullText={currentConnection.uid}
-                                                displayText={abbreviateText(currentConnection.uid, 5, 4)}
                                                 label=""
-                                                titleText={`Click to copy Server UID: ${currentConnection.uid}`}
+                                                titleText={`Click to copy the server Device ID: ${currentConnection.uid}`}
                                             />
                                         </div>
                                     )}
@@ -1033,10 +1016,15 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
       </motion.button> */}
 
             {/* Action Buttons */}
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
                 <ActionButton onClick={handleToggleSecurity} clicked={showSecurity}>
                     <Shield size={20}/>
                     <span className="text-xs">Security</span>
+                </ActionButton>
+
+                <ActionButton onClick={handleToggleServers} clicked={showServers}>
+                    <Server size={20}/>
+                    <span className="text-xs">Servers</span>
                 </ActionButton>
 
                 <ActionButton onClick={handleToggleOptions} clicked={showOptions}>
@@ -1068,121 +1056,59 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                                 Security Settings
                             </h3>
 
-                            {/*
-                              * Encryption is forced by the server (mutual TLS +
-                              * per-client certificate): the client can no longer
-                              * choose an insecure connection, so this is a read-only
-                              * status indicator rather than a toggle.
-                              */}
-                            <div className="space-y-3">
-                                <div className="flex items-center gap-2">
-                                    {securityAvailable ? (
-                                        <Lock size={18} style={{color: 'var(--app-success, #22c55e)'}}/>
-                                    ) : (
-                                        <ShieldAlert size={18} style={{color: 'var(--app-warning, #f59e0b)'}}/>
-                                    )}
-                                    <span style={{color: 'var(--app-text-primary)'}}>
-                                        {securityAvailable
-                                            ? 'End-to-end encrypted'
-                                            : 'Encryption unavailable'}
-                                    </span>
-                                </div>
-                                {/* <p className="text-xs" style={{color: 'var(--app-text-secondary)'}}>
-                                    Per-client certificate, paired via one-time code (OTP).
-                                </p> */}
+                            <EncryptionStatus secure={isConnected ? securityAvailable : null}/>
 
-                                {!hasCertificateDetails && (
-                                    <div className="p-3 rounded-lg border text-xs"
-                                         style={{
-                                             backgroundColor: 'var(--app-bg-secondary)',
-                                             borderColor: 'var(--app-card-border)',
-                                             color: 'var(--app-text-secondary)'
-                                         }}
-                                    >
-                                        No certificate details available yet. Pair with OTP to create client credentials.
-                                    </div>
-                                )}
-
-                                {hasCertificateDetails && (
-                                    <div className="space-y-2">
-                                        {showConnectedServerDetails && (
-                                            <div className="flex items-center justify-between gap-3 text-xs">
-                                                <div style={{color: 'var(--app-text-muted)'}}>Server CA</div>
-                                                <div className="flex min-w-0 items-center gap-2">
-                                                    {serverCa?.sha256_fingerprint ? (
-                                                        <CopyableBadge
-                                                            fullText={serverCa.sha256_fingerprint}
-                                                            displayText={abbreviateText(serverCa.sha256_fingerprint, 10, 8)}
-                                                            label="SHA-256"
-                                                            titleText={`Click to copy Server CA fingerprint: ${serverCa.sha256_fingerprint}`}
-                                                            className="max-w-full"
-                                                        />
-                                                    ) : (
-                                                        <span style={{color: 'var(--app-text-secondary)'}}>
-                                                            {serverCa?.present ? 'Present' : 'Missing'}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        )}
-
-                                        <div className="flex items-center justify-between gap-3 text-xs">
-                                            <div style={{color: 'var(--app-text-muted)'}}>Client identity</div>
-                                            <div className="min-w-0 text-right" style={{color: 'var(--app-text-secondary)'}}>
-                                                <div className="truncate" title={clientCertificate?.subject_common_name || undefined}>
-                                                    {clientCertificate?.subject_common_name || 'Not paired'}
-                                                </div>
-                                                {clientCertificate?.present && (
-                                                    <div style={{color: 'var(--app-text-muted)'}}>
-                                                        {formatPublicKey(
-                                                            clientCertificate.public_key_algorithm,
-                                                            clientCertificate.public_key_size,
-                                                        )}
-                                                    </div>
-                                                )}
-                                            </div>
-                                        </div>
-
-                                        <div className="flex items-center justify-between gap-3 text-xs">
-                                            <div style={{color: 'var(--app-text-muted)'}}>Private key</div>
-                                            <div style={{color: securityInfo?.private_key_present ? 'var(--app-success, #22c55e)' : 'var(--app-warning, #f59e0b)'}}>
-                                                {securityInfo?.private_key_present ? 'Present locally' : 'Missing'}
-                                            </div>
-                                        </div>
-
-                                        <div className="flex items-center justify-between gap-3 text-xs">
-                                            <div style={{color: 'var(--app-text-muted)'}}>Valid until</div>
-                                            <div style={{color: clientCertificate?.expired ? 'var(--app-warning, #f59e0b)' : 'var(--app-text-secondary)'}}>
-                                                {clientCertificate?.present
-                                                    ? `${formatSecurityDate(clientCertificate.valid_until)}${clientCertificate.expired ? ' (expired)' : ''}`
-                                                    : 'Unknown'}
-                                            </div>
-                                        </div>
-
-                                        {showConnectedServerDetails && (
-                                            <div className="flex items-center justify-between gap-3 text-xs">
-                                                <div style={{color: 'var(--app-text-muted)'}}>Issued by</div>
-                                                <div className="truncate text-right" style={{color: 'var(--app-text-secondary)'}} title={clientCertificate?.issuer_common_name || undefined}>
-                                                    {clientCertificate?.issuer_common_name || 'Unknown'}
-                                                </div>
-                                            </div>
-                                        )}
-
-                                        {clientCertificate?.sha256_fingerprint && (
-                                            <div className="flex items-center justify-between gap-3 text-xs">
-                                                <div style={{color: 'var(--app-text-muted)'}}>Client cert</div>
-                                                <CopyableBadge
-                                                    fullText={clientCertificate.sha256_fingerprint}
-                                                    displayText={abbreviateText(clientCertificate.sha256_fingerprint, 10, 8)}
-                                                    label="SHA-256"
-                                                    titleText={`Click to copy Client certificate fingerprint: ${clientCertificate.sha256_fingerprint}`}
-                                                    className="max-w-full"
-                                                />
-                                            </div>
-                                        )}
-                                    </div>
+                            <div className="space-y-2">
+                                <SecurityRow label="This device">
+                                    <DeviceIdBadge deviceId={securityInfo?.device_id ?? ''} owner="client"/>
+                                </SecurityRow>
+                                <SecurityRow label="Key">
+                                    {formatKey(securityInfo?.key_algorithm, securityInfo?.key_size)}
+                                </SecurityRow>
+                                <SecurityRow label="Paired servers">
+                                    {securityInfo?.paired_servers ?? 0}
+                                </SecurityRow>
+                                {securityInfo?.server && (
+                                    <>
+                                        <SecurityRow label={isConnected ? 'Connected to' : 'Last server'}>
+                                            {securityInfo.server.name || 'Unnamed server'}
+                                        </SecurityRow>
+                                        <SecurityRow label="Server device">
+                                            <DeviceIdBadge deviceId={securityInfo.server.device_id} owner="server"/>
+                                        </SecurityRow>
+                                    </>
                                 )}
                             </div>
+                        </div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+
+            {/* Paired Servers Panel */}
+            <AnimatePresence>
+                {showServers && (
+                    <motion.div
+                        initial={{opacity: 0, height: 0}}
+                        animate={{opacity: 1, height: 'auto'}}
+                        exit={{opacity: 0, height: 0}}
+                        transition={{duration: 0.3}}
+                        className="overflow-hidden"
+                    >
+                        <div className="space-y-4 p-4 rounded-lg border"
+                             style={{
+                                 backgroundColor: 'var(--app-card-bg)',
+                                 borderColor: 'var(--app-card-border)'
+                             }}
+                        >
+                            <h3 className="font-semibold flex items-center gap-2"
+                                style={{color: 'var(--app-text-primary)'}}
+                            >
+                                <Server size={18}/>
+                                Paired Servers
+                            </h3>
+                            <PairedServersPanel
+                                onError={(message, detail) => addNotification('error', message, detail)}
+                            />
                         </div>
                     </motion.div>
                 )}

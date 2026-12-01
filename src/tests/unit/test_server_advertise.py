@@ -95,15 +95,11 @@ class TestBind:
         assert captured["connection_host"] == "10.0.0.1"
 
     @pytest.mark.anyio
-    async def test_pairing_listener_binds_the_same_address(
+    async def test_pairing_rides_the_data_listener(
         self, app_config, server_config, monkeypatch
     ):
-        """Otherwise pairing stays reachable everywhere while the data port
-        does not, which is the confusing half-open state.
-
-        The handler is allowed to start so ``start()`` actually reaches the
-        pairing call: asserting a value this test passed in itself would prove
-        nothing about production.
+        """Pairing has no socket of its own: it is a channel of the data port,
+        so it listens exactly where the data port does.
         """
         captured = _stub_start(monkeypatch, handler_starts=True)
         server_config.enable_ssl()
@@ -113,8 +109,9 @@ class TestBind:
         assert await server.start() is True
         await server.stop(True)
 
-        assert "pairing_host" in captured, "start() never reached the pairing listener"
-        assert captured["pairing_host"] == "10.0.0.1"
+        assert "pairing_on" in captured, "start() never enabled pairing"
+        assert captured["pairing_on"] is not None
+        assert captured["connection_host"] == "10.0.0.1"
 
     @pytest.mark.anyio
     async def test_port_probe_uses_the_bind_address(
@@ -269,34 +266,6 @@ class TestStartWiring:
         assert kwargs["interface_addresses"] == ["192.168.1.20", "10.0.0.1"]
         assert kwargs["extra_props"]["addresses"] == "192.168.1.20,10.0.0.1"
 
-    @pytest.mark.anyio
-    async def test_san_is_rechecked_at_start_even_with_certs_loaded(
-        self, app_config, server_config, monkeypatch
-    ):
-        """Certificates are set up in __init__, i.e. at SERVICE_CHOICE time.
-
-        The address set can change before Start (a cable plugged in meanwhile),
-        and the ``not self.certfile`` guard skips the whole certificate block -
-        so without an explicit re-check the server would advertise an address
-        its leaf does not cover.
-        """
-        _stub_start(monkeypatch)
-        server_config.enable_ssl()
-        server = _make_server(app_config, server_config)
-        server_config.enable_ssl()
-        server.certfile, server.keyfile = "cert.pem", "key.pem"  # already loaded
-
-        checked = []
-        monkeypatch.setattr(
-            Server,
-            "_reissue_server_cert_if_ip_changed",
-            lambda self: checked.append(True),
-        )
-
-        await server.start()
-
-        assert checked, "SAN check skipped at start"
-
 
 class TestRefreshAdvertisement:
     @pytest.mark.anyio
@@ -425,15 +394,14 @@ def _stub_start(monkeypatch, handler_starts: bool = False, bind_result=None) -> 
     monkeypatch.setattr(
         "service.ServiceDiscovery.unregister_service", _async_returning(None)
     )
-    monkeypatch.setattr("service.ServiceDiscovery.get_uid", lambda self: "uid-test")
     monkeypatch.setattr(Server, "_initialize_streams", _async_returning(None))
     monkeypatch.setattr(Server, "_initialize_components", _async_returning(None))
     monkeypatch.setattr(
         Server, "_reconcile_layouts_with_monitors", _async_returning([])
     )
 
-    async def _pairing(self, host=None, port=None):
-        captured["pairing_host"] = host
+    async def _pairing(self):
+        captured["pairing_on"] = self.connection_handler
         return True
 
     monkeypatch.setattr(Server, "start_pairing_service", _pairing)
@@ -445,12 +413,6 @@ def _stub_start(monkeypatch, handler_starts: bool = False, bind_result=None) -> 
 
         async def start(self):
             return handler_starts
-
-        def set_server_uid(self, uid):
-            captured["handler_uid"] = uid
-
-        def invalidate_ssl_context(self):
-            captured["ssl_invalidated"] = True
 
         async def stop(self, *a, **k):
             return None

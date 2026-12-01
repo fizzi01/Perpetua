@@ -18,7 +18,6 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-import re
 from enum import StrEnum
 
 from typing import Optional
@@ -26,8 +25,12 @@ from typing import Optional
 from model.connection import ClientConnection
 from model.monitor import MonitorInfo
 
-# Compiled once: hostname validation runs on every client (dis)connect.
-_HOSTNAME_LABEL_RE = re.compile(r"(?!-)[A-Z\d-]{1,63}(?<!-)$", re.IGNORECASE)
+# The client name is a label shown to the user, not a DNS name. The cap only
+# guards against a peer sending huge strings; it matches the old hostname limit.
+MAX_NAME_LEN = 255
+# Addresses remembered per client, oldest dropped first. Information only:
+# identity is the device id.
+MAX_KNOWN_IPS = 8
 
 
 class ScreenPosition(StrEnum):
@@ -98,14 +101,14 @@ class ClientObj:
 
         self.uid = uid
 
-        if hostname is not None and not self._check_hostname(hostname):
-            raise ValueError(f"Invalid hostname: {hostname}")
-        self.host_name = hostname
+        self.host_name = self.clean_name(hostname)
 
         # Normalize ip_addresses: accept a single str (backward compat) or a list
         if isinstance(ip_addresses, str):
             ip_addresses = [ip_addresses]
-        self.ip_addresses: list[str] = list(ip_addresses) if ip_addresses else []
+        self.ip_addresses: list[str] = (
+            list(ip_addresses)[-MAX_KNOWN_IPS:] if ip_addresses else []
+        )
 
         # Validate all IPs (only when hostname is not set as fallback)
         if not self.host_name:
@@ -162,10 +165,12 @@ class ClientObj:
         return ip in self.ip_addresses
 
     def add_ip(self, ip: str) -> None:
+        """Remember an address; past MAX_KNOWN_IPS the oldest one is dropped."""
         if ip not in self.ip_addresses:
             if not self._check_ip(ip):
                 raise ValueError(f"Invalid IP address: {ip}")
             self.ip_addresses.append(ip)
+            del self.ip_addresses[:-MAX_KNOWN_IPS]
 
     def set_connection_status(self, status: bool) -> None:
         self.is_connected = status
@@ -207,15 +212,18 @@ class ClientObj:
             return False
 
     @staticmethod
-    def _check_hostname(hostname: str) -> bool:
-        if len(hostname) > 255:
-            return False
-        if hostname[-1] == ".":
-            hostname = hostname[:-1]
-        return all(_HOSTNAME_LABEL_RE.match(x) for x in hostname.split("."))
+    def clean_name(name: Optional[str]) -> Optional[str]:
+        """Normalize a client name: printable text, at most MAX_NAME_LEN chars.
+
+        The name is only a label, so it is fixed instead of rejected.
+        """
+        if not name:
+            return None
+        cleaned = "".join(ch for ch in name if ch.isprintable()).strip()
+        return cleaned[:MAX_NAME_LEN].rstrip() or None
 
     def get_net_id(self) -> Optional[str]:
-        """Stable id: hostname if known, otherwise active IP."""
+        """Readable name for logs: the client name, else the active IP. Not an identity."""
         return self.host_name if self.host_name is not None else self.ip_address
 
     def get_effective_placements(self, server_monitors) -> list[dict]:
@@ -364,69 +372,26 @@ class ClientsManager:
         self._is_client_main = client_mode
 
     def update_client(self, client: "ClientObj") -> "ClientsManager":
-        """Update existing client info.
-
-        Strong identity wins: when both records carry a UID, match only by UID
-        (mirroring ``get_client``'s ``continue`` gate). Fall back to hostname
-        then IP only when a UID is absent on at least one side - to upgrade a
-        still-anonymous record. This never merges two records with conflicting
-        UIDs, which would clobber a distinct client that merely shares an IP or
-        hostname (e.g. two machines behind the same NAT).
-        """
+        """Replace the record with the same uid."""
         for idx, existing_client in enumerate(self.clients):
-            if client.uid and existing_client.uid:
-                if existing_client.uid == client.uid:
-                    self.clients[idx] = client
-                    return self
-                continue
-            if (
-                client.host_name
-                and existing_client.host_name
-                and existing_client.host_name == client.host_name
-            ):
-                self.clients[idx] = client
-                return self
-            if any(ip in existing_client.ip_addresses for ip in client.ip_addresses):
+            if existing_client.uid == client.uid:
                 self.clients[idx] = client
                 return self
         raise ValueError("Client not found to update.")
 
     def add_client(self, client: "ClientObj") -> "ClientsManager":
-        """Register a client, enforcing identity uniqueness only.
+        """Register a client. The uid is its identity and must be unique.
 
         Spatial placement overlaps are checked separately in
-        :meth:`Server.set_client_layout`. Two unplaced clients sharing
-        a legacy ``screen_position`` are allowed: routing goes through
-        the placement-derived EdgeBinding cache.
+        :meth:`Server.set_client_layout`.
         """
-        for existing_client in self.clients:
-            if client.uid and existing_client.uid and existing_client.uid == client.uid:
-                raise ValueError(f"Client with uid '{client.uid}' already exists.")
-            if (
-                client.host_name
-                and existing_client.host_name
-                and existing_client.host_name == client.host_name
-                and any(
-                    ip in existing_client.ip_addresses for ip in client.ip_addresses
-                )
-            ):
-                raise ValueError(
-                    f"Client '{client.host_name}' with overlapping IPs already exists."
-                )
+        if client.uid and any(c.uid == client.uid for c in self.clients):
+            raise ValueError(f"Client with uid '{client.uid}' already exists.")
         self.clients.append(client)
         return self
 
-    def remove_client(
-        self, client: Optional["ClientObj"], position: Optional[str] = None
-    ) -> "ClientsManager":
-        if client:
-            self.clients = [c for c in self.clients if c != client]
-        elif position:
-            self.clients = [c for c in self.clients if c.screen_position != position]
-        else:
-            raise ValueError(
-                "Either client or position must be provided to remove a client."
-            )
+    def remove_client(self, client: "ClientObj") -> "ClientsManager":
+        self.clients = [c for c in self.clients if c is not client]
         return self
 
     def clear(self):
@@ -435,33 +400,10 @@ class ClientsManager:
     def get_clients(self) -> list["ClientObj"]:
         return self.clients
 
-    def get_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-    ) -> Optional["ClientObj"]:
-        """Look up a client by UID (preferred), hostname, IP, or screen_position.
-
-        In client mode returns the sole client regardless of filter.
-        """
+    def get_client(self, uid: Optional[str] = None) -> Optional["ClientObj"]:
+        """Look up a client by uid. In client mode returns the sole client."""
         if self._is_client_main:
             return self.clients[0] if self.clients else None
-
-        for client in self.clients:
-            if uid:
-                if client.uid == uid:
-                    return client
-                continue
-            if hostname:
-                if client.host_name and client.host_name == hostname:
-                    return client
-
-            if ip_address:
-                if client.has_ip(ip_address):
-                    return client
-            elif screen_position:
-                if client.screen_position == screen_position:
-                    return client
-        return None
+        if not uid:
+            return None
+        return next((c for c in self.clients if c.uid == uid), None)

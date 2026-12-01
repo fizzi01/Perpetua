@@ -33,15 +33,14 @@ from model.monitor import MonitorInfo
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from network.protocol.message import MessageType, ProtocolMessage
 from network.stream import StreamType
+from utils.crypto.identity import DeviceIdentity
+from utils.crypto.tls import build_context
+from utils.crypto.trust import TrustStore
 from utils.logging import Logger, get_logger
 from utils.net import set_socket_nodelay
 
-from .handler import (
-    CallbackError,
-    BaseConnectionHandler,
-    apply_skew_tolerant_time_policy,
-    peer_cert_is_expired,
-)
+from .handler import CallbackError, BaseConnectionHandler
+from .listener import DataListener, PairingCallback
 
 
 class ConnectionHandler(BaseConnectionHandler):
@@ -59,8 +58,8 @@ class ConnectionHandler(BaseConnectionHandler):
         port (int): Server port.
         heartbeat_interval (int): Interval for heartbeat checks.
         allowlist (ClientsManager): Shared Manager for clients.
-        certfile (str): SSL certificate file path.
-        keyfile (str): SSL key file path.
+        identity (DeviceIdentity): This device's TLS identity.
+        trust (TrustStore): Certificates of the paired clients.
     """
 
     HANDSHAKE_DELAY = 0.2  # sec
@@ -80,30 +79,22 @@ class ConnectionHandler(BaseConnectionHandler):
         port: int = 5001,
         heartbeat_interval: int = 2,
         allowlist: Optional[ClientsManager] = None,
-        certfile: Optional[str] = None,
-        keyfile: Optional[str] = None,
-        ca_certfile: Optional[str] = None,
+        identity: Optional[DeviceIdentity] = None,
+        trust: Optional[TrustStore] = None,
         ssl_enabled: bool = False,
         approval_callback: Optional[
             Callable[[str, str, str], Awaitable[Optional["ClientObj"]]]
         ] = None,
         rejected_callback: Optional[Callable[[str, str, str, str], Any]] = None,
-        server_uid: Optional[str] = None,
     ):
-        self.certfile = certfile
-        self.keyfile = keyfile
-        # CA used to verify client certificates for mutual TLS. When set (and
-        # ssl_enabled), the listener requires a CA-signed client cert.
-        self.ca_certfile = ca_certfile
+        self.identity = identity
+        self.trust = trust
         # Server-side TLS policy. When True, the whole connection (handshake,
         # COMMAND, and all streams) is wrapped in mutual TLS from accept; the
         # decision is the server's, not dictated by the client handshake flag.
         self.ssl_enabled = ssl_enabled
-        # Sent to clients in the handshake ack so they can persist a stable
-        # identifier for this server (used as the cert mapping key). Without
-        # this, manual-config clients never learn the UID and their cert
-        # files end up named after the IP / hostname only.
-        self.server_uid = server_uid
+        if ssl_enabled and (identity is None or trust is None):
+            raise ValueError("SSL is enabled but no device identity provided")
         self.clients = allowlist if allowlist is not None else ClientsManager()
 
         self.connected_callback = connected_callback
@@ -124,13 +115,14 @@ class ConnectionHandler(BaseConnectionHandler):
         self.port = port
         self.heartbeat_interval = heartbeat_interval
 
-        self.server = None
+        self._listener: Optional[DataListener] = None
+        # Serves the pairing channel of the data port (TLS mode only).
+        self._pairing_handler: Optional[PairingCallback] = None
+        self._ssl_context: Optional[ssl.SSLContext] = None
         self._running = False
         self._heartbeat_task = None
-        self._server_task = None
-        self._pending_streams: dict[
-            str, dict[int, Future]
-        ] = {}  # {ip_address: {stream_type: Future}}
+        # {stream key: {stream_type: Future}}, see _stream_key().
+        self._pending_streams: dict[str, dict[int, Future]] = {}
 
         self._logger = get_logger(self.__class__.__name__)
 
@@ -172,40 +164,23 @@ class ConnectionHandler(BaseConnectionHandler):
                 Logger.ERROR,
             )
 
-    def set_server_uid(self, uid: Optional[str]) -> None:
-        """Update the advertised server UID at runtime.
-
-        The Server service initialises the connection handler before the
-        mDNS UID is resolved on first launch, so this setter is used to
-        backfill the identifier as soon as it becomes available. Subsequent
-        handshakes will include it in the ack payload.
-        """
-        self.server_uid = uid
-
     async def start(self) -> bool:
         """Avvia il server asyncio con heartbeat monitoring"""
         try:
             self._running = True
 
-            # TLS is a server-side policy decision: when enabled (and certs are
-            # present) the listener is wrapped in mutual TLS, so the handshake,
-            # COMMAND channel, and every additional stream are encrypted and the
-            # client must present a CA-signed certificate. When disabled the
-            # listener stays plaintext (best-effort, documented-insecure mode).
-            ssl_context = self._get_ssl_context() if self.ssl_enabled else None
-
-            # Crea il server asyncio
-            self.server = await asyncio.start_server(
-                self._handle_client,
+            self._listener = DataListener(
                 self.host,
                 self.port,
-                ssl=ssl_context,
+                self._get_ssl_context() if self.ssl_enabled else None,
+                on_connection=self._on_session,
+                on_rejected=self._on_tls_rejected,
+                on_pairing=self._pairing_handler,
             )
-            # Serve forever in background
-            self._server_task = asyncio.create_task(self._serve_forever())
+            await self._listener.start()
 
             self._logger.info(
-                "Started", host=self.host, port=self.port, tls=ssl_context is not None
+                "Started", host=self.host, port=self.port, tls=self.ssl_enabled
             )
 
             # Start heartbeat task
@@ -245,45 +220,12 @@ class ConnectionHandler(BaseConnectionHandler):
         for client in self.clients.get_clients():
             await self.force_disconnect_client(client)
 
-        # Cancella server task
-        if self._server_task and not self._server_task.done():
-            self._server_task.cancel()
-            try:
-                if self.server:
-                    self.server.close()
-                    # Not working properly in 3.12 (but yes in 3.11)
-                    try:
-                        await asyncio.wait_for(self.server.wait_closed(), timeout=5.0)
-                    except asyncio.TimeoutError:
-                        self._logger.log(
-                            "Timeout while waiting for server to close.", Logger.WARNING
-                        )
-                self._server_task.cancel()
-                # await self._server_task
-            except asyncio.TimeoutError:
-                self._logger.log("Timeout while closing server.", Logger.WARNING)
-            except asyncio.CancelledError:
-                pass
+        if self._listener is not None:
+            await self._listener.stop()
+            self._listener = None
 
         self._logger.log("Stopped.", Logger.INFO)
         return True
-
-    async def _serve_forever(self):
-        """Serve forever loop"""
-        if self.server is None:
-            self._logger.log("Server not started.", Logger.ERROR)
-            return
-
-        try:
-            async with self.server:
-                await self.server.serve_forever()
-        except asyncio.CancelledError:
-            self._logger.log("Server loop cancelled.", Logger.INFO)
-        except Exception:
-            self._logger.log("Server encountered an error.", Logger.CRITICAL)
-            import traceback
-
-            self._logger.log(traceback.format_exc(), Logger.ERROR)
 
     async def force_disconnect_client(self, client: ClientObj):
         """
@@ -320,64 +262,77 @@ class ConnectionHandler(BaseConnectionHandler):
                 self._logger.error("Error in disconnected callback", error=str(e))
 
     async def _check_pending_streams(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, address: str
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        key: str,
     ) -> bool:
-        """
-        Checks for pending streams associated with a specific address and handles their
-        completion if applicable.
+        """Hand a new connection to the stream waiting for it, if any.
 
-        This method verifies if there are any pending streams waiting to be resolved
-        for a given address. When a match is found, it fulfills the associated
-        future with the current reader and writer streams. The method also logs the
-        status of the completed future and cleans up its associated resources.
-
-        Args:
-            reader (asyncio.StreamReader): The stream reader associated with the
-                new connection.
-            writer (asyncio.StreamWriter): The stream writer associated with the
-                new connection.
-            address (str): The address of the client initiating the connection.
-
-        Returns:
-            bool: True if a pending stream was resolved, otherwise False.
+        ``key`` is the stream key of the connecting client (see _stream_key).
+        Returns True when the connection was consumed as a stream.
         """
         try:
-            if (
-                address in self._pending_streams
-                and self._pending_streams[address] is not None
-            ):
-                # There are pending streams for this address
+            pending = self._pending_streams.get(key)
+            if pending:
                 # Get the first pending stream (there should be only one per type)
-                pending = self._pending_streams[address]
-                if pending:
-                    stream_type = next(iter(pending.keys()))
-                    future = pending[stream_type]
+                stream_type = next(iter(pending.keys()))
+                future = pending[stream_type]
 
-                    if not future.done():
-                        future.set_result((reader, writer))
-                        self._logger.log(
-                            f"Stream {stream_type} accepted from {address}",
-                            Logger.DEBUG,
-                        )
-                    else:
-                        self._logger.log(
-                            f"Future already done for stream {stream_type} from {address}",
-                            Logger.WARNING,
-                        )
-                        writer.close()
-                        await writer.wait_closed()
+                if not future.done():
+                    future.set_result((reader, writer))
+                    self._logger.log(
+                        f"Stream {stream_type} accepted for {key}",
+                        Logger.DEBUG,
+                    )
+                else:
+                    self._logger.log(
+                        f"Future already done for stream {stream_type} of {key}",
+                        Logger.WARNING,
+                    )
+                    writer.close()
+                    await writer.wait_closed()
 
-                    del pending[stream_type]
-                    return True
+                del pending[stream_type]
+                return True
         except Exception as e:
             self._logger.log(
-                f"Error checking pending streams for {address} ({e})", Logger.ERROR
+                f"Error checking pending streams for {key} ({e})", Logger.ERROR
             )
 
         return False
 
+    def _stream_key(self, client: ClientObj) -> Optional[str]:
+        """Key that ties the extra streams to their client.
+
+        With TLS it is the device id each stream proves; without TLS only the
+        address is known.
+        """
+        return client.uid if self.ssl_enabled else client.ip_address
+
+    async def _on_session(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        peer_id: Optional[str],
+        addr: tuple,
+    ) -> None:
+        await self._handle_client(reader, writer, peer_id)
+
+    def set_pairing_handler(self, handler: Optional[PairingCallback]) -> None:
+        """Serve the pairing channel of the data port (TLS mode only)."""
+        self._pairing_handler = handler
+        if self._listener is not None:
+            self._listener.on_pairing = handler
+
+    async def _on_tls_rejected(self, addr: tuple, reason: str) -> None:
+        await self._notify_rejection(addr[0], None, None, reason)
+
     async def _handle_client(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        peer_id: Optional[str] = None,
     ):
         """Gestisce una nuova connessione client (handshake o stream aggiuntivo)"""
         set_socket_nodelay(writer)
@@ -385,25 +340,13 @@ class ConnectionHandler(BaseConnectionHandler):
         self._logger.debug("Accepted connection", address=addr)
 
         try:
-            client_obj = self.clients.get_client(ip_address=addr[0])
-            if await self._check_pending_streams(
-                reader=reader, writer=writer, address=addr[0]
-            ):
+            key = peer_id if self.ssl_enabled else addr[0]
+            if key and await self._check_pending_streams(reader, writer, key):
                 return  # Pending stream accepted let the handshake handler manage it
 
-            # Altrimenti è una connessione di handshake
-            if client_obj and client_obj.is_connected:
-                self._logger.log(
-                    f"Client {addr[0]} is already connected. Closing new connection.",
-                    Logger.WARNING,
-                )
-                await self._clean_on_connection_lost(writer)
-                return
-
-            # Handshake. _handshake() logs the specific failure reason
-            # (timeout, allowlist miss, uid/hostname mismatch, probe, ...);
-            # we only need to ensure the socket is cleaned up here.
-            if not await self._handshake(reader, writer, addr[0], client_obj):
+            # Handshake. _handshake() logs the specific failure reason; we
+            # only need to ensure the socket is cleaned up here.
+            if not await self._handshake(reader, writer, addr[0], peer_id):
                 await self._clean_on_connection_lost(writer)
                 return
 
@@ -422,101 +365,6 @@ class ConnectionHandler(BaseConnectionHandler):
         if not writer.is_closing():
             writer.close()
             await writer.wait_closed()
-
-    @staticmethod
-    def _check_client(client_obj: ClientObj, address: str) -> bool:
-        """
-        Check if client_obj is allowed to connect by matching IP address
-        against the list of known IP addresses.
-        """
-        return client_obj.has_ip(address)
-
-    @staticmethod
-    def _peer_cert_cn(writer: asyncio.StreamWriter) -> Optional[str]:
-        """Return the Common Name of the verified peer (client) certificate.
-
-        Only meaningful under mutual TLS (verify_mode=CERT_REQUIRED); returns
-        None when there is no TLS layer or the cert carries no CN.
-        """
-        ssl_object = writer.get_extra_info("ssl_object")
-        if ssl_object is None:
-            return None
-        try:
-            peer_cert = ssl_object.getpeercert()
-        except Exception:
-            return None
-        if not peer_cert:
-            return None
-        for rdn in peer_cert.get("subject", ()):
-            for key, value in rdn:
-                if key == "commonName":
-                    return value
-        return None
-
-    @staticmethod
-    def _is_identity_confirmed(
-        client_obj: ClientObj,
-        uid: Optional[str],
-        hostname: Optional[str],
-    ) -> bool:
-        """
-        A client's identity is confirmed when the received UID or hostname
-        matches the stored one. Genuine mismatches are rejected earlier in the
-        handshake, so a match here is trusted: a connecting IP that is not yet
-        known belongs to the same client (DHCP lease change / roaming) and can
-        be learned rather than rejected.
-        """
-        return (uid is not None and client_obj.uid == uid) or (
-            hostname is not None and client_obj.host_name == hostname
-        )
-
-    @staticmethod
-    def _resolve_client(
-        clients: ClientsManager,
-        ip_prematch: Optional[ClientObj],
-        uid: Optional[str],
-        hostname: Optional[str],
-    ) -> Optional[ClientObj]:
-        """Resolve the connecting client, preferring strong identity over IP.
-
-        Precedence is UID (from the cert CN) -> hostname -> IP, matching
-        ``ClientsManager.get_client``. Matching by IP alone is unsafe: a
-        different machine reusing a stale IP (same IP, new hostname/UID) must
-        be treated as a distinct client instead of being bound to the record
-        found by IP - which would then be rejected by the UID/hostname
-        consistency checks.
-
-        ``ip_prematch`` is the object already looked up by IP in
-        ``_handle_client``. When strong identity is presented but matches no
-        known client, we return ``None`` so the connection is routed to the
-        approval callback as a new client, rather than inheriting the stale
-        IP record.
-        """
-        resolved: Optional[ClientObj] = None
-        if uid is not None:
-            resolved = clients.get_client(uid=uid)
-        if resolved is None and hostname is not None:
-            resolved = clients.get_client(hostname=hostname)
-        if resolved is not None:
-            return resolved
-
-        if uid is not None or hostname is not None:
-            # Strong identity presented but unknown. If the IP-matched record
-            # has no identity of its own (legacy IP-only entry), adopt it and
-            # learn the hostname; otherwise this is a different machine reusing
-            # a stale IP -> unknown, so it goes through the approval callback.
-            if (
-                ip_prematch is not None
-                and ip_prematch.uid is None
-                and ip_prematch.host_name is None
-            ):
-                if hostname is not None:
-                    ip_prematch.host_name = hostname
-                return ip_prematch
-            return None
-
-        # No identity presented: keep the IP prematch as-is.
-        return ip_prematch
 
     async def _wait_for_handshake_response(
         self,
@@ -575,7 +423,9 @@ class ConnectionHandler(BaseConnectionHandler):
             raise asyncio.TimeoutError()
 
         if receive_task in done and not receive_task.cancelled():
-            return receive_task.result(), False
+            message = receive_task.result()
+            # None: the receive loop saw EOF before the poller did.
+            return message, message is None
 
         # EOF observed before any handshake response: peer closed early.
         return None, True
@@ -585,7 +435,7 @@ class ConnectionHandler(BaseConnectionHandler):
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         client_addr,
-        client: Optional[ClientObj],
+        peer_id: Optional[str] = None,
     ) -> bool:
         """
         Esegue l'handshake con il client usando MessageExchange asyncio.
@@ -653,32 +503,53 @@ class ConnectionHandler(BaseConnectionHandler):
                 and response.message_type == MessageType.EXCHANGE
                 and response.payload.get("ack", False)
             ):
-                # Precheck client
-                tmp_host_name = response.source  # Client will provide its hostname
-                tmp_uid = response.payload.get("client_name", None)
+                tmp_host_name = response.source  # a label chosen by the client
+                tmp_uid = response.payload.get("client_name") or None
 
-                # --- Client resolution with allowlist verification ---
-                # Prefer strong identity (UID from the cert CN, then hostname)
-                # over the IP-based prematch, so a different machine reusing a
-                # stale IP is treated as a new client instead of being force-
-                # matched to the record found by IP.
-                client = self._resolve_client(
-                    self.clients, client, tmp_uid, tmp_host_name
-                )
+                # --- Identity ---
+                # With TLS the device id comes from the certificate and the
+                # declared uid must be it. Every lookup below uses the uid only.
+                if self.ssl_enabled and (peer_id is None or peer_id != tmp_uid):
+                    self._logger.warning(
+                        "Declared uid does not match the device certificate",
+                        address=client_addr,
+                        uid=tmp_uid,
+                        peer=peer_id,
+                    )
+                    await self._notify_rejection(
+                        client_addr, tmp_host_name, tmp_uid, "device identity mismatch"
+                    )
+                    await client_msg_exchange.stop()
+                    await cur_stream.close()
+                    return False
+                if tmp_uid is None:
+                    self._logger.warning(
+                        "Handshake without a device id", address=client_addr
+                    )
+                    await client_msg_exchange.stop()
+                    return False
 
-                if (
-                    client is None
-                ):  # Client not found - Client is None so not in allowlist
-                    # If an approval callback is plugged in, defer the
-                    # decision to it (the admin sees an allow/deny prompt on
-                    # the GUI). A returned ClientObj joins the allowlist;
-                    # None means the admin denied or the prompt timed out.
+                client = self.clients.get_client(uid=tmp_uid)
+                if client is not None and client.is_connected:
+                    self._logger.warning(
+                        "Client already connected, closing the new connection",
+                        uid=tmp_uid,
+                        address=client_addr,
+                    )
+                    await client_msg_exchange.stop()
+                    return False
+
+                if client is None:
+                    # Not in the allowlist. If an approval callback is plugged
+                    # in, defer the decision to it (the admin sees an allow/deny
+                    # prompt on the GUI). A returned ClientObj joins the
+                    # allowlist; None means denied or the prompt timed out.
                     if self.approval_callback is not None:
                         try:
                             client = await self.approval_callback(
                                 client_addr,
                                 tmp_host_name or "",
-                                tmp_uid or "",
+                                tmp_uid,
                             )
                         except Exception as e:
                             self._logger.log(
@@ -689,7 +560,7 @@ class ConnectionHandler(BaseConnectionHandler):
 
                     if client is None:
                         self._logger.log(
-                            f"Client with IP {client_addr} not authorized.",
+                            f"Client {tmp_uid} at {client_addr} not authorized.",
                             Logger.WARNING,
                         )
                         await client_msg_exchange.send_handshake_message(
@@ -701,139 +572,14 @@ class ConnectionHandler(BaseConnectionHandler):
                         await cur_stream.close()
                         return False
 
-                # --- TLS identity binding (mutual-TLS mode only) ---
-                # CERT_REQUIRED already guaranteed the peer holds a CA-signed
-                # certificate. Bind that certificate to the claimed identity:
-                # the cert Common Name must equal the UID asserted in the
-                # handshake. This is what makes the UID unforgeable — a stolen
-                # UID string is useless without the matching private key.
-                if self.ssl_enabled:
-                    # Clock-skew tolerance disables the built-in validity-window
-                    # check, so re-enforce expiry here: an expired client cert
-                    # must still be refused (notBefore stays intentionally
-                    # ignored so a behind-the-clock client can connect).
-                    if peer_cert_is_expired(writer.get_extra_info("ssl_object")):
-                        self._logger.log(
-                            f"Client certificate from {client_addr} has expired. "
-                            f"Rejecting handshake.",
-                            Logger.WARNING,
-                        )
-                        await self._notify_rejection(
-                            client_addr,
-                            tmp_host_name,
-                            tmp_uid,
-                            "expired certificate",
-                        )
-                        await client_msg_exchange.stop()
-                        await cur_stream.close()
-                        return False
-                    cert_cn = self._peer_cert_cn(writer)
-                    if cert_cn is None or cert_cn != tmp_uid:
-                        self._logger.log(
-                            f"Client certificate CN '{cert_cn}' does not match "
-                            f"claimed UID '{tmp_uid}' from {client_addr}. "
-                            f"Rejecting handshake.",
-                            Logger.WARNING,
-                        )
-                        await self._notify_rejection(
-                            client_addr,
-                            tmp_host_name,
-                            tmp_uid,
-                            "certificate identity mismatch",
-                        )
-                        await client_msg_exchange.stop()
-                        await cur_stream.close()
-                        return False
-
-                # --- UID consistency check ---
-                # If the client already has a saved uid, verify it matches the received one
-                if (
-                    client.uid is not None
-                    and tmp_uid is not None
-                    and client.uid != tmp_uid
-                ):
-                    self._logger.log(
-                        f"UID mismatch for client {client.get_net_id()}: "
-                        f"expected '{client.uid}', received '{tmp_uid}'. "
-                        f"Rejecting handshake.",
-                        Logger.WARNING,
-                    )
-                    await self._notify_rejection(
-                        client_addr,
-                        tmp_host_name or client.host_name,
-                        tmp_uid,
-                        "UID mismatch",
-                    )
-                    await client_msg_exchange.stop()
-                    await cur_stream.close()
-                    return False
-
-                # --- Hostname consistency check ---
-                # If the client already has a saved hostname, verify it matches the received one
-                if (
-                    client.host_name is not None
-                    and tmp_host_name is not None
-                    and client.host_name != tmp_host_name
-                ):
-                    self._logger.log(
-                        f"Hostname mismatch for client {client.get_net_id()}: "
-                        f"expected '{client.host_name}', received '{tmp_host_name}'. "
-                        f"Rejecting handshake.",
-                        Logger.WARNING,
-                    )
-                    await self._notify_rejection(
-                        client_addr,
-                        tmp_host_name,
-                        tmp_uid,
-                        "hostname mismatch",
-                    )
-                    await client_msg_exchange.stop()
-                    await cur_stream.close()
-                    return False
-
-                # --- IP presence check ---
-                # Verify that the connecting IP is among the client's known
-                # addresses. A client that already matched by UID or hostname
-                # (both consistency checks above have rejected genuine
-                # mismatches) is a confirmed identity: a new IP just means a
-                # DHCP lease change or a move to another network, so we learn
-                # the address instead of rejecting it (DHCP-safe design).
-                identity_confirmed = self._is_identity_confirmed(
-                    client, tmp_uid, tmp_host_name
-                )
-                if not self._check_client(client, client_addr):
-                    if client.ip_addresses and not identity_confirmed:
-                        # Unknown IP and no UID/hostname corroboration - reject
-                        self._logger.log(
-                            f"IP {client_addr} not in known addresses for client "
-                            f"{client.get_net_id()} (known: {client.ip_addresses}). "
-                            f"Rejecting handshake.",
-                            Logger.WARNING,
-                        )
-                        await self._notify_rejection(
-                            client_addr,
-                            tmp_host_name or client.host_name,
-                            tmp_uid,
-                            "unauthorized address",
-                        )
-                        await client_msg_exchange.stop()
-                        await cur_stream.close()
-                        return False
-                    else:
-                        # New IP for a known/confirmed client (DHCP change /
-                        # roaming) or a hostname-only client with no known IPs
-                        # yet - register this IP.
-                        self._logger.log(
-                            f"Registering new IP {client_addr} for client {client.get_net_id()}",
-                            Logger.INFO,
-                        )
-                        client.add_ip(client_addr)
-
-                # Set current active IP for this connection
+                # Address and name are information, not identity.
+                if not client.has_ip(client_addr):
+                    client.add_ip(client_addr)
                 client.ip_address = client_addr
+                client.host_name = (
+                    ClientObj.clean_name(tmp_host_name) or client.host_name
+                )
 
-                # Normal flow: update client info
-                client.uid = response.payload.get("client_name", client.uid)
                 client.screen_resolution = response.payload.get(
                     "screen_resolution", "0x0"
                 )
@@ -872,16 +618,12 @@ class ConnectionHandler(BaseConnectionHandler):
                     client=client.to_dict(),
                 )
 
-                # Send position info back to client. ``server_uid`` lets the
-                # client persist a stable identifier for this server even
-                # when mDNS discovery wasn't used (manual-config case),
-                # keeping subsequent certificate lookups consistent.
+                # Send position info back to client.
                 await client_msg_exchange.send_handshake_message(
                     ack=True,
                     source="server",
                     screen_position=client.screen_position,
                     target=client.screen_position,
-                    server_uid=self.server_uid or "",
                 )
 
                 conn = ClientConnection(client_addr)
@@ -935,16 +677,9 @@ class ConnectionHandler(BaseConnectionHandler):
                         )
 
                 return True
-            elif client is not None:
-                self._logger.log(
-                    f"Invalid handshake response from client {client.get_net_id()}",
-                    Logger.WARNING,
-                )
-                await client_msg_exchange.stop()
-                return False
             else:
                 self._logger.log(
-                    f"Invalid handshake response from unknown client {client_addr}",
+                    f"Invalid handshake response from {client_addr}",
                     Logger.WARNING,
                 )
                 await client_msg_exchange.stop()
@@ -987,12 +722,12 @@ class ConnectionHandler(BaseConnectionHandler):
         if not requested_streams:
             return True
 
-        if client.ip_address is None or not isinstance(client.ip_address, str):
-            raise ValueError("Client IP address is None")
+        key = self._stream_key(client)
+        if not key:
+            raise ValueError("Client has no stream key")
 
         # Prepara i future per gli stream in arrivo
-        if client.ip_address not in self._pending_streams:
-            self._pending_streams[client.ip_address] = {}
+        self._pending_streams.setdefault(key, {})
 
         for stream_type in requested_streams:
             if not isinstance(stream_type, int) or not StreamType.is_valid(stream_type):
@@ -1005,7 +740,7 @@ class ConnectionHandler(BaseConnectionHandler):
             try:
                 # Create a future for this stream
                 stream_future = asyncio.Future()
-                self._pending_streams[client.ip_address][stream_type] = stream_future
+                self._pending_streams[key][stream_type] = stream_future
 
                 # Wait for the client to connect for this stream
                 stream_reader, stream_writer = await asyncio.wait_for(
@@ -1041,7 +776,7 @@ class ConnectionHandler(BaseConnectionHandler):
                     f"Timeout waiting for stream {stream_type} from client {client.get_net_id()}",
                     Logger.WARNING,
                 )
-                self._cleanup_pending_stream(client.ip_address, stream_type)
+                self._cleanup_pending_stream(key, stream_type)
                 return False
 
             except Exception as e:
@@ -1049,19 +784,18 @@ class ConnectionHandler(BaseConnectionHandler):
                     f"Error accepting stream {stream_type} ({e})",
                     Logger.ERROR,
                 )
-                self._cleanup_pending_stream(client.ip_address, stream_type)
+                self._cleanup_pending_stream(key, stream_type)
                 return False
 
         # Pulisci i pending streams per questo client
-        if client.ip_address in self._pending_streams:
-            del self._pending_streams[client.ip_address]
+        self._pending_streams.pop(key, None)
 
         return True
 
-    def _cleanup_pending_stream(self, ip_address: str, stream_type: int):
+    def _cleanup_pending_stream(self, key: str, stream_type: int):
         """Pulisce un pending stream specifico."""
-        if ip_address in self._pending_streams:
-            fut = self._pending_streams[ip_address].pop(stream_type, None)
+        if key in self._pending_streams:
+            fut = self._pending_streams[key].pop(stream_type, None)
             if fut:
                 if fut.done() and not fut.cancelled() and fut.exception() is None:
                     # Peer race-arrived between timeout firing and cleanup:
@@ -1073,8 +807,8 @@ class ConnectionHandler(BaseConnectionHandler):
                         pass
                 elif not fut.done():
                     fut.cancel()
-            if not self._pending_streams[ip_address]:
-                del self._pending_streams[ip_address]
+            if not self._pending_streams[key]:
+                del self._pending_streams[key]
 
     async def _handle_hartbeat_failure(
         self, client: ClientObj, err: Optional[Exception] = None
@@ -1125,8 +859,8 @@ class ConnectionHandler(BaseConnectionHandler):
 
                 for client in self.clients.get_clients():
                     # Add heartbeat trials tracking
-                    if client.get_net_id() not in heartbeat_trials:
-                        heartbeat_trials[client.get_net_id()] = 0
+                    if client.uid not in heartbeat_trials:
+                        heartbeat_trials[client.uid] = 0
 
                     if client.is_connected and client.get_connection() is not None:
                         try:
@@ -1229,20 +963,17 @@ class ConnectionHandler(BaseConnectionHandler):
                             # Update active time
                             client.set_last_connection()
                         except (ConnectionResetError, OSError) as e:
-                            if (
-                                heartbeat_trials[client.get_net_id()]
-                                < self.MAX_HEARTBEAT_MISSES
-                            ):
-                                heartbeat_trials[client.get_net_id()] += 1
+                            if heartbeat_trials[client.uid] < self.MAX_HEARTBEAT_MISSES:
+                                heartbeat_trials[client.uid] += 1
                                 self._logger.log(
                                     f"Heartbeat missed for client {client.get_net_id()} "
-                                    f"(trial {heartbeat_trials[client.get_net_id()]}/{self.MAX_HEARTBEAT_MISSES}, "
+                                    f"(trial {heartbeat_trials[client.uid]}/{self.MAX_HEARTBEAT_MISSES}, "
                                     f"exc_type={type(e).__name__}, exc={e!r})",
                                     Logger.WARNING,
                                 )
                             else:
                                 await self._handle_hartbeat_failure(client, err=e)
-                                heartbeat_trials[client.get_net_id()] = 0
+                                heartbeat_trials[client.uid] = 0
                         except Exception as e:
                             self._logger.log(
                                 f"Heartbeat error for client {client.get_net_id()} "
@@ -1253,56 +984,15 @@ class ConnectionHandler(BaseConnectionHandler):
             self._logger.log("Heartbeat loop cancelled.", Logger.INFO)
             await self.stop()
 
-    def set_ssl_files(self, certfile: str, keyfile: str):
-        """
-        Set SSL certificate and key files.
-        """
-        self.certfile = certfile
-        self.keyfile = keyfile
+    def reload_trust(self) -> None:
+        """Apply trust store changes (pairing, removal) to the next handshakes."""
+        self._ssl_context = None
+        if self._listener is not None and self.ssl_enabled:
+            self._listener.set_ssl_context(self._get_ssl_context())
 
-    def invalidate_ssl_context(self) -> None:
-        """Drop the cached context so the next handshake re-reads the files.
-
-        The cache is keyed on file *paths*, and a re-issued leaf certificate is
-        written back to the same path. Without this, a listener that is already
-        running keeps serving the old certificate - so widening the SAN to
-        cover a newly advertised address would have no effect until restart.
-        """
-        self._ssl_context_cache = None
-
-    def _get_ssl_context(self) -> Optional[ssl.SSLContext]:
-        """
-        Create SSL context if certfile and keyfile are provided.
-        Cached: certificate parsing happens once per (certfile, keyfile) pair.
-        """
-        if not self.certfile or not self.keyfile:
-            return None
-
-        cache_key = (self.certfile, self.keyfile, self.ca_certfile)
-        cached = getattr(self, "_ssl_context_cache", None)
-        if cached is not None and cached[0] == cache_key:
-            return cached[1]
-
-        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-        context.load_cert_chain(certfile=self.certfile, keyfile=self.keyfile)
-        # Mutual TLS: require and verify a CA-signed client certificate. This is
-        # what cryptographically authenticates the client — the UID claimed in
-        # the handshake is only trusted once it matches the verified cert (see
-        # the CN binding check in _handshake).
-        if self.ca_certfile:
-            context.load_verify_locations(cafile=self.ca_certfile)
-            context.verify_mode = ssl.CERT_REQUIRED
-            # Tolerate clock skew: don't reject a client whose clock differs
-            # from ours as "not yet valid". Chain/signature/CERT_REQUIRED checks
-            # stay intact; expiry is re-enforced at handshake CN-binding time.
-            apply_skew_tolerant_time_policy(context)
-        self._ssl_context_cache = (cache_key, context)
-        return context
-
-    def _ssl_wrap(self, client_socket):
-        """Wrap del socket con SSL"""
-        context = self._get_ssl_context()
-        if context is None:
-            return client_socket
-        ssl_socket = context.wrap_socket(client_socket, server_side=True)
-        return ssl_socket
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            self._ssl_context = build_context(
+                ssl.Purpose.CLIENT_AUTH, self.identity, self.trust
+            )
+        return self._ssl_context

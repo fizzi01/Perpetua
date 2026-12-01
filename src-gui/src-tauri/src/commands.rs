@@ -16,9 +16,9 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
 
-use ipc::event::{CommandEvent, CommandType, EventParser, Parser};
-use ipc::log_reader::{get_log_file_path, read_all_lines, read_last_n_lines, LogResponse};
 use ipc::AtomicAsyncWriter;
+use ipc::event::{CommandEvent, CommandType, EventParser, Parser};
+use ipc::log_reader::{LogResponse, get_log_file_path, read_all_lines, read_last_n_lines};
 use local_ip_address::local_ip;
 
 /**
@@ -95,62 +95,16 @@ pub async fn stop_server(s: tauri::State<'_, AtomicAsyncWriter>) -> Result<(), S
 }
 
 #[tauri::command]
-pub async fn add_client(
-    hostname: String,
-    ip_addresses: Vec<String>,
-    s: tauri::State<'_, AtomicAsyncWriter>,
-) -> Result<(), String> {
-    if hostname.is_empty() && ip_addresses.iter().all(|ip| ip.is_empty()) {
-        return Err("Either hostname or ip address must be provided".to_string());
-    }
-
-    let ip_addresses_json = format!(
-        "[{}]",
-        ip_addresses
-            .iter()
-            .filter(|ip| !ip.is_empty())
-            .map(|ip| format!("\"{}\"", ip))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-
-    let command = CommandEvent::build(
-        CommandType::AddClient,
-        &format!(
-            r#"{{ "hostname": {}, "ip_addresses": {} }}"#,
-            handle_string_param(hostname),
-            ip_addresses_json,
-        ),
-    );
-
-    let command = EventParser::serialize(&command).map_err(|e| {
-        format!(
-            "Failed to serialize {} command: {}",
-            CommandType::AddClient,
-            e
-        )
-    })?;
-
-    s.send(command)
-        .await
-        .map_err(|e| format!("Failed to send {} command ({})", CommandType::AddClient, e))?;
-    Ok(())
-}
-
-#[tauri::command]
 pub async fn approve_client(
-    peer_ip: String,
+    client_uid: String,
     s: tauri::State<'_, AtomicAsyncWriter>,
 ) -> Result<(), String> {
-    if peer_ip.is_empty() {
-        return Err("peer_ip must be provided".to_string());
+    if client_uid.is_empty() {
+        return Err("client_uid must be provided".to_string());
     }
     let command = CommandEvent::build(
         CommandType::ApproveClient,
-        &format!(
-            r#"{{ "peer_ip": {} }}"#,
-            handle_string_param(peer_ip),
-        ),
+        &format!(r#"{{ "client_uid": {} }}"#, handle_string_param(client_uid),),
     );
     let command = EventParser::serialize(&command).map_err(|e| {
         format!(
@@ -171,16 +125,15 @@ pub async fn approve_client(
 
 #[tauri::command]
 pub async fn set_client_layout(
-    client_uid: Option<String>,
-    hostname: Option<String>,
-    ip_address: Option<String>,
+    client_uid: String,
     placements: serde_json::Value,
     s: tauri::State<'_, AtomicAsyncWriter>,
 ) -> Result<(), String> {
+    if client_uid.is_empty() {
+        return Err("client_uid must be provided".to_string());
+    }
     let payload = serde_json::json!({
         "client_uid": client_uid,
-        "hostname": hostname,
-        "ip_address": ip_address,
         "placements": placements,
     });
     let command = CommandEvent::build(CommandType::SetClientLayout, &payload.to_string());
@@ -203,15 +156,15 @@ pub async fn set_client_layout(
 
 #[tauri::command]
 pub async fn deny_client(
-    peer_ip: String,
+    client_uid: String,
     s: tauri::State<'_, AtomicAsyncWriter>,
 ) -> Result<(), String> {
-    if peer_ip.is_empty() {
-        return Err("peer_ip must be provided".to_string());
+    if client_uid.is_empty() {
+        return Err("client_uid must be provided".to_string());
     }
     let command = CommandEvent::build(
         CommandType::DenyClient,
-        &format!(r#"{{ "peer_ip": {} }}"#, handle_string_param(peer_ip)),
+        &format!(r#"{{ "client_uid": {} }}"#, handle_string_param(client_uid)),
     );
     let command = EventParser::serialize(&command).map_err(|e| {
         format!(
@@ -220,35 +173,24 @@ pub async fn deny_client(
             e
         )
     })?;
-    s.send(command).await.map_err(|e| {
-        format!(
-            "Failed to send {} command ({})",
-            CommandType::DenyClient,
-            e
-        )
-    })?;
+    s.send(command)
+        .await
+        .map_err(|e| format!("Failed to send {} command ({})", CommandType::DenyClient, e))?;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn remove_client(
     client_uid: String,
-    hostname: String,
-    ip_address: String,
     s: tauri::State<'_, AtomicAsyncWriter>,
 ) -> Result<(), String> {
-    if client_uid.is_empty() && hostname.is_empty() && ip_address.is_empty() {
-        return Err("client_uid, hostname or ip address must be provided".to_string());
+    if client_uid.is_empty() {
+        return Err("client_uid must be provided".to_string());
     }
 
     let command = CommandEvent::build(
         CommandType::RemoveClient,
-        &format!(
-            r#"{{ "client_uid": {}, "hostname": {}, "ip_address": {} }}"#,
-            handle_string_param(client_uid),
-            handle_string_param(hostname),
-            handle_string_param(ip_address)
-        ),
+        &format!(r#"{{ "client_uid": {} }}"#, handle_string_param(client_uid)),
     );
     let command = EventParser::serialize(&command).map_err(|e| {
         format!(
@@ -473,6 +415,55 @@ pub async fn choose_server(
 }
 
 #[tauri::command]
+pub async fn list_paired_servers(s: tauri::State<'_, AtomicAsyncWriter>) -> Result<(), String> {
+    let command = CommandEvent::build(CommandType::ListPairedServers, "{}");
+    let command = EventParser::serialize(&command).map_err(|e| {
+        format!(
+            "Failed to serialize {} command: {}",
+            CommandType::ListPairedServers,
+            e
+        )
+    })?;
+    s.send(command).await.map_err(|e| {
+        format!(
+            "Failed to send {} command ({})",
+            CommandType::ListPairedServers,
+            e
+        )
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn unpair_server(
+    device_id: String,
+    s: tauri::State<'_, AtomicAsyncWriter>,
+) -> Result<(), String> {
+    if device_id.is_empty() {
+        return Err("device_id must be provided".to_string());
+    }
+    let command = CommandEvent::build(
+        CommandType::UnpairServer,
+        &format!(r#"{{ "device_id": {} }}"#, handle_string_param(device_id)),
+    );
+    let command = EventParser::serialize(&command).map_err(|e| {
+        format!(
+            "Failed to serialize {} command: {}",
+            CommandType::UnpairServer,
+            e
+        )
+    })?;
+    s.send(command).await.map_err(|e| {
+        format!(
+            "Failed to send {} command ({})",
+            CommandType::UnpairServer,
+            e
+        )
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn set_client_config(
     server_host: String,
     server_hostname: String,
@@ -568,17 +559,24 @@ pub async fn copy_log_text(text: String) -> Result<(), String> {
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("Failed to access clipboard: {}", e))?;
-            let write_result = child.stdin.take()
+            let write_result = child
+                .stdin
+                .take()
                 .ok_or_else(|| "Clipboard input unavailable".to_string())
                 .and_then(|mut input| input.write_all(text.as_bytes()).map_err(|e| e.to_string()));
             // Closing stdin completes the pasteboard write; always reap the child.
             let output = child.wait_with_output().map_err(|e| e.to_string())?;
             write_result?;
             if !output.status.success() {
-                return Err(format!("Clipboard write failed: {}", String::from_utf8_lossy(&output.stderr)));
+                return Err(format!(
+                    "Clipboard write failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
             }
             Ok(())
-        }).await.map_err(|e| e.to_string())?
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -736,9 +734,7 @@ pub async fn get_permissions(s: tauri::State<'_, AtomicAsyncWriter>) -> Result<(
 /// its own route lookup, which is how the wrong interface used to end up
 /// persisted as the server's advertise address on multi-homed machines.
 #[tauri::command]
-pub async fn list_network_interfaces(
-    s: tauri::State<'_, AtomicAsyncWriter>,
-) -> Result<(), String> {
+pub async fn list_network_interfaces(s: tauri::State<'_, AtomicAsyncWriter>) -> Result<(), String> {
     let command = CommandEvent::build(CommandType::ListNetworkInterfaces, "{}");
     let command = EventParser::serialize(&command).map_err(|e| {
         format!(

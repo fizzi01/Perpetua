@@ -6,6 +6,7 @@ import {ServerTab} from './server-tab';
 import {startServer, stopServer, switchTrayIcon} from '../api/Sender';
 import {
     BIND_ALL,
+    ClientObj,
     CommandType,
     EventType,
     GeneralEvent,
@@ -64,7 +65,6 @@ const listNetworkInterfaces = vi.fn(() => Promise.resolve());
 const getLocalIpAddress = vi.fn(() => Promise.resolve('192.168.1.60'));
 
 vi.mock('../api/Sender', () => ({
-    addClient: vi.fn(() => Promise.resolve()),
     approveClient: vi.fn(() => Promise.resolve()),
     denyClient: vi.fn(() => Promise.resolve()),
     listNetworkInterfaces: (...a: unknown[]) => listNetworkInterfaces(...(a as [])),
@@ -453,4 +453,37 @@ it('gives notifications unique keys even when created in the same millisecond an
     view.unmount();
     await act(async () => vi.advanceTimersByTime(5000));
     now.mockRestore();
+});
+
+describe('clients and identity', () => {
+    const client = {
+        uid: 'C'.repeat(52),
+        host_name: 'laptop',
+        ip_addresses: ['10.0.0.5'],
+        is_connected: false,
+        screen_position: 'center',
+        first_connection_date: '',
+        last_connection_date: '',
+    } as unknown as ClientObj;
+
+    it('explains how clients join only when there is none', async () => {
+        const view = await renderServerTab();
+        fireEvent.click(screen.getByRole('button', {name: /clients/i}));
+        expect(screen.getByText(/No clients yet/)).toBeTruthy();
+
+        view.rerender(<ServerTab state={serverState({authorized_clients: [client]})} onStatusChange={vi.fn()}/>);
+        await waitFor(() => expect(screen.getByText('laptop')).toBeTruthy());
+        expect(screen.queryByText(/No clients yet/)).toBeNull();
+    });
+
+    it('shows the device id while the server is stopped', async () => {
+        await renderServerTab(serverState({
+            running: false,
+            security_info: {
+                device_id: 'D'.repeat(52), key_algorithm: 'EC', key_size: 256,
+                ssl_enabled: true, paired_clients: 0,
+            },
+        }));
+        expect(screen.getAllByText(/DDDDDD/).length).toBeGreaterThan(0);
+    });
 });

@@ -25,10 +25,9 @@ arrive as orphans and the handshake half-completes: a failure mode that looks
 like a flaky network rather than a bug.
 """
 
-import asyncio
-
 import pytest
 
+import network.connection.client as client_module
 from network.connection.client import ConnectionHandler
 
 
@@ -56,11 +55,11 @@ class TestTargetPinning:
 
         dialed = []
 
-        async def _record(host, port, **_kwargs):
+        async def _record(host, port, *_args, **_kwargs):
             dialed.append((host, port))
             raise ConnectionRefusedError("stop here; the endpoint is what matters")
 
-        monkeypatch.setattr(asyncio, "open_connection", _record)
+        monkeypatch.setattr(client_module, "open_channel", _record)
 
         await handler._open_additional_streams([1])
 
@@ -74,11 +73,11 @@ class TestTargetPinning:
         handler._target = None
         dialed = []
 
-        async def _record(host, port, **_kwargs):
+        async def _record(host, port, *_args, **_kwargs):
             dialed.append((host, port))
             raise ConnectionRefusedError("stop here")
 
-        monkeypatch.setattr(asyncio, "open_connection", _record)
+        monkeypatch.setattr(client_module, "open_channel", _record)
 
         await handler._open_additional_streams([1])
 
@@ -88,11 +87,11 @@ class TestTargetPinning:
     async def test_connect_pins_the_endpoint_it_dials(self, handler, monkeypatch):
         dialed = []
 
-        async def _record(host, port, **_kwargs):
+        async def _record(host, port, *_args, **_kwargs):
             dialed.append((host, port))
             raise ConnectionRefusedError("stop here")
 
-        monkeypatch.setattr(asyncio, "open_connection", _record)
+        monkeypatch.setattr(client_module, "open_channel", _record)
 
         await handler._connect()
 

@@ -35,7 +35,7 @@ from os import path
 
 import aiofiles
 
-from model.client import ClientObj, ClientsManager, ScreenPosition
+from model.client import ClientObj, ClientsManager
 from utils.logging import Logger
 
 # Track whether the one-shot Linux ``~/.perpetua`` -> XDG migration has been
@@ -499,16 +499,10 @@ class ServerConfig:
         self.host: str = self.DEFAULT_HOST
         self.port: int = self.DEFAULT_PORT
         self.heartbeat_interval: int = self.DEFAULT_HEARTBEAT_INTERVAL
-        # Plaintext port the always-on pairing/cert-sharing listener binds to.
-        # ``None`` means "derive from port" (legacy: ``port - 2``); persisting
-        # an explicit value lets the admin avoid collisions with arbitrary
-        # other services on the host.
-        self.pairing_port: Optional[int] = None
-
         # Stream management
         self.streams_enabled: Dict[int, bool] = {}
 
-        # SSL configuration (managed by CertificateManager)
+        # SSL configuration (the device identity lives in the ssl directory)
         self.ssl_enabled: bool = True
 
         # Logging configuration
@@ -524,17 +518,6 @@ class ServerConfig:
         self.uid: Optional[str] = None
 
         self._write_lock = asyncio.Lock()
-
-    def get_pairing_port(self) -> int:
-        """Effective port for the pairing/cert-sharing listener.
-
-        Honours an explicit ``pairing_port`` from config; otherwise falls
-        back to the legacy convention of ``port - 2`` so existing setups
-        keep working without a config migration.
-        """
-        if isinstance(self.pairing_port, int) and self.pairing_port > 0:
-            return self.pairing_port
-        return self.port - 2
 
     def get_advertise_addresses(self, interfaces: Optional[list] = None) -> List[str]:
         """Addresses to advertise over mDNS and put in the certificate SAN.
@@ -554,7 +537,7 @@ class ServerConfig:
 
     # SSL Configuration
     def enable_ssl(self) -> None:
-        """Enable SSL (certificates managed by CertificateManager)"""
+        """Enable SSL"""
         self.ssl_enabled = True
 
     def disable_ssl(self) -> None:
@@ -599,83 +582,18 @@ class ServerConfig:
             self.log_level = level
 
     # Client Management through ClientsManager
-    def add_client(
-        self,
-        client: Optional[ClientObj] = None,
-        ip_addresses: Optional[list[str] | str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-    ) -> ClientObj:
-        """Add a client to the authorized list. ``screen_position`` None
-        creates an unplaced client; legacy directional values still feed
-        ClientObj.get_effective_placements."""
-        if client is None:
-            client = ClientObj(
-                ip_addresses=ip_addresses,
-                hostname=hostname,
-                screen_position=screen_position or ScreenPosition.CENTER,
-            )
-
+    def add_client(self, client: ClientObj) -> ClientObj:
+        """Add a client to the authorized list."""
         self.clients_manager.add_client(client)
         return client
 
-    def remove_client(
-        self,
-        client: Optional[ClientObj] = None,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-    ) -> bool:
-        """
-        Remove a client from the authorized list.
+    def remove_client(self, client: ClientObj) -> None:
+        """Remove a client from the authorized list."""
+        self.clients_manager.remove_client(client)
 
-        Args:
-            client: ClientObj instance to remove
-            ip_address: IP address of the client
-            hostname: Hostname of the client
-            screen_position: Screen position of the client
-
-        Returns:
-            True if client was removed, False if not found
-        """
-        if client is None:
-            client = self.clients_manager.get_client(
-                ip_address=ip_address,
-                hostname=hostname,
-                screen_position=screen_position,
-            )
-
-        if client:
-            self.clients_manager.remove_client(client)
-            return True
-        return False
-
-    def get_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-    ) -> Optional[ClientObj]:
-        """
-        Get a specific client.
-
-        Args:
-            ip_address: IP address of the client
-            hostname: Hostname of the client
-            screen_position: Screen position of the client
-            uid: Stable client UID (preferred lookup key for the GUI,
-                which has it from the status payload)
-
-        Returns:
-            ClientObj if found, None otherwise
-        """
-        return self.clients_manager.get_client(
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=screen_position,
-            uid=uid,
-        )
+    def get_client(self, uid: str) -> Optional[ClientObj]:
+        """The client with this device id, if any."""
+        return self.clients_manager.get_client(uid=uid)
 
     def get_clients(self) -> List[ClientObj]:
         """
@@ -698,7 +616,6 @@ class ServerConfig:
             "uid": self.uid,
             "host": self.host,
             "port": self.port,
-            "pairing_port": self.pairing_port,
             "heartbeat_interval": self.heartbeat_interval,
             "streams_enabled": self.streams_enabled,
             "ssl_enabled": self.ssl_enabled,
@@ -716,10 +633,6 @@ class ServerConfig:
         # botched manual edit must leave a server that still starts.
         self.host = normalize_bind_host(host if isinstance(host, str) else None)
         self.port = data.get("port", self.port)
-        pp = data.get("pairing_port", self.pairing_port)
-        # Accept either an integer or None/null; ignore anything else so a
-        # botched manual edit doesn't crash the daemon.
-        self.pairing_port = pp if isinstance(pp, int) else None
         self.heartbeat_interval = data.get(
             "heartbeat_interval", self.heartbeat_interval
         )
@@ -857,7 +770,6 @@ class ClientConfig:
     """
 
     # Default values
-    DEFAULT_UID: str = ""
     DEFAULT_SERVER_HOST = ""
     DEFAULT_SERVER_PORT = ApplicationConfig.DEFAULT_PORT
     DEFAULT_HEARTBEAT_INTERVAL: int = 1
@@ -882,7 +794,6 @@ class ClientConfig:
 
         # Server connection information
         self.server_info = ServerInfo(
-            uid=self.DEFAULT_UID,
             host=self.DEFAULT_SERVER_HOST,
             port=self.DEFAULT_SERVER_PORT,
             heartbeat_interval=self.DEFAULT_HEARTBEAT_INTERVAL,
@@ -897,7 +808,7 @@ class ClientConfig:
         # Stream management
         self.streams_enabled: Dict[int, bool] = {}
 
-        # SSL configuration (managed by CertificateManager)
+        # SSL configuration (the device identity lives in the ssl directory)
         self.ssl_enabled: bool = True
 
         # Logging configuration
@@ -941,7 +852,6 @@ class ClientConfig:
 
     def set_server_connection(
         self,
-        uid: Optional[str] = None,
         host: Optional[str] = None,
         hostname: Optional[str] = None,
         port: Optional[int] = None,
@@ -951,8 +861,6 @@ class ClientConfig:
         additional_params: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Update server connection parameters"""
-        if uid is not None:
-            self.server_info.uid = uid
         if host is not None:
             self.server_info.host = host
         if hostname is not None:
@@ -967,10 +875,6 @@ class ClientConfig:
             self.server_info.ssl = ssl
         if additional_params is not None:
             self.server_info.additional_params.update(additional_params)
-
-    def get_server_uid(self) -> str:
-        """Get server UID"""
-        return self.server_info.uid
 
     def get_server_host(self) -> str:
         """Get server host"""
@@ -994,7 +898,7 @@ class ClientConfig:
 
     # SSL Configuration
     def enable_ssl(self) -> None:
-        """Enable SSL (certificates managed by CertificateManager)"""
+        """Enable SSL"""
         self.ssl_enabled = True
         self.server_info.ssl = True
 
@@ -1163,7 +1067,6 @@ class ServerInfo:
 
     def __init__(
         self,
-        uid: str = "",
         host: str = "",
         hostname: Optional[str] = None,
         port: int = ClientConfig.DEFAULT_SERVER_PORT,
@@ -1172,7 +1075,6 @@ class ServerInfo:
         ssl: bool = True,
         additional_params: Optional[Dict[str, Any]] = None,
     ):
-        self.uid = uid
         self.host = host
         self.hostname = hostname
         self.port = port
@@ -1184,7 +1086,6 @@ class ServerInfo:
     def to_dict(self) -> Dict[str, Any]:
         """Convert ServerInfo to dictionary"""
         return {
-            "uid": self.uid,
             "host": self.host,
             "hostname": self.hostname,
             "port": self.port,
@@ -1198,7 +1099,6 @@ class ServerInfo:
     def from_dict(cls, data: Dict[str, Any]) -> "ServerInfo":
         """Create ServerInfo from dictionary"""
         return cls(
-            uid=data.get("uid", ""),
             host=data.get("host", ClientConfig.DEFAULT_SERVER_HOST),
             hostname=data.get("hostname"),
             port=data.get("port", ClientConfig.DEFAULT_SERVER_PORT),

@@ -828,17 +828,14 @@ class TestAdvertiseConfigCommands:
     async def test_get_server_config_exposes_the_advertise_fields(
         self, daemon_client_connection
     ):
-        """A field the daemon omits is one the GUI overwrites on the next save.
-
-        ``pairing_port`` was already missing here before this change.
-        """
+        """A field the daemon omits is one the GUI overwrites on the next save."""
         reader, writer, _ = daemon_client_connection
 
         responses = await send_command(reader, writer, DaemonCommand.GET_SERVER_CONFIG)
 
         data = responses[-1]["data"]["result"]
         assert "host" in data
-        assert "pairing_port" in data
+        assert "pairing_port" not in data  # pairing rides the data port
 
     @pytest.mark.anyio
     async def test_host_round_trips(self, daemon_client_connection):

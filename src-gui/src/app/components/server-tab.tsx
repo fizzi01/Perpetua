@@ -23,7 +23,7 @@ import {Switch} from "./ui/switch";
 
 import {ScrollArea} from './ui/scrollbar';
 
-import {Activity, Info, Key, Layout as LayoutIcon, Lock, Plus, Settings, Shield, Trash2, Users, X} from 'lucide-react';
+import {Activity, Key, Layout as LayoutIcon, Lock, Settings, Shield, Trash2, Users, X} from 'lucide-react';
 import {AnimatePresence, motion} from 'motion/react';
 import {InlineNotification, Notification} from './ui/inline-notification';
 import {PowerButton} from './ui/power-button';
@@ -33,7 +33,6 @@ import {PendingApprovalCard} from './ui/pending-approval-card';
 import {useEventListeners} from '../hooks/useEventListeners';
 import {useClientManagement} from '../hooks/useClientManagement';
 import {
-    addClient as addClientCommand,
     approveClient as approveClientCommand,
     denyClient as denyClientCommand,
     listNetworkInterfaces,
@@ -51,7 +50,6 @@ import {
     ClientApprovalRequest,
     ClientApprovalResolved,
     ClientRejected,
-    ClientEditObj,
     ClientObj,
     CommandType,
     EventType,
@@ -65,8 +63,9 @@ import {
 } from '../api/Interface';
 
 import {ServerTabProps} from '../commons/Tab'
-import {isValidIpAddress, parseStreams} from '../api/Utility'
-import {abbreviateText, CopyableBadge} from './ui/copyable-badge';
+import {parseStreams} from '../api/Utility'
+import {CopyableBadge} from './ui/copyable-badge';
+import {DeviceIdBadge, EncryptionStatus, formatKey, SecurityRow} from './ui/security-details';
 import {NetworkAddressesPopover} from './ui/network-addresses-popover';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from './ui/select';
 import {ActionButton} from './ui/action-button';
@@ -158,12 +157,9 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
     const [otpRemaining, setOtpRemaining] = useState(0);
     const [pairingRequester, setPairingRequester] = useState('');
     // Pending client-approval prompts: unknown clients trying to connect that
-    // the admin must allow/deny. Keyed by peer_ip so duplicate handshakes
+    // the admin must allow/deny. Keyed by device id so duplicate handshakes
     // collapse onto the same prompt.
     const [pendingApprovals, setPendingApprovals] = useState<ClientApprovalRequest[]>([]);
-    const [clientIpTags, setClientIpTags] = useState<string[]>([]);
-    const [clientIpInput, setClientIpInput] = useState('');
-    const [isAddingClient, setIsAddingClient] = useState(false);
 
     const [uptime, setUptime] = useState(() => {
         if (state.start_time) {
@@ -193,7 +189,6 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     const otpFocus = useRef<HTMLDivElement>(null);
     const saveOptionsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const ipInputRef = useRef<HTMLInputElement>(null);
     const portInputRef = useRef<HTMLInputElement>(null);
 
     // Live mirror of the options, so a debounced save always ships the current
@@ -266,15 +261,15 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
     useEffect(() => {
         const snapshot = state.pending_approvals ?? [];
         setPendingApprovals((prev) => {
-            const byIp = new Map<string, ClientApprovalRequest>();
+            const byUid = new Map<string, ClientApprovalRequest>();
             for (const r of snapshot) {
-                if (r && r.peer_ip) byIp.set(r.peer_ip, r);
+                if (r && r.uid) byUid.set(r.uid, r);
             }
             // Live entries win on overlap - they carry the freshest request_id.
             for (const r of prev) {
-                if (r && r.peer_ip) byIp.set(r.peer_ip, r);
+                if (r && r.uid) byUid.set(r.uid, r);
             }
-            const merged = Array.from(byIp.values());
+            const merged = Array.from(byUid.values());
             if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
             return merged;
         });
@@ -429,14 +424,10 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                             const client = currentClients.find(
                                 (c) => groupKey(c) === clientKey,
                             );
-                            return setClientLayout(
-                                client?.uid || undefined,
-                                placements,
-                                {
-                                    hostname: client?.name,
-                                    ipAddress: client?.ips?.[0],
-                                },
-                            );
+                            if (!client?.uid) {
+                                return Promise.reject(new Error('client without a device id'));
+                            }
+                            return setClientLayout(client.uid, placements);
                         }),
                     );
 
@@ -673,7 +664,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             // handshake open until we allow or deny via the inline card.
             subscribe(EventType.ClientApprovalRequested, false, (event) => {
                 const info = event.data as ClientApprovalRequest | undefined;
-                if (!info || !info.peer_ip) return;
+                if (!info || !info.uid) return;
                 clientCallbacks.current?.approval(info);
             });
 
@@ -681,7 +672,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             // window, etc.). Drop the inline card if it's still up.
             subscribe(EventType.ClientApprovalResolved, false, (event) => {
                 const info = event.data as ClientApprovalResolved | undefined;
-                if (!info || !info.peer_ip) return;
+                if (!info || !info.uid) return;
                 clientCallbacks.current?.resolved(info);
             });
 
@@ -748,9 +739,9 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     const handleApprovalRequest = (info: ClientApprovalRequest) => {
         setPendingApprovals((prev) => {
-            // Collapse repeated requests from the same IP onto the latest
+            // Collapse repeated requests from the same device onto the latest
             // request_id so the card always reflects the most recent attempt.
-            const filtered = prev.filter((r) => r.peer_ip !== info.peer_ip);
+            const filtered = prev.filter((r) => r.uid !== info.uid);
             return [...filtered, info];
         });
         const who = info.hostname || info.peer_ip;
@@ -763,22 +754,19 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     const handleApprovalResolved = (info: ClientApprovalResolved) => {
         setPendingApprovals((prev) =>
-            prev.filter((r) => r.peer_ip !== info.peer_ip)
+            prev.filter((r) => r.uid !== info.uid)
         );
     };
 
     const handleClientRejected = (info: ClientRejected) => {
         const who = info.hostname || info.peer_ip;
-        // A UID/certificate mismatch is the classic "re-paired client" case:
-        // the client holds a fresh identity the server never learned. Point the
-        // admin at the fix (remove & re-pair) instead of a bare reason string.
-        const isIdentityMismatch =
-            info.reason.includes('UID') ||
-            info.reason.includes('certificate') ||
-            info.reason.includes('hostname');
-        const detail = isIdentityMismatch
-            ? `${info.reason} - remove this client and pair it again to trust its new identity`
-            : info.reason;
+        // An unpaired device needs the OTP; one presenting another identity
+        // has to be removed and paired again.
+        const detail = info.reason === 'untrusted device'
+            ? 'this device is not paired - pair it with the OTP first'
+            : info.reason === 'device identity mismatch'
+                ? `${info.reason} - remove this client and pair it again`
+                : info.reason;
         addNotification(
             'error',
             `Connection from ${who} rejected`,
@@ -790,9 +778,9 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         // Optimistically remove the card; the resolved-event will also remove
         // it but we want immediate UI feedback.
         setPendingApprovals((prev) =>
-            prev.filter((r) => r.peer_ip !== req.peer_ip)
+            prev.filter((r) => r.uid !== req.uid)
         );
-        approveClientCommand(req.peer_ip).then(() => {
+        approveClientCommand(req.uid).then(() => {
             // Auto-open the Layout Editor so the admin can place the new client's monitors right away.
             openLayoutEditorWindow(req.uid || undefined).catch((err) => {
                 console.error('Failed to auto-open layout editor', err);
@@ -802,16 +790,16 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             addNotification('error', 'Failed to approve client');
             // Restore the card so the admin can retry.
             setPendingApprovals((prev) =>
-                prev.some((r) => r.peer_ip === req.peer_ip) ? prev : [...prev, req]
+                prev.some((r) => r.uid === req.uid) ? prev : [...prev, req]
             );
         });
     };
 
     const handleDenyClient = (req: ClientApprovalRequest) => {
         setPendingApprovals((prev) =>
-            prev.filter((r) => r.peer_ip !== req.peer_ip)
+            prev.filter((r) => r.uid !== req.uid)
         );
-        denyClientCommand(req.peer_ip).catch((err) => {
+        denyClientCommand(req.uid).catch((err) => {
             console.error('Error denying client:', err);
             addNotification('error', 'Failed to deny client');
         });
@@ -973,134 +961,6 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         setOtpRequested(true);
     };
 
-    /**
-     * Try to confirm the current input as a tag (IP or hostname).
-     * Returns true if a tag was added.
-     */
-    const confirmIpTag = (value?: string): boolean => {
-        const raw = (value ?? clientIpInput).trim();
-        if (!raw) return false;
-
-        // Accept valid IPs directly
-        if (isValidIpAddress(raw)) {
-            if (clientIpTags.includes(raw)) {
-                addNotification('warning', 'IP already added');
-                setClientIpInput('');
-                return false;
-            }
-            setClientIpTags(prev => [...prev, raw]);
-            setClientIpInput('');
-            return true;
-        }
-
-        // Non-IP entry -> treat as hostname (allow max 1)
-        const existingHostname = clientIpTags.find(t => !isValidIpAddress(t));
-        if (existingHostname) {
-            addNotification('warning', 'Hostname already set');
-            setClientIpInput('');
-            return false;
-        }
-
-        setClientIpTags(prev => [...prev, raw]);
-        setClientIpInput('');
-        return true;
-    };
-
-    const removeIpTag = (index: number) => {
-        setClientIpTags(prev => prev.filter((_, i) => i !== index));
-    };
-
-    const handleIpInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-        if (e.key === 'Enter' || e.key === ',' || e.key === 'Tab') {
-            e.preventDefault();
-            confirmIpTag();
-        }
-        // Backspace on empty input removes last tag
-        if (e.key === 'Backspace' && clientIpInput === '' && clientIpTags.length > 0) {
-            setClientIpTags(prev => prev.slice(0, -1));
-        }
-    };
-
-    const addClient = () => {
-        if (isAddingClient) {
-            return;
-        }
-
-        // Confirm any pending input before submitting
-        let tags = [...clientIpTags];
-        const pendingRaw = clientIpInput.trim();
-        if (pendingRaw) {
-            if (isValidIpAddress(pendingRaw)) {
-                if (!tags.includes(pendingRaw)) tags.push(pendingRaw);
-            } else if (!tags.some(t => !isValidIpAddress(t))) {
-                // Add as hostname only if no hostname tag exists yet
-                tags.push(pendingRaw);
-            }
-        }
-
-        if (tags.length === 0) {
-            addNotification('error', 'Add a hostname or at least one IP');
-            return;
-        }
-
-        // Separate hostname (first non-IP tag) from IPs
-        const ips = tags.filter(isValidIpAddress);
-        const hostname = tags.find(t => !isValidIpAddress(t)) || '';
-
-        // Check if a client with any of the same IPs or hostname already exists
-        let existing = clientManager.clients.find(c =>
-            ips.length > 0
-                ? ips.some(ip => c.ips?.includes(ip))
-                : hostname !== '' ? c.name === hostname : false
-        );
-        if (existing) {
-            addNotification('error', 'Client already exists');
-            return;
-        }
-
-        setIsAddingClient(true)
-
-        listenCommand(EventType.CommandSuccess, CommandType.AddClient, (event) => {
-            console.log(`Client added successfully: ${event.message}`);
-            let result = event.data?.result as ClientEditObj;
-            if (result) {
-                addNotification(
-                    'info',
-                    'Client added',
-                    `${hostname || ips.join(', ')} added manually`,
-                );
-                setClientIpTags([]);
-                setClientIpInput('');
-
-                clientManager.addClient(hostname, ips);
-
-                listeners.removeListener('add-client');
-                listeners.removeListener('add-client-error');
-            }
-            setIsAddingClient(false);
-        }).then(unlisten => {
-            listeners.addListenerOnce('add-client', unlisten);
-        });
-
-        listenCommand(EventType.CommandError, CommandType.AddClient, (event) => {
-            addNotification('error', 'Failed to add client', event.data?.error || '');
-            setIsAddingClient(false);
-            listeners.removeListener('add-client-error');
-            listeners.removeListener('add-client');
-        }).then(unlisten => {
-            listeners.addListenerOnce('add-client-error', unlisten);
-        });
-
-        addClientCommand(hostname, ips.length > 0 ? ips : []).catch((err) => {
-            console.error('Error adding client:', err);
-            addNotification('error', err.toString());
-            setIsAddingClient(false);
-            listeners.forceRemoveListener('add-client');
-            listeners.forceRemoveListener('add-client-error');
-        });
-
-    };
-
     const removeClient = (id: string) => {
         const client = clientManager.clients.find(c => c.id === id);
 
@@ -1122,7 +982,11 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             listeners.addListener('remove-client-error', unlisten);
         });
 
-        removeClientCommand(client?.uid || '', client?.name || '', client?.ips?.[0] || '').catch((err) => {
+        if (!client?.uid) {
+            addNotification('error', 'This client has no device id and cannot be removed');
+            return;
+        }
+        removeClientCommand(client.uid).catch((err) => {
             console.error('Error removing client:', err);
             addNotification('error', err.toString());
             listeners.forceRemoveListener('remove-client');
@@ -1195,7 +1059,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                 disabled={!lifecycleReady}
                 stoppedLabel="Server Stopped"
                 runningLabel="Server Running"
-                uid={isRunning ? uid : undefined}
+                uid={state.security_info?.device_id || uid}
             />
 
             {/* OTP Display Panel - mirrors the client-side OtpInputPanel
@@ -1299,7 +1163,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             <AnimatePresence>
                 {pendingApprovals.map((req) => (
                     <PendingApprovalCard
-                        key={`${req.peer_ip}-${req.request_id}`}
+                        key={`${req.uid}-${req.request_id}`}
                         request={req}
                         onApprove={() => handleApproveClient(req)}
                         onDeny={() => handleDenyClient(req)}
@@ -1423,108 +1287,12 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                 Manage Clients
                             </h3>
 
-                            <div className="space-y-2">
-                                <AnimatePresence mode="wait">
-                                    {clientIpTags.length === 0 && clientIpInput === '' && (
-                                        <motion.div
-                                            initial={{opacity: 0, height: 0, scale: 0.95}}
-                                            animate={{opacity: 1, height: 'auto', scale: 1}}
-                                            exit={{opacity: 0, height: 0, scale: 0.95}}
-                                            transition={{duration: 0.2, ease: 'easeOut'}}
-                                            className="flex items-start gap-3 p-3 rounded-lg border overflow-hidden"
-                                            style={{
-                                                backgroundColor: 'var(--app-bg-secondary)',
-                                                borderColor: 'var(--app-primary)',
-                                                borderWidth: '1px'
-                                            }}
-                                        >
-                                            <Info size={18}
-                                                  style={{color: 'var(--app-primary)', marginTop: '2px', flexShrink: 0}}/>
-                                            <p className="text-xs leading-relaxed"
-                                               style={{color: 'var(--app-text-secondary)'}}>
-                                                Enter one or more <strong style={{color: 'var(--app-text-primary)'}}>IP addresses</strong> and optionally one <strong style={{color: 'var(--app-text-primary)'}}>hostname</strong> to identify this client. Confirm each entry with <kbd className="px-1 py-0.5 rounded font-mono" style={{backgroundColor: 'var(--app-bg-tertiary)', border: '1px solid var(--app-border)'}}>Enter</kbd>, <kbd className="px-1 py-0.5 rounded font-mono" style={{backgroundColor: 'var(--app-bg-tertiary)', border: '1px solid var(--app-border)'}}>Space</kbd> or <kbd className="px-1 py-0.5 rounded font-mono" style={{backgroundColor: 'var(--app-bg-tertiary)', border: '1px solid var(--app-border)'}}>,</kbd>
-                                            </p>
-                                        </motion.div>
-                                    )}
-                                </AnimatePresence>
-                                <div
-                                    className="flex flex-wrap items-center gap-1.5 cursor-text app-input"
-                                    onClick={() => ipInputRef.current?.focus()}
-                                >
-                                    <AnimatePresence mode="popLayout">
-                                        {clientIpTags.map((tag, index) => (
-                                            <motion.span
-                                                key={tag}
-                                                initial={{opacity: 0, scale: 0.8}}
-                                                animate={{opacity: 1, scale: 1}}
-                                                exit={{opacity: 0, scale: 0.8}}
-                                                transition={{duration: 0.15}}
-                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-sm"
-                                                style={{
-                                                    backgroundColor: isValidIpAddress(tag) ? 'var(--app-primary)' : 'var(--app-bg-tertiary)',
-                                                    color: isValidIpAddress(tag) ? 'white' : 'var(--app-text-primary)',
-                                                    border: isValidIpAddress(tag) ? 'none' : '1px solid var(--app-border)',
-                                                }}
-                                            >
-                                                {tag}
-                                                <button
-                                                    type="button"
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        removeIpTag(index);
-                                                    }}
-                                                    className="cursor-pointer p-0 leading-none rounded-full transition-opacity hover:opacity-70"
-                                                    style={{color: 'inherit'}}
-                                                >
-                                                    <X size={12}/>
-                                                </button>
-                                            </motion.span>
-                                        ))}
-                                    </AnimatePresence>
-                                    <input
-                                        ref={ipInputRef}
-                                        type="text"
-                                        placeholder={clientIpTags.length === 0 ? 'IP address(es) or hostname' : clientIpTags.some(t => !isValidIpAddress(t)) ? 'Add IP...' : 'Add IP or hostname...'}
-                                        value={clientIpInput}
-                                        onChange={(e) => {
-                                            // Auto-confirm on comma or space after a valid IP
-                                            const val = e.target.value;
-                                            if (val.endsWith(',') || val.endsWith(' ')) {
-                                                const cleaned = val.slice(0, -1).trim();
-                                                if (cleaned && isValidIpAddress(cleaned)) {
-                                                    confirmIpTag(cleaned);
-                                                    return;
-                                                }
-                                            }
-                                            setClientIpInput(val);
-                                        }}
-                                        onKeyDown={handleIpInputKeyDown}
-                                        onBlur={() => {
-                                            // On blur, try to confirm pending input
-                                            if (clientIpInput.trim()) {
-                                                confirmIpTag();
-                                            }
-                                        }}
-                                        className="flex-1 min-w-[120px] bg-transparent border-none outline-none"
-                                    />
-                                </div>
-                                <motion.button
-                                    whileHover={{scale: 1.02}}
-                                    whileTap={{scale: 0.98}}
-                                    onClick={addClient}
-                                    disabled={isAddingClient}
-                                    className="cursor-pointer w-full p-3 rounded-lg transition-all flex items-center justify-center gap-2"
-                                    style={{
-                                        backgroundColor: isAddingClient ? 'var(--app-bg-tertiary)' : 'var(--app-primary)',
-                                        color: 'white',
-                                        opacity: isAddingClient ? 0.6 : 1,
-                                        cursor: isAddingClient ? 'not-allowed' : 'pointer'
-                                    }}
-                                >
-                                    <Plus size={20}/>
-                                    Add Client
-                                </motion.button>
-                            </div>
+                            {clientManager.clients.length === 0 && (
+                                <p className="text-xs leading-relaxed"
+                                   style={{color: 'var(--app-text-secondary)'}}>
+                                    No clients yet. Connect and pair with a client to see it here.
+                                </p>
+                            )}
 
                             <ScrollArea
                                 extraPadding='pl-2.5'
@@ -1536,7 +1304,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                         initial={{opacity: 0, x: -20}}
                                         animate={{opacity: 1, x: 0}}
                                         exit={{opacity: 0, x: 20}}
-                                        className="p-3 rounded-lg border grid grid-cols-[1fr_auto_auto] gap-3 items-center"
+                                        className="p-3 rounded-lg border grid grid-cols-[minmax(0,1fr)_auto_auto] gap-3 items-center"
                                         style={{
                                             backgroundColor: client.status === 'online' ? 'var(--app-success-bg)' : 'var(--app-input-bg)',
                                             borderColor: client.status === 'online' ? 'var(--app-success)' : 'var(--app-input-bg)'
@@ -1555,7 +1323,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                         </div>
 
                                         {/* Badges Section */}
-                                        <div className="flex flex-col items-end gap-2">
+                                        <div className="flex flex-col min-w-0 items-end gap-2">
                                             <div className="flex items-center gap-2">
                                                 {(() => {
                                                     const placementCount = client.placements?.length ?? 0;
@@ -1611,9 +1379,8 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                                 <CopyableBadge
                                                     key={client.uid}
                                                     fullText={client.uid}
-                                                    displayText={abbreviateText(client.uid, 4, 4)}
                                                     label=""
-                                                    titleText={`Click to copy Client UID: ${client.uid}`}
+                                                    titleText={`Click to copy the client Device ID: ${client.uid}`}
                                                     style={
                                                         {
                                                             width: "100%",
@@ -1662,28 +1429,21 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                 style={{color: 'var(--app-text-primary)'}}
                             >
                                 <Shield size={18}/>
-                                Security Settings
+                                Security
                             </h3>
 
-                            <div className="space-y-3">
-                                <div className="flex items-center justify-between">
-                                    <label className="flex items-center gap-2"
-                                           style={{color: 'var(--app-text-primary)'}}
-                                    >
-                                        <Lock size={18}/>
-                                        <span>Secure connection</span>
-                                    </label>
-                                    <Switch
-                                        id="requireSSL"
-                                        checked={requireSSL}
-                                        disabled={otp !== '' || otpRequested}
-                                        onCheckedChange={(checked) => {
-                                            if (otp !== '' || otpRequested) return;
-                                            setRequireSSL(checked);
-                                            scheduleOptionsSave({requireSSL: checked});
-                                        }}
-                                    />
-                                </div>
+                            <EncryptionStatus secure={requireSSL}/>
+
+                            <div className="space-y-2">
+                                <SecurityRow label="This device">
+                                    <DeviceIdBadge deviceId={state.security_info?.device_id || uid} owner="server"/>
+                                </SecurityRow>
+                                <SecurityRow label="Key">
+                                    {formatKey(state.security_info?.key_algorithm, state.security_info?.key_size)}
+                                </SecurityRow>
+                                <SecurityRow label="Paired clients">
+                                    {state.security_info?.paired_clients ?? 0}
+                                </SecurityRow>
                             </div>
 
                             {requireSSL && isRunning && (
@@ -1843,6 +1603,26 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                         setOtpTimeout(parseInt(e.target.value));
                                     }}
                                     className="app-input"
+                                />
+                            </div>
+
+                            <div className="flex items-center justify-between">
+                                <label className="flex items-center gap-2"
+                                       style={{color: 'var(--app-text-primary)'}}
+                                       title="Encrypts every connection and lets only paired devices in"
+                                >
+                                    <Lock size={18}/>
+                                    <span>Secure connection</span>
+                                </label>
+                                <Switch
+                                    id="requireSSL"
+                                    checked={requireSSL}
+                                    disabled={otp !== '' || otpRequested}
+                                    onCheckedChange={(checked) => {
+                                        if (otp !== '' || otpRequested) return;
+                                        setRequireSSL(checked);
+                                        scheduleOptionsSave({requireSSL: checked});
+                                    }}
                                 />
                             </div>
                         </div>

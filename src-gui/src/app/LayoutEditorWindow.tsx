@@ -20,6 +20,7 @@ import {useCallback, useEffect, useRef, useState} from "react";
 import {emit, listen, type UnlistenFn} from "@tauri-apps/api/event";
 import {getCurrentWindow} from "@tauri-apps/api/window";
 import {motion} from "motion/react";
+import {LoaderCircle} from "lucide-react";
 
 import {LayoutEditor, type LayoutEditorClient} from "./components/LayoutEditor";
 import type {MonitorInfo, MonitorPlacement} from "./api/Interface";
@@ -133,8 +134,19 @@ export default function LayoutEditorWindow() {
         };
     }, []);
 
+    const waitingForClientMonitors = !!preselectClientUid
+        && !clients.find((client) => client.uid === preselectClientUid)?.monitors?.length;
+    const [monitorWaitDelayed, setMonitorWaitDelayed] = useState(false);
+    useEffect(() => {
+        setMonitorWaitDelayed(false);
+        if (!initialised || !waitingForClientMonitors) return;
+        const timer = setTimeout(() => setMonitorWaitDelayed(true), 15000);
+        return () => clearTimeout(timer);
+    }, [initialised, waitingForClientMonitors, preselectClientUid]);
+    const canSave = initialised && valid && !waitingForClientMonitors;
+
     async function handleSave() {
-        if (!valid) return;
+        if (!canSave) return;
         const payload: LayoutEditorSavePayload = {placements};
         await emit(LAYOUT_SAVE_EVENT, payload);
         await closeEditor(false);
@@ -179,23 +191,33 @@ export default function LayoutEditorWindow() {
                 </motion.button>
                 <motion.button
                     type="button"
-                    whileHover={valid ? {scale: 1.02} : undefined}
-                    whileTap={valid ? {scale: 0.98} : undefined}
+                    whileHover={canSave ? {scale: 1.02} : undefined}
+                    whileTap={canSave ? {scale: 0.98} : undefined}
                     onClick={handleSave}
-                    disabled={!valid}
+                    disabled={!canSave}
                     className="px-4 py-2 rounded-lg border-none text-sm font-semibold transition-all duration-200 shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
                     style={{
-                        backgroundColor: valid
+                        backgroundColor: canSave
                             ? "var(--app-primary)"
                             : "var(--app-bg-tertiary)",
-                        color: valid ? "white" : "var(--app-text-muted)",
-                        cursor: valid ? "pointer" : "not-allowed",
+                        color: canSave ? "white" : "var(--app-text-muted)",
+                        cursor: canSave ? "pointer" : "not-allowed",
                         outlineColor: "var(--app-primary-light)",
                     }}
                 >
                     Save Layout
                 </motion.button>
             </div>
+
+            {initialised && waitingForClientMonitors && (
+                <div role="status" className="flex items-start gap-2 text-sm px-3 py-2 rounded-lg"
+                     style={{backgroundColor: "var(--app-bg-tertiary)", color: "var(--app-text-secondary)"}}>
+                    <LoaderCircle size={16} className="animate-spin shrink-0 mt-0.5"/>
+                    <span>{monitorWaitDelayed
+                        ? "Still waiting for the client's monitors. Check that the client is connected. You can close this editor and reopen it from Manage Clients."
+                        : "Waiting for the client's monitors… They will appear automatically when the connection is ready."}</span>
+                </div>
+            )}
 
             <div
                 className="flex-1 flex overflow-hidden rounded-xl shadow-sm"
@@ -217,9 +239,10 @@ export default function LayoutEditorWindow() {
                         clients={clients}
                         placements={placements}
                         preselectClientUid={preselectClientUid}
+                        waitingForClientMonitors={waitingForClientMonitors}
                         onChange={setPlacements}
                         onValidityChange={(ok) => setValid(ok)}
-                        height={Math.max(360, windowHeight - 90)}
+                        height={Math.max(280, windowHeight - 90 - (waitingForClientMonitors ? 90 : 0))}
                     />
                 )}
             </div>

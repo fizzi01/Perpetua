@@ -248,8 +248,8 @@ class MessageExchange:
                 return
 
             if not new_data:
-                # await asyncio.sleep(0)
-                return
+                # read() returns b"" only at EOF: stop instead of spinning.
+                raise ConnectionResetError("peer closed the connection")
 
             if self._metrics:
                 self._metrics.record_received(len(new_data))
@@ -434,6 +434,9 @@ class MessageExchange:
                 Logger.DEBUG,
             )
             self._running = False
+            # Wake up a pending get_received_message(): None means closed.
+            if self._message_queue is not None:
+                self._message_queue.put_nowait(None)
 
     async def set_transport(
         self,
@@ -575,7 +578,6 @@ class MessageExchange:
         streams: Optional[List[int]] = None,
         source: Optional[str] = None,
         target: Optional[str] = None,
-        server_uid: Optional[str] = None,
         monitors: Optional[List[Dict[str, Any]]] = None,
         capabilities: Optional[Dict[str, Any]] = None,
     ):
@@ -594,7 +596,6 @@ class MessageExchange:
             streams=streams,
             source=source,
             target=target,
-            server_uid=server_uid,
             monitors=monitors,
             capabilities=capabilities,
         )

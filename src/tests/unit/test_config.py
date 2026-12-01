@@ -28,6 +28,7 @@ import os
 import pytest
 
 from config import ApplicationConfig, ServerConfig, ClientConfig, ServerInfo
+from model.client import ClientObj
 
 _encoder = msgspec.json.Encoder()
 _decoder = msgspec.json.Decoder()
@@ -177,41 +178,28 @@ class TestServerConfigSSL:
 class TestServerConfigClientManagement:
     """Test ServerConfig client management."""
 
-    def test_add_and_remove_client(self, server_config):
-        """Test adding and removing clients."""
+    def test_add_get_and_remove_by_uid(self, server_config):
         client = server_config.add_client(
-            ip_addresses="192.168.1.100", hostname="test-client", screen_position="top"
+            ClientObj(uid="A", ip_addresses="192.168.1.100", hostname="test-client")
         )
-        assert len(server_config.get_clients()) == 1
+        assert server_config.get_client(uid="A") is client
+        server_config.remove_client(client)
+        assert server_config.get_clients() == []
 
-        result = server_config.remove_client(client=client)
-        assert result is True
-        assert len(server_config.get_clients()) == 0
-
-    def test_get_client_by_ip(self, server_config):
-        """Test getting a client by IP address."""
-        server_config.add_client(
-            ip_addresses="192.168.1.100", hostname="test-client", screen_position="top"
-        )
-
-        client = server_config.get_client(ip_address="192.168.1.100")
-        assert client is not None
-        assert client.ip_address == "192.168.1.100"
-
-    def test_get_client_not_found(self, server_config):
-        """Test getting a non-existent client returns None."""
-        client = server_config.get_client(ip_address="192.168.1.999")
-        assert client is None
-
-    def test_remove_non_existent_client(self, server_config):
-        """Test removing a non-existent client returns False."""
-        result = server_config.remove_client(ip_address="192.168.1.999")
-        assert result is False
+    def test_unknown_uid_is_not_found(self, server_config):
+        assert server_config.get_client(uid="missing") is None
 
 
 # ============================================================================
 # Test ServerConfig - Serialization
 # ============================================================================
+
+
+def test_server_uid_is_no_longer_a_setting():
+    """Old files still carry it: it is read without error and not written back."""
+    info = ServerInfo.from_dict({"uid": "OLD", "host": "10.0.0.9", "port": 55655})
+    assert info.host == "10.0.0.9"
+    assert "uid" not in info.to_dict()
 
 
 class TestServerConfigSerialization:
@@ -247,15 +235,16 @@ class TestServerConfigSerialization:
         assert server_config.is_stream_enabled(12) is False
 
     def test_to_dict_carries_fields_the_daemon_hand_builds(self, server_config):
-        """``pairing_port`` was already missing from the daemon's config dicts.
-
-        Lock both keys in: a field absent there is a field the GUI cannot read
-        back, so it silently overwrites it on the next save.
-        """
+        """A field absent there is a field the GUI cannot read back."""
         data = server_config.to_dict()
 
-        assert "pairing_port" in data
         assert "host" in data
+        assert "pairing_port" not in data  # pairing rides the data port
+
+    def test_an_old_pairing_port_is_ignored(self, server_config):
+        server_config.from_dict({"port": 55655, "pairing_port": 55653})
+        assert server_config.port == 55655
+        assert "pairing_port" not in server_config.to_dict()
 
 
 class TestServerConfigAdvertise:
@@ -539,7 +528,6 @@ class TestServerInfoSerialization:
     def test_server_info_roundtrip(self):
         """Test ServerInfo to_dict and from_dict roundtrip."""
         server_info = ServerInfo(
-            uid="server-123",
             host="10.0.0.1",
             port=8080,
             heartbeat_interval=5,
@@ -549,7 +537,6 @@ class TestServerInfoSerialization:
         data = server_info.to_dict()
         new_info = ServerInfo.from_dict(data)
 
-        assert new_info.uid == "server-123"
         assert new_info.host == "10.0.0.1"
         assert new_info.port == 8080
         assert new_info.heartbeat_interval == 5

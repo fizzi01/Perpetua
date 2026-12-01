@@ -187,7 +187,6 @@ pub enum CommandType {
     GetStreams,
 
     // Client management (server only)
-    AddClient,
     RemoveClient,
     EditClient,
     ListClients,
@@ -208,6 +207,8 @@ pub enum CommandType {
     CheckServerChoiceNeeded,
     GetFoundServers,
     ChooseServer,
+    ListPairedServers,
+    UnpairServer,
     CheckOtpNeeded,
 
     // Service discovery

@@ -27,7 +27,7 @@ import threading
 from typing import Optional, Dict, List, Tuple, Callable, Awaitable
 
 from config import ApplicationConfig, ServerConfig
-from model.client import ClientObj, ClientsManager
+from model.client import ClientObj, ClientsManager, ScreenPosition
 from event.bus import AsyncEventBus
 from event.notification import (
     NotificationEvent,
@@ -71,16 +71,12 @@ from input.mouse import ServerMouseListener, ServerMouseController
 from input.keyboard import ServerKeyboardListener
 from input.clipboard import ClipboardListener, ClipboardController
 
-from utils import BackgroundTasks, UIDGenerator
+from utils import BackgroundTasks
 from utils.metrics import PerformanceMonitor
-from utils.net import (
-    MissingIpError,
-    get_local_ip,
-    invalidate_local_ip_cache,
-    list_local_interfaces_async,
-)
-from utils.crypto import CertificateManager
+from utils.net import list_local_interfaces_async
+from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import CertificateSharing
+from utils.crypto.trust import ROLE_CLIENT, TrustStore
 
 from utils.logging import get_logger
 
@@ -131,14 +127,9 @@ class Server:
 
         self._load_authorized_clients()
 
-        self._cert_manager = CertificateManager(
-            cert_dir=self.app_config.get_certificate_path()
-        )
+        self._identity = DeviceIdentity(self.app_config.get_certificate_path())
+        self._trust = TrustStore(self.app_config.get_certificate_path())
         self._cert_sharing: Optional[CertificateSharing] = None
-        # UIDs already handed out at pairing but not yet in the allowlist (the
-        # client is added at connection-approval time). Guards uniqueness across
-        # concurrent pairings.
-        self._issued_uids: set[str] = set()
 
         # Interface enumeration taken once per start / advertise refresh and
         # shared between the certificate SAN and the mDNS record, so the two
@@ -149,16 +140,15 @@ class Server:
         self._advertised_addresses: List[str] = []
         self._advertise_watch_task: Optional[asyncio.Task] = None
 
-        self.certfile, self.keyfile = None, None
-        if self.config.ssl_enabled:
-            try:
-                self.certfile, self.keyfile = self._setup_certificates()
-            except Exception as e:
-                # Construction must never fail
-                self._logger.error(
-                    "Deferring SSL certificate setup to server start",
-                    error=str(e),
-                )
+        # The identity exists before the first start, so the GUI can show it.
+        try:
+            self._identity.ensure()
+            self.config.uid = self._identity.device_id
+        except OSError as e:
+            # Construction must never fail
+            self._logger.error(
+                "Deferring device identity setup to server start", error=str(e)
+            )
 
         self.event_bus = AsyncEventBus()
 
@@ -262,10 +252,12 @@ class Server:
     def enable_ssl(self) -> bool:
         """Enable SSL on next start. Caller must save config manually."""
         try:
-            self.certfile, self.keyfile = self._setup_certificates()
-        except Exception:
+            self._identity.ensure()
+        except OSError:
             self.config.disable_ssl()
-            self._logger.error("Failed to setup SSL certificates, cannot enable SSL")
+            self._logger.error(
+                "Failed to set up the device identity, cannot enable SSL"
+            )
             return False
 
         self.config.enable_ssl()
@@ -274,204 +266,45 @@ class Server:
 
     def disable_ssl(self) -> None:
         """Disable SSL on next start. Caller must save config manually."""
-        self.certfile = None
-        self.keyfile = None
         self.config.disable_ssl()
         self._logger.info("SSL disabled for server connections")
 
-    def _setup_certificates(self) -> Tuple[str, str]:
+    def _ensure_identity(self) -> bool:
+        """Create the device identity if needed. False when it cannot be stored."""
         try:
-            if not self._cert_manager.certificates_exist():
-                self._logger.warning(
-                    "SSL certificates not found, generating new ones..."
-                )
-                hostname = socket.gethostname()
-                addresses = self.config.get_advertise_addresses(self._iface_snapshot)
-                if not addresses:
-                    # get_advertise_addresses never raises, so this is the only
-                    # path left that can surface MissingIpError - and callers
-                    # (and tests) rely on that exception to distinguish "the
-                    # machine is offline" from "certificates are broken".
-                    addresses = [get_local_ip()]
-
-                if not self._cert_manager.generate_ca():
-                    raise RuntimeError("Failed to generate CA certificate")
-                if not self._cert_manager.generate_server_certificate(
-                    hostname, [*addresses, "localhost", "127.0.0.1"]
-                ):
-                    raise RuntimeError("Failed to generate server SSL certificate")
-
-                certfile, keyfile = self._cert_manager.get_server_credentials()
-                if not certfile or not keyfile:
-                    raise RuntimeError("Failed to generate SSL certificates")
-
-                self._logger.info("SSL certificates generated successfully")
-                return certfile, keyfile
-            else:
-                # Certificates already exist. The leaf cert bakes the machine's
-                # IP into its SAN; if the IP changed (e.g. DHCP rebind, network
-                # switch) the old SAN no longer matches and clients fail TLS
-                # verification with "IP address mismatch". Re-issue ONLY the leaf
-                # (signed by the same, unchanged CA) so already-paired clients
-                # keep trusting us with no re-pairing required.
-                self._reissue_server_cert_if_ip_changed()
-
-                certfile, keyfile = self._cert_manager.get_server_credentials()
-                if not certfile or not keyfile:
-                    raise RuntimeError("SSL certificates found but failed to load")
-
-                self._logger.info("SSL certificates found and loaded")
-                return certfile, keyfile
-        except Exception as e:
-            self._logger.error("Error setting up SSL certificates", error=str(e))
-            raise
-
-    def _reissue_server_cert_if_ip_changed(self) -> None:
-        """Re-issue the server leaf cert when an advertised IP left its SAN.
-
-        Keeps the CA intact (clients stay paired) and unions the advertised
-        addresses with the SANs already present, so a client still dialing the
-        old IP mid-reconnect keeps validating until mDNS retargets it.
-
-        The test is set containment, not "is the default-route IP present": on
-        a multi-homed host that one address is already in the SAN, so a
-        single-value check would never fire and the address the admin actually
-        selected would never be covered.
-        """
-        # Force a fresh lookup: the 30s TTL cache may still hold the pre-change
-        # IP right after a network event.
-        invalidate_local_ip_cache()
-        addresses = self.config.get_advertise_addresses(self._iface_snapshot)
-        if not addresses:
-            try:
-                addresses = [get_local_ip(force_refresh=True)]
-            except MissingIpError as e:
-                # No usable address right now (machine offline). The existing
-                # certificates stay valid for whenever the network comes back —
-                # never discard them over a failed probe.
-                self._logger.warning(
-                    "Skipping certificate SAN check, local IP unavailable",
-                    error=str(e),
-                )
-                return
-
-        san_ips, san_dns = self._cert_manager.get_server_cert_san()
-        missing = [ip for ip in addresses if ip not in san_ips]
-        if not missing:
-            return
-
-        hostname = socket.gethostname()
-        # Preserve existing SAN entries (old IPs + any DNS names) and add the
-        # advertised addresses and localhost, de-duplicated while keeping order.
-        # generate_server_certificate() always re-adds ``hostname`` as a DNS
-        # name, and classifies each remaining entry as an IP or, on failure, a
-        # DNS name (so preserved hostnames stay valid).
-        extra_names: list[str] = []
-        for name in [*san_ips, *san_dns, *addresses, "localhost", "127.0.0.1"]:
-            if name != hostname and name not in extra_names:
-                extra_names.append(name)
-
-        self._logger.warning(
-            "Advertised address not covered by certificate SAN, re-issuing leaf",
-            missing_ips=missing,
-            advertised=addresses,
-            previous_san_ips=san_ips,
-            new_san_names=extra_names,
-        )
-
-        if not self._cert_manager.generate_server_certificate(
-            hostname, extra_names, force=True
-        ):
-            self._logger.error("Failed to re-issue server certificate after IP change")
-
-    def _generate_unique_client_uid(self) -> str:
-        """Mint a client UID not used by any authorized or just-issued client.
-
-        The client never chooses its own UID: the server assigns it here at
-        pairing time so an attacker cannot obtain a certificate bound to another
-        client's identity.
-        """
-        while True:
-            uid = UIDGenerator.generate_uid(self.config.uid or "server")
-            if uid in self._issued_uids:
-                continue
-            if self.clients_manager.get_client(uid=uid) is not None:
-                continue
-            return uid
-
-    def _sign_client_csr_assigning(self, csr_pem: bytes) -> Optional[bytes]:
-        """CSR-signer wired into the pairing flow.
-
-        Ignores the CN requested in the CSR and stamps a fresh, server-assigned
-        UID into the issued certificate. Returns the signed cert PEM, or None.
-        """
-        uid = self._generate_unique_client_uid()
-        cert = self._cert_manager.sign_client_csr(csr_pem, uid=uid)
-        if cert is not None:
-            self._issued_uids.add(uid)
-            self._logger.info("Issued client certificate", assigned_uid=uid)
-        return cert
-
-    async def start_pairing_service(
-        self,
-        host: Optional[str] = None,
-        port: Optional[int] = None,
-    ) -> bool:
-        """Start the always-on pairing/cert-sharing listener.
-
-        While running, clients can send ``REQUEST_PAIRING`` (server
-        auto-generates an OTP shown on the admin GUI) and
-        ``GET_CERTIFICATE`` (download the encrypted CA bundle once an
-        OTP is active). Idempotent.
-        """
-        if not self._cert_manager.certificates_exist():
-            self._logger.warning(
-                "No certificates available, skipping pairing service start"
-            )
+            self._identity.ensure()
+        except OSError as e:
+            self._logger.error("Cannot set up the device identity", error=str(e))
             return False
-
-        if self._cert_sharing and self._cert_sharing.is_sharing_active():
-            # Refresh the callback in case it changed since last start.
-            self._cert_sharing.set_pairing_request_callback(self._on_pairing_requested)
-            return True
-
-        cert_data = self._cert_manager.load_ca_data()
-        if not cert_data:
-            self._logger.error("Failed to load CA certificate data")
-            return False
-
-        bind_host = host if host is not None else "0.0.0.0"
-        # Pairing port precedence: explicit arg, config override, legacy
-        # "port - 2" convention. Centralised so server.py and mDNS agree.
-        bind_port = port if port is not None else self.config.get_pairing_port()
-        self._cert_sharing = CertificateSharing(
-            cert_data=cert_data,
-            host=bind_host,
-            port=bind_port,
-            timeout=30,
-            pairing_request_callback=self._on_pairing_requested,
-            csr_signer=self._sign_client_csr_assigning,
-        )
-
-        ok = await self._cert_sharing.start_service()
-        if not ok:
-            self._logger.error("Failed to start pairing service")
-            self._cert_sharing = None
-            return False
-
-        actual = self._cert_sharing.get_actual_port()
-        if actual is not None and actual != bind_port:
-            self._logger.info(
-                f"Pairing service bound to fallback port {actual} "
-                f"(preferred {bind_port} was occupied)"
-            )
         return True
 
-    def get_pairing_actual_port(self) -> Optional[int]:
-        """Port the pairing listener actually bound to (after fallback), or None."""
+    async def start_pairing_service(self) -> bool:
+        """Serve pairing on the data port, through its pairing channel.
+
+        Clients send ``REQUEST_PAIRING`` (an OTP shows up on the admin GUI)
+        and ``PAIR_DEVICE`` (prove the OTP and exchange device certificates).
+        Needs the connection handler running in TLS mode. Idempotent.
+        """
+        if self.connection_handler is None or not self._ensure_identity():
+            return False
         if self._cert_sharing is None:
-            return None
-        return self._cert_sharing.get_actual_port()
+            self._cert_sharing = CertificateSharing(
+                self._identity,
+                self._trust,
+                pairing_request_callback=self._on_pairing_requested,
+                paired_callback=self._on_device_paired,
+            )
+        self._cert_sharing.start()
+        self.connection_handler.set_pairing_handler(self._cert_sharing.handle)
+        return True
+
+    def get_security_info(self) -> Dict[str, object]:
+        """What the GUI shows in the Security section."""
+        return {
+            **self._identity.describe(),
+            "ssl_enabled": self.config.ssl_enabled,
+            "paired_clients": self._trust.count(ROLE_CLIENT),
+        }
 
     async def _on_pairing_requested(self, info: Dict[str, str]) -> None:
         """Bridge a pairing request from CertificateSharing into notifications.
@@ -503,6 +336,12 @@ class Server:
                 OtpGeneratedEvent(otp=otp, timeout=timeout_val)
             )
 
+    async def _on_device_paired(self, device_id: str, peer_ip: str) -> None:
+        """A client was pinned: the running listener must trust it now."""
+        self._logger.info("Client paired", device_id=device_id, peer_ip=peer_ip)
+        if self.connection_handler is not None:
+            self.connection_handler.reload_trust()
+
     async def _on_client_rejected(
         self,
         peer_ip: str,
@@ -526,165 +365,49 @@ class Server:
             )
         )
 
-    async def share_certificate(
-        self,
-        host: str = "0.0.0.0",
-        port: Optional[int] = None,
-        timeout: int = 30,
-    ) -> Tuple[bool, Optional[str]]:
-        """Start or refresh certificate sharing with an OTP.
-
-        If the always-on pairing service is running, refreshes the OTP
-        in place. Otherwise falls back to the legacy one-shot flow.
-        """
-        if not self._cert_manager.certificates_exist():
-            self._logger.error("No certificates available to share")
+    async def share_certificate(self, timeout: int = 30) -> Tuple[bool, Optional[str]]:
+        """Show an OTP for pairing, reusing the active one if any."""
+        if self._cert_sharing is None or not self._cert_sharing.is_active():
+            self._logger.warning("Pairing needs the server running with TLS")
             return False, None
-
-        bind_port = port if port is not None else self.config.get_pairing_port()
-
-        # Fast path: pairing service already up - just refresh the OTP.
-        if self._cert_sharing and self._cert_sharing.is_sharing_active():
-            otp, remaining = await self._cert_sharing.ensure_active_otp(timeout=timeout)
-            if otp:
-                self._logger.info(
-                    f"Refreshed OTP via pairing service (valid {remaining}s)"
-                )
-                return True, otp
+        otp, remaining = await self._cert_sharing.ensure_active_otp(timeout=timeout)
+        if otp is None:
             return False, None
+        self._logger.info("OTP ready", valid_seconds=remaining)
+        return True, otp
 
-        try:
-            cert_data = self._cert_manager.load_ca_data()
-
-            if not cert_data:
-                self._logger.error("Failed to load CA certificate data")
-                return False, None
-
-            self._cert_sharing = CertificateSharing(
-                cert_data=cert_data,
-                host=host,
-                port=bind_port,
-                timeout=timeout,
-                pairing_request_callback=self._on_pairing_requested,
-                csr_signer=self._sign_client_csr_assigning,
-            )
-
-            success, otp = await self._cert_sharing.start_sharing()
-
-            if success and otp:
-                return True, otp
-            else:
-                self._logger.error("Failed to start certificate sharing")
-                return False, None
-
-        except Exception as e:
-            self._logger.error("Error starting certificate sharing", error=str(e))
-            return False, None
-
-    async def stop_cert_sharing(self):
-        if self._cert_sharing:
-            await self._cert_sharing.stop_sharing()
-            self._logger.info("Certificate sharing stopped")
-
-    def get_sharing_otp(self) -> Optional[str]:
-        if self._cert_sharing:
-            return self._cert_sharing.get_otp()
-        return None
-
-    def is_cert_sharing_active(self) -> bool:
-        return self._cert_sharing is not None and self._cert_sharing.is_sharing_active()
-
-    async def add_client(
-        self,
-        ip_addresses: Optional[list[str] | str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        auto_save: bool = True,
-    ) -> ClientObj:
-        """Add a client to the authorized list.
-
-        ``screen_position`` is optional; ``None`` leaves the client
-        unplaced (admin positions its monitors via the Layout Editor).
-        Legacy values are stored verbatim and feed the synthesis shim
-        in :meth:`ClientObj.get_effective_placements`.
-        """
-        try:
-            client = self.config.add_client(
-                ip_addresses=ip_addresses,
-                hostname=hostname,
-                screen_position=screen_position,
-            )
-
-            if auto_save:
-                await self.save_config()
-
-            placement_hint = (
-                f"at position {screen_position}" if screen_position else "(unplaced)"
-            )
-            self._logger.info(
-                f"Added client {ip_addresses if ip_addresses else hostname} "
-                f"{placement_hint}"
-            )
-            return client
-        except ValueError as ve:
-            self._logger.error("Error adding client", error=str(ve))
-            raise
-
-    async def remove_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-        auto_save: bool = True,
-    ) -> bool:
-        """Remove a client from the authorized list."""
-        client = self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=screen_position,
-        )
-        if client:
-            if self._running and self.connection_handler is not None:
+    async def remove_client(self, uid: str, auto_save: bool = True) -> bool:
+        """Remove a client: its pinned certificate and its configuration."""
+        client = self.config.get_client(uid=uid)
+        if client is None:
+            return False
+        self._trust.remove(uid)
+        if self.connection_handler is not None:
+            self.connection_handler.reload_trust()
+            if self._running:
                 await self.connection_handler.force_disconnect_client(client)
-            self.config.remove_client(client=client)
-            # Drop the per-uid lock so it doesn't grow unbounded across
-            # add/remove cycles. Safe: no other coroutine should hold a
-            # reference to this lock after remove.
-            self._client_locks.pop(client.uid or "", None)
+        self.config.remove_client(client=client)
+        # Drop the per-uid lock so it doesn't grow unbounded across
+        # add/remove cycles. Safe: no other coroutine should hold a
+        # reference to this lock after remove.
+        self._client_locks.pop(uid, None)
 
-            if auto_save:
-                await self.save_config()
+        if auto_save:
+            await self.save_config()
 
-            net_id = uid or ip_address or hostname or screen_position
-            self._logger.info("Removed client", net_id=net_id)
-            return True
-        return False
+        self._logger.info("Removed client", uid=uid)
+        return True
 
     def get_clients(self) -> list[ClientObj]:
         return self.config.get_clients()
 
-    def get_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-    ) -> Optional[ClientObj]:
-        return self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=screen_position,
-        )
+    def get_client(self, uid: str) -> Optional[ClientObj]:
+        return self.config.get_client(uid=uid)
 
     async def set_client_layout(
         self,
+        uid: str,
         placements: list[dict],
-        uid: Optional[str] = None,
-        hostname: Optional[str] = None,
-        ip_address: Optional[str] = None,
         auto_save: bool = True,
     ) -> ClientObj:
         """Replace the multi-monitor placements of one client.
@@ -694,15 +417,9 @@ class Server:
         success, persists and hot-reloads the mouse listener's routing
         cache via CLIENT_LAYOUT_UPDATED.
         """
-        client = self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-        )
+        client = self.config.get_client(uid=uid)
         if not client:
-            raise ValueError(
-                f"Client [uid={uid}, ip={ip_address}, host={hostname}] not found"
-            )
+            raise ValueError(f"Client {uid} not found")
 
         async with self._lock_for(client.uid):
             return await self._set_client_layout_locked(client, placements, auto_save)
@@ -793,15 +510,9 @@ class Server:
                         f"placement must share at least one edge with the server."
                     )
 
-        # Overlap with OTHER clients' placements. Compare on uid (stable identity)
-        # rather than net_id (hostname/ip), which collides between distinct clients
-        # behind the same NAT or sharing a hostname.
+        # Overlap with OTHER clients' placements.
         for other in self.config.get_clients():
-            if client.uid and other.uid and other.uid == client.uid:
-                continue
-            if (
-                not client.uid or not other.uid
-            ) and other.get_net_id() == client.get_net_id():
+            if other is client or (client.uid and other.uid == client.uid):
                 continue
             for op in other.placements:
                 op_norm = {
@@ -1052,54 +763,26 @@ class Server:
 
     async def edit_client(
         self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        old_screen_position: Optional[str] = None,
-        new_screen_position: Optional[str] = None,
-        new_ip_addresses: Optional[list[str] | str] = None,
-        uid: Optional[str] = None,
+        uid: str,
+        new_screen_position: str,
         auto_save: bool = True,
     ) -> ClientObj:
-        """Edit a client's properties."""
-        client = self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=old_screen_position,
-        )
+        """Change the legacy screen position of a client."""
+        client = self.config.get_client(uid=uid)
         if not client:
-            raise ValueError(f"Client [IP {ip_address}, Host {hostname}] not found")
+            raise ValueError(f"Client {uid} not found")
 
         if client.is_connected:
             raise RuntimeError("Cannot edit a connected client's properties")
 
-        if new_screen_position:
-            client.screen_position = new_screen_position
-
-        if new_ip_addresses is not None:
-            if isinstance(new_ip_addresses, str):
-                new_ip_addresses = [new_ip_addresses]
-            client.ip_addresses = new_ip_addresses
-
+        client.screen_position = new_screen_position
         self.clients_manager.update_client(client)
 
         if auto_save:
             await self.save_config()
 
-        net_id = ip_address or hostname
-        self._logger.info(
-            f"Edited client {net_id}: screen_position={new_screen_position}"
-        )
+        self._logger.info("Edited client", uid=uid, screen_position=new_screen_position)
         return client
-
-    def is_client_alive(
-        self, ip_address: Optional[str] = None, hostname: Optional[str] = None
-    ) -> bool:
-        if not ip_address and not hostname:
-            raise ValueError("Either ip_address or hostname must be provided")
-
-        client = self.config.get_client(ip_address=ip_address, hostname=hostname)
-        return client.is_connected if client else False
 
     async def clear_clients(self, auto_save: bool = True) -> None:
         """Remove all clients from authorized list."""
@@ -1206,24 +889,24 @@ class Server:
     ) -> Optional[ClientObj]:
         """Ask the admin (via GUI) whether to accept an unknown client.
 
-        Blocks on a Future resolved by approve/deny_pending_client.
-        Returns the added ClientObj on approve, None on deny / timeout.
+        Pending requests are keyed by device id. Blocks on a Future resolved
+        by approve/deny_pending_client. Returns the added ClientObj on
+        approve, None on deny / timeout.
         """
-        request_id = f"{peer_ip}-{int(asyncio.get_running_loop().time() * 1000)}"
+        request_id = f"{uid}-{int(asyncio.get_running_loop().time() * 1000)}"
 
         async with self._pending_approvals_lock:
-            existing = self._pending_approvals.get(peer_ip)
+            existing = self._pending_approvals.get(uid)
             if existing is not None and not existing.done():
-                # Second handshake from same IP while admin is deciding:
-                # piggy-back on the same Future to avoid stacking prompts.
-                self._logger.info(
-                    f"Reusing pending approval for {peer_ip} (hostname={hostname})"
-                )
+                # Second handshake from the same device while the admin is
+                # deciding: piggy-back on the same Future.
+                self._logger.info("Reusing pending approval", uid=uid)
                 fut = existing
             else:
                 fut = asyncio.get_running_loop().create_future()
-                self._pending_approvals[peer_ip] = fut
-                self._pending_approval_meta[peer_ip] = {
+                self._pending_approvals[uid] = fut
+                self._pending_approval_meta[uid] = {
+                    "peer_ip": peer_ip,
                     "hostname": hostname,
                     "uid": uid,
                     "request_id": request_id,
@@ -1246,35 +929,34 @@ class Server:
             )
             return result
         except asyncio.TimeoutError:
-            self._logger.warning(
-                f"Approval request for {peer_ip} timed out - denying by default"
-            )
-            await self._resolve_pending_approval(peer_ip, None, reason="timeout")
+            self._logger.warning("Approval request timed out, denying", uid=uid)
+            await self._resolve_pending_approval(uid, None, reason="timeout")
             return None
         finally:
             # If the waiter was cancelled mid-flight the resolver may
             # never run; unconditional pop here closes the leak path.
             async with self._pending_approvals_lock:
-                self._pending_approvals.pop(peer_ip, None)
-                self._pending_approval_meta.pop(peer_ip, None)
+                self._pending_approvals.pop(uid, None)
+                self._pending_approval_meta.pop(uid, None)
 
     async def _resolve_pending_approval(
         self,
-        peer_ip: str,
+        uid: str,
         client: Optional[ClientObj],
         screen_position: str = "",
         reason: str = "",
     ) -> bool:
         """Resolve a pending approval Future. Returns True if one existed."""
         async with self._pending_approvals_lock:
-            fut = self._pending_approvals.pop(peer_ip, None)
-            meta = self._pending_approval_meta.pop(peer_ip, None) or {}
+            fut = self._pending_approvals.pop(uid, None)
+            meta = self._pending_approval_meta.pop(uid, None) or {}
         if fut is None or fut.done():
             return False
         fut.set_result(client)
         await self._send_notification(
             ClientApprovalResolvedEvent(
-                peer_ip=peer_ip,
+                peer_ip=meta.get("peer_ip", ""),
+                uid=uid,
                 approved=client is not None,
                 request_id=meta.get("request_id", ""),
                 screen_position=screen_position,
@@ -1284,9 +966,9 @@ class Server:
         return True
 
     async def approve_pending_client(
-        self, peer_ip: str, screen_position: Optional[str] = None
+        self, uid: str, screen_position: Optional[str] = None
     ) -> bool:
-        """Approve an unknown client awaiting admin OK.
+        """Approve a device awaiting admin OK.
 
         Adds the client to the allowlist before unblocking the
         handshake. ``screen_position`` is optional legacy metadata;
@@ -1294,48 +976,44 @@ class Server:
         Editor.
         """
         async with self._pending_approvals_lock:
-            meta = self._pending_approval_meta.get(peer_ip)
-            fut = self._pending_approvals.get(peer_ip)
+            meta = self._pending_approval_meta.get(uid) or {}
+            fut = self._pending_approvals.get(uid)
         if fut is None or fut.done():
-            self._logger.warning(
-                f"No pending approval for {peer_ip} (or already resolved)"
-            )
+            self._logger.warning("No pending approval (or already resolved)", uid=uid)
             return False
 
-        hostname = (meta or {}).get("hostname") or None
         try:
-            client = await self.add_client(
-                ip_addresses=peer_ip,
-                hostname=hostname,
-                screen_position=screen_position,
-                auto_save=True,
+            # The record is created with the device id: it is the only key.
+            client = ClientObj(
+                uid=uid,
+                ip_addresses=meta.get("peer_ip") or None,
+                hostname=meta.get("hostname"),
+                screen_position=screen_position or ScreenPosition.CENTER,
             )
+            self.config.add_client(client=client)
+            await self.save_config()
         except Exception as e:
-            self._logger.error(
-                "Failed to add approved client", peer_ip=peer_ip, error=str(e)
-            )
-            await self._resolve_pending_approval(
-                peer_ip, None, reason=f"add_failed: {e}"
-            )
+            self._logger.error("Failed to add approved client", uid=uid, error=str(e))
+            await self._resolve_pending_approval(uid, None, reason=f"add_failed: {e}")
             return False
 
         await self._resolve_pending_approval(
-            peer_ip,
+            uid,
             client,
             screen_position=screen_position or "",
             reason="approved",
         )
         return True
 
-    async def deny_pending_client(self, peer_ip: str, reason: str = "denied") -> bool:
-        """Deny an unknown client awaiting approval."""
-        return await self._resolve_pending_approval(peer_ip, None, reason=reason)
+    async def deny_pending_client(self, uid: str, reason: str = "denied") -> bool:
+        """Deny a device awaiting approval."""
+        return await self._resolve_pending_approval(uid, None, reason=reason)
 
     def get_pending_approvals(self) -> list[Dict[str, str]]:
         """Snapshot of currently pending approvals (for status queries)."""
         return [
-            {"peer_ip": ip, **(self._pending_approval_meta.get(ip, {}))}
-            for ip, fut in self._pending_approvals.items()
+            dict(self._pending_approval_meta.get(uid, {}))
+            for uid, fut in self._pending_approvals.items()
             if not fut.done()
         ]
 
@@ -1417,29 +1095,16 @@ class Server:
                 host=self.config.host,
             )
 
-        # Certificate setup deferred from __init__. Retry now that the user explicitly asked
-        # for a start, and report the reason if it still fails.
-        if self.config.ssl_enabled and not self.certfile:
-            try:
-                self.certfile, self.keyfile = self._setup_certificates()
-            except MissingIpError as e:
-                error_msg = (
-                    "Cannot issue TLS certificates: no local network address "
-                    "available. Connect to a network and try again."
-                )
-                self._logger.error(error_msg, error=str(e))
-                raise ServerStartError(error_msg, reason="no_local_ip") from e
-            except Exception as e:
-                error_msg = f"Cannot set up TLS certificates: {e}"
-                self._logger.error(error_msg)
-                raise ServerStartError(error_msg, reason="ssl_setup_failed") from e
-        elif self.config.ssl_enabled:
-            # Certificates were loaded back in __init__, i.e. at SERVICE_CHOICE
-            # time. The address set can have changed since (a cable plugged in
-            # between choosing the service and pressing Start), and the guard
-            # above would skip the SAN check entirely - leaving us about to
-            # advertise an address the leaf does not cover.
-            self._reissue_server_cert_if_ip_changed()
+        try:
+            self._identity.ensure()
+        except OSError as e:
+            error_msg = f"Cannot set up the device identity: {e}"
+            self._logger.error(error_msg)
+            raise ServerStartError(error_msg, reason="ssl_setup_failed") from e
+        # The server uid is its device id: what clients pin and find on mDNS.
+        if self.config.uid != self._identity.device_id:
+            self.config.uid = self._identity.device_id
+            await self.save_config()
 
         try:
             await self._initialize_streams()
@@ -1456,17 +1121,11 @@ class Server:
             port=self.config.port,
             heartbeat_interval=self.config.heartbeat_interval,
             allowlist=self.clients_manager,
-            certfile=self.certfile,
-            keyfile=self.keyfile,
-            ca_certfile=(
-                self._cert_manager.get_ca_cert_path()
-                if self.config.ssl_enabled
-                else None
-            ),
+            identity=self._identity,
+            trust=self._trust,
             ssl_enabled=self.config.ssl_enabled,
             approval_callback=self._request_client_approval,
             rejected_callback=self._on_client_rejected,
-            server_uid=self.config.uid,
         )
 
         try:
@@ -1481,28 +1140,17 @@ class Server:
             await self.stop(True)
             return False
 
-        # Pairing listener comes up BEFORE mDNS so the service record
-        # advertises the port we actually bound (may have fallen back
-        # to an adjacent port). Failure is non-fatal.
-        if self.config.ssl_enabled:
-            try:
-                await self.start_pairing_service(host=self.config.host)
-            except Exception as e:
-                self._logger.warning("Pairing service did not start", error=str(e))
+        # Pairing rides the data port, on its own channel. Non-fatal.
+        if self.config.ssl_enabled and not await self.start_pairing_service():
+            self._logger.warning("Pairing is not available")
 
-        # Advertise the actually-bound pairing port over mDNS so clients
-        # don't rely on the legacy ``port - 2`` convention.
-        actual_pairing = self.get_pairing_actual_port()
-        advertised_pairing = (
-            actual_pairing if actual_pairing else self.config.get_pairing_port()
-        )
         # One enumeration, reused for the SAN check above and the record
         # below, so the certificate and the advertisement can never disagree.
         addresses = self._advertised_addresses or self.config.get_advertise_addresses(
             self._iface_snapshot
         )
         self._advertised_addresses = addresses
-        extra_props = {"pairing_port": str(advertised_pairing)}
+        extra_props = {}
         if addresses:
             # Full candidate list for clients that know to look: a client that
             # cannot reach the A record can fall back without the admin having
@@ -1522,13 +1170,6 @@ class Server:
                 name="mdns_register_service",
             )
             await service_task
-            if self.config.uid is None:
-                self.config.uid = self._mdns_service.get_uid()
-                await self.save_config()
-            # Backfill the handshake-ack UID: first-run servers build
-            # the connection handler before mDNS assigns one.
-            if self.connection_handler is not None:
-                self.connection_handler.set_server_uid(self.config.uid)
         except RuntimeError as re:
             self._logger.warning("Failed to start mDNS service", error=str(re))
             # TODO: Should we stop on fail? mDNS is not critical
@@ -1618,12 +1259,7 @@ class Server:
                 self._logger.warning("Advertise refresh failed", error=str(e))
 
     async def refresh_advertisement(self, force: bool = False) -> None:
-        """Re-resolve the advertised addresses; re-issue the SAN, then re-announce.
-
-        Ordering is load-bearing: the certificate must cover an address
-        *before* any client is pointed at it, or every already-paired client
-        that retargets fails the handshake on an IP the leaf does not carry.
-        """
+        """Re-resolve the advertised addresses and re-announce them."""
         interfaces = await list_local_interfaces_async(include_unusable=True)
         addresses = self.config.get_advertise_addresses(interfaces)
         if not addresses:
@@ -1633,24 +1269,8 @@ class Server:
             return
 
         self._iface_snapshot = interfaces
-        loop = asyncio.get_running_loop()
 
-        if self.config.ssl_enabled:
-            # Synchronous and does RSA keygen when it actually re-issues.
-            await loop.run_in_executor(None, self._reissue_server_cert_if_ip_changed)
-            if self.connection_handler is not None:
-                # The listener caches its SSLContext on file paths, which do
-                # not change when the leaf is rewritten in place: without this
-                # the re-issued certificate would not reach the wire until the
-                # server was restarted.
-                self.connection_handler.invalidate_ssl_context()
-
-        actual_pairing = self.get_pairing_actual_port()
-        advertised_pairing = (
-            actual_pairing if actual_pairing else self.config.get_pairing_port()
-        )
         extra_props = {
-            "pairing_port": str(advertised_pairing),
             "addresses": ",".join(addresses[: self.MAX_TXT_ADDRESSES]),
         }
 
@@ -1703,10 +1323,7 @@ class Server:
             await self.connection_handler.stop()
 
         if self._cert_sharing:
-            try:
-                await self._cert_sharing.stop_sharing()
-            except Exception as e:
-                self._logger.warning("Error stopping pairing service", error=str(e))
+            await self._cert_sharing.stop()
             self._cert_sharing = None
 
         for component_name, component in list(self._components.items()):
