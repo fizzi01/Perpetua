@@ -364,6 +364,12 @@ export function ClientTab({onStatusChange, state}: ClientTabProps) {
                     addNotification('error', 'Remote control not allowed', `${res.error}. Connect again to be asked again.`, 10000);
                     return;
                 }
+                if (res.reason === 'pairing_failed') {
+                    // The client keeps running and asks for the OTP again.
+                    resetOtpSubmissionSuppression();
+                    addNotification('error', 'Pairing failed', `${res.error}. Check the OTP shown on the server: you will be asked again.`, 8000);
+                    return;
+                }
                 addNotification('error', 'Connection Error', res.error || 'An unknown error occurred during connection');
             });
 

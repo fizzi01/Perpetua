@@ -75,6 +75,9 @@ class ConnectionHandler(BaseConnectionHandler):
     # Consecutive identity failures before giving up: a spoofed mDNS record or
     # a stale address can point us to an unpaired device for a while.
     MAX_IDENTITY_FAILURES = 5
+    # Consecutive closes right after TLS before reporting that the server no
+    # longer pins this device. One close can still be a transient server error.
+    MAX_REJECTIONS = 2
 
     def __init__(
         self,
@@ -84,6 +87,7 @@ class ConnectionHandler(BaseConnectionHandler):
         connecting_callback: Optional[Callable[["ClientObj"], Any]] = None,
         stale_cert_callback: Optional[Callable[[], Any]] = None,
         rejected_callback: Optional[Callable[["ClientObj"], Any]] = None,
+        unpaired_callback: Optional[Callable[["ClientObj"], Any]] = None,
         server_changed_callback: Optional[Callable[[str], Any]] = None,
         host: str = "127.0.0.1",
         port: int = 5001,
@@ -131,6 +135,11 @@ class ConnectionHandler(BaseConnectionHandler):
         # how it rejects a client certificate it has not pinned.
         self.rejected_callback = rejected_callback
         self._rejection_reported = False
+        # The close repeated MAX_REJECTIONS times: the server has forgotten
+        # this device. Called again after every further streak, the loop keeps
+        # retrying meanwhile.
+        self.unpaired_callback = unpaired_callback
+        self._rejections = 0
         # Another paired server answered: called with its device id, taken
         # from its certificate.
         self.server_changed_callback = server_changed_callback
@@ -576,8 +585,9 @@ class ConnectionHandler(BaseConnectionHandler):
             )
 
             if handshake_req is None:
-                # Not paired, or a duplicate session the server drops: the
-                # client cannot tell them apart, so it reports once and retries.
+                # The server sends its request first on every session it
+                # accepts, a duplicate one included: a close before it means
+                # the TLS layer refused our certificate.
                 self._logger.warning(
                     "Server closed the connection after TLS, "
                     "this device may not be paired with it",
@@ -591,7 +601,19 @@ class ConnectionHandler(BaseConnectionHandler):
                         )
                     except CallbackError as e:
                         self._logger.error("Error in rejected callback", error=str(e))
+                self._rejections += 1
+                if self._rejections >= self.MAX_REJECTIONS:
+                    self._rejections = 0
+                    try:
+                        await self._invoke_callback(
+                            callback=self.unpaired_callback, client=self._client_obj
+                        )
+                    except CallbackError as e:
+                        self._logger.error("Error in unpaired callback", error=str(e))
                 return False
+
+            # The server accepted our certificate.
+            self._rejections = 0
 
             if handshake_req.message_type != MessageType.EXCHANGE:
                 self._logger.log("Invalid handshake request", Logger.ERROR)

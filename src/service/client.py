@@ -198,6 +198,10 @@ class Client:
         # If ssl is enabled but no cert, we will wait for it in connection, so we need to set the otp future
         self._otp_needed: asyncio.Future[bool] = asyncio.Future()
         self._otp_received: asyncio.Future[str] = asyncio.Future()
+        # Set while pairing again with a server that no longer pins us: our
+        # own pin of it says nothing about that.
+        self._force_pairing = False
+        self._repair_task: Optional[asyncio.Task] = None
 
         self._need_server_choice: asyncio.Future[bool] = asyncio.Future()
         self._server: asyncio.Future[Service] = (
@@ -1050,6 +1054,8 @@ class Client:
         """
         if not self.config.ssl_enabled:
             return False
+        if self._force_pairing:
+            return True
         if self._target_id is None:
             return not self._trust.device_ids()
         return not self._trust.contains(self._target_id)
@@ -1279,6 +1285,7 @@ class Client:
                         connecting_callback=self._on_connecting,
                         stale_cert_callback=self._on_stale_certificate,
                         rejected_callback=self._on_rejected_by_server,
+                        unpaired_callback=self._on_unpaired_by_server,
                         server_changed_callback=self._on_server_changed,
                         host=self._target[0],
                         port=self._target[1],
@@ -1897,6 +1904,55 @@ class Client:
                 host=self._target[0] if self._target else "",
             )
         )
+
+    async def _on_unpaired_by_server(self, client) -> None:
+        """The server keeps refusing our certificate: it has forgotten us.
+
+        Pair again with an OTP. Nothing is removed from the trust store: the
+        server identity is not in question, only our pin on its side. The
+        connection loop keeps retrying and gets in once the pairing is done.
+        """
+        if self._repair_task is not None and not self._repair_task.done():
+            return
+        self._logger.warning(
+            "The server does not pin this device anymore, pairing again",
+            server_uid=self._target_id or "",
+        )
+        # A finished pairing check leaves _otp_needed done, and set_result()
+        # on a done future raises: start from fresh ones, as stop() does.
+        async with self._state_lock:
+            for fut in (self._otp_needed, self._otp_received):
+                if not fut.done():
+                    fut.cancel()
+            self._otp_needed = asyncio.Future()
+            self._otp_received = asyncio.Future()
+            self._force_pairing = True
+        self._repair_task = self._bg_tasks.spawn(self._pair_again(), name="pair_again")
+
+    async def _pair_again(self) -> None:
+        """Run the pairing while the client keeps running."""
+        try:
+            await self._handle_certificate_check()
+            if self.connection_handler is not None:
+                self.connection_handler.invalidate_ssl_context()
+            self._logger.info("Paired again with the server")
+        except asyncio.CancelledError:
+            # stop() cancels the OTP futures; only a cancel of this task
+            # itself must go on.
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+        except Exception as e:
+            self._logger.error("Pairing again failed", error=str(e))
+            await self._send_notification(
+                ServiceErrorEvent(
+                    service_name="client",
+                    error=str(e),
+                    reason="pairing_failed",
+                )
+            )
+        finally:
+            self._force_pairing = False
 
     async def _on_stale_certificate(self) -> None:
         """The server kept presenting a certificate of no paired device.
