@@ -27,6 +27,7 @@ import time
 import threading
 
 from os import path
+from pathlib import PurePath
 import signal
 import socket
 import sys
@@ -221,6 +222,17 @@ class CommandHandler:
         cls._handlers.clear()
 
 
+def _wire_hook(obj: Any) -> Any:
+    """Cleanup for the GUI wire: a path travels as a string.
+
+    Inside the daemon paths stay Path objects. Any other unknown type is
+    still refused, so a wrong payload is not hidden.
+    """
+    if isinstance(obj, PurePath):
+        return str(obj)
+    raise TypeError(f"Encoding objects of type {type(obj).__name__} is unsupported")
+
+
 class Daemon:
     """Command-socket daemon controlling the Client/Server services.
 
@@ -261,7 +273,7 @@ class Daemon:
     # so a hung shutdown surfaces in diagnostics instead of being masked.
     FORCE_EXIT_ENV_VAR = "PERPETUA_DAEMON_FORCE_EXIT"
 
-    _encoder = msgspec.json.Encoder()
+    _encoder = msgspec.json.Encoder(enc_hook=_wire_hook)
     _decoder = msgspec.json.Decoder()
 
     def __init__(
@@ -1234,13 +1246,25 @@ class Daemon:
             raise
 
     async def _send_to_client(self, event: NotificationEvent) -> bool:
+        # Encode first: a payload that cannot be encoded is a bug in one
+        # message, not a broken connection, so the GUI channel stays up.
+        try:
+            frame = self.prepare_msg_bytes(event)
+        except (TypeError, ValueError, msgspec.EncodeError) as e:
+            self._logger.error(
+                "Cannot encode notification, dropped",
+                event_type=str(getattr(event, "event_type", type(event).__name__)),
+                error=str(e),
+            )
+            return False
+
         async with self._client_connection_lock:
             if self._connected_client_writer is None:
                 self._logger.warning("No client connected, cannot send notification")
                 return False
 
             try:
-                self._connected_client_writer.write(self.prepare_msg_bytes(event))
+                self._connected_client_writer.write(frame)
                 await self._connected_client_writer.drain()
                 return True
             except Exception as e:
