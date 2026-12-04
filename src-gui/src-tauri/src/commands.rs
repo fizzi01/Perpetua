@@ -172,9 +172,9 @@ pub async fn set_layout(
             e
         )
     })?;
-    s.send(command).await.map_err(|e| {
-        format!("Failed to send {} command ({})", CommandType::SetLayout, e)
-    })?;
+    s.send(command)
+        .await
+        .map_err(|e| format!("Failed to send {} command ({})", CommandType::SetLayout, e))?;
     Ok(())
 }
 
@@ -651,25 +651,14 @@ pub async fn get_log_file_path_cmd() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn switch_tray_icon(_app: tauri::AppHandle, _active: bool) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        const ACTIVE_ICON: &[u8] = include_bytes!("../icons/macos/32x32.png");
-        const IDLE_ICON: &[u8] = include_bytes!("../icons/macos/32x32_idle.png");
-        let icon_data = if _active { ACTIVE_ICON } else { IDLE_ICON };
-        if let Some(tray) = _app.tray_by_id("main") {
-            let icon_data = tauri::image::Image::from_bytes(icon_data)
-                .unwrap_or_else(|e| panic!("Failed to load icon from bytes: {}", e));
-            if let Err(e) = tray.set_icon(Some(icon_data)) {
-                eprintln!("Failed to set tray icon: {}", e);
-            }
-            if let Err(e) = tray.set_icon_as_template(true) {
-                eprintln!("Failed to set tray icon as template: {}", e);
-            }
-        } else {
-            eprintln!("Tray with ID 'main' not found");
-        }
-    }
+pub async fn switch_tray_icon(app: tauri::AppHandle, active: bool) -> Result<(), String> {
+    use tauri::Manager;
+    // Only the active half changes: the layout alert dot stays.
+    app.state::<std::sync::Mutex<crate::tray_badge::TrayVisual>>()
+        .lock()
+        .unwrap()
+        .active = active;
+    crate::tray_badge::apply_tray_icon(&app);
     Ok(())
 }
 
