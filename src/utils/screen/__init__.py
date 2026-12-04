@@ -19,13 +19,18 @@ from utils import backend_module
 from typing import TYPE_CHECKING
 
 from ._layout_check import (
+    ClientLayoutInput,
     IssueKind,
     IssueState,
+    LayoutAlert,
+    LayoutIssue,
+    LayoutResolution,
     Obstacle,
     Violation,
     describe_issue,
     find_violations,
     inactive_reason,
+    resolve_layout,
 )
 from ._monitor import (
     Edge,
@@ -64,4 +69,9 @@ __all__ = [
     "describe_issue",
     "find_violations",
     "inactive_reason",
+    "ClientLayoutInput",
+    "LayoutAlert",
+    "LayoutIssue",
+    "LayoutResolution",
+    "resolve_layout",
 ]
