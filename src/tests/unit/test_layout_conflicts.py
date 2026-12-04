@@ -124,7 +124,6 @@ def test_grow_over_neighbour_keeps_previous(monkeypatch):
     assert res.alert(None) == "error"
 
 
-@pytest.mark.xfail(strict=True, reason="F1b: resize keeps the touching span")
 def test_resize_keeps_touching_length():
     p = resize_placement(_p(1920, -500, 1920, 1080), 1920, 400, [A])
     assert p.workspace_y == 0  # touched 580 px before, all 400 px now

@@ -27,6 +27,7 @@ from model.geometry import (
     Edge,
     bounding_box,
     shared_edges,
+    stretch,
     touching_sides,
 )
 from model.monitor import MonitorInfo
@@ -429,15 +430,33 @@ def resize_placement(
     height: int,
     server_monitors: Iterable[MonitorInfo],
 ) -> Placement:
-    """``placement`` at a new size, keeping the side that touches the server.
+    """``placement`` at a new size, touching each server monitor as much as before.
 
     A placement left of (or above) a server monitor keeps its right (bottom)
-    edge, so it neither overlaps the server when it grows nor detaches when it
-    shrinks. Otherwise the top-left corner stays put.
+    edge, so it does not overlap the server when it grows. Then it slides
+    along each edge it touched so the touching length is kept, capped at the
+    new size: a shrink must not detach it. Monitors it did not touch before
+    are not hooked.
     """
+    server_monitors = list(server_monitors)
     sides = {e for s in server_monitors for e in touching_sides(placement, s)}
     x = placement.max_x - width if Edge.RIGHT in sides else placement.min_x
     y = placement.max_y - height if Edge.BOTTOM in sides else placement.min_y
+    for s in server_monitors:
+        moved = replace(
+            placement, workspace_x=x, workspace_y=y, width=width, height=height
+        )
+        touching = touching_sides(moved, s)
+        if not touching:
+            continue
+        start, end = stretch(placement, s, touching[0])
+        if end <= start:
+            continue  # it did not touch this monitor before: no new hook
+        need = min(height if touching[0].vertical else width, end - start)
+        if touching[0].vertical:
+            y = min(max(y, s.min_y - height + need), s.max_y - need)
+        else:
+            x = min(max(x, s.min_x - width + need), s.max_x - need)
     return replace(
         placement,
         workspace_x=int(x),
