@@ -53,6 +53,17 @@ export function denyClient(client_uid: string): Promise<void> {
     return invoke(getType(CommandType, CommandType.DenyClient), {clientUid: client_uid});
 }
 
+// Snake-case keys match the daemon's expected dict shape.
+function toWirePlacement(p: MonitorPlacement) {
+    return {
+        client_monitor_id: p.client_monitor_id,
+        workspace_x: p.workspace_x,
+        workspace_y: p.workspace_y,
+        width: p.width,
+        height: p.height,
+    };
+}
+
 /** Persist a client's workspace placements. */
 export function setClientLayout(
     clientUid: string,
@@ -60,15 +71,17 @@ export function setClientLayout(
 ): Promise<void> {
     return invoke(getType(CommandType, CommandType.SetClientLayout), {
         clientUid,
-        // Snake-case keys match the daemon's expected dict shape.
-        placements: placements.map((p) => ({
-            client_monitor_id: p.client_monitor_id,
-            workspace_x: p.workspace_x,
-            workspace_y: p.workspace_y,
-            width: p.width,
-            height: p.height,
-        })),
+        placements: placements.map(toWirePlacement),
     });
+}
+
+/** Persist the placements of several clients at once (client uid -> placements). */
+export function setLayout(layout: Record<string, MonitorPlacement[]>): Promise<void> {
+    const wire: Record<string, ReturnType<typeof toWirePlacement>[]> = {};
+    for (const [uid, placements] of Object.entries(layout)) {
+        wire[uid] = placements.map(toWirePlacement);
+    }
+    return invoke(getType(CommandType, CommandType.SetLayout), {layout: wire});
 }
 
 /** Tell the daemon the admin saw the automatic layout changes of `resolutionId`. */

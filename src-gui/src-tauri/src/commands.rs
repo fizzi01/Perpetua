@@ -154,6 +154,30 @@ pub async fn set_client_layout(
     Ok(())
 }
 
+/// Replace the layout of several clients at once (client uid -> placements).
+#[tauri::command]
+pub async fn set_layout(
+    layout: serde_json::Value,
+    s: tauri::State<'_, AtomicAsyncWriter>,
+) -> Result<(), String> {
+    if !layout.is_object() {
+        return Err("layout must map client uids to placements".to_string());
+    }
+    let payload = serde_json::json!({ "layout": layout });
+    let command = CommandEvent::build(CommandType::SetLayout, &payload.to_string());
+    let command = EventParser::serialize(&command).map_err(|e| {
+        format!(
+            "Failed to serialize {} command: {}",
+            CommandType::SetLayout,
+            e
+        )
+    })?;
+    s.send(command).await.map_err(|e| {
+        format!("Failed to send {} command ({})", CommandType::SetLayout, e)
+    })?;
+    Ok(())
+}
+
 /// The admin saw the automatic layout changes of `resolution_id`.
 #[tauri::command]
 pub async fn ack_layout_update(

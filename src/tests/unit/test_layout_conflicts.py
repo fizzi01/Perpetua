@@ -14,7 +14,7 @@
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
-"""Layout constraints after topology changes. xfail markers name the phase that fixes them."""
+"""Layout constraints after topology changes, on save and in the layout in force."""
 
 import asyncio
 from collections import deque
@@ -250,7 +250,7 @@ def test_the_watch_loop_resolves_the_new_server_monitors(monkeypatch):
 def test_a_save_publishes_the_layout_in_force(monkeypatch):
     c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
     s = _server(monkeypatch, [A], [c])
-    asyncio.run(s._set_client_layout_locked(c, [_p(1920, 0, 1920, 1080)], True))
+    asyncio.run(s.set_client_layout(c.uid, [_p(1920, 0, 1920, 1080)], True))
     assert s._layout_resolution.effective["c1"] == [_p(1920, 0, 1920, 1080)]
     event = _layout_events(s, "c1")[-1]
     assert event.edge_bindings == s._bindings_for(c, [A])[0]
@@ -304,9 +304,6 @@ def test_the_ack_drops_the_update_dot_for_the_id_shown(monkeypatch):
     assert sent[0].data == status
 
 
-@pytest.mark.xfail(
-    strict=True, reason="F6: clients saved together are validated as one picture"
-)
 def test_two_clients_can_swap_places(monkeypatch):
     # P6
     a = _client("c1", [MonitorInfo(0, 0, 0, 1920, 540)], [_p(1920, 0, 1920, 540)])
@@ -325,14 +322,84 @@ def test_two_clients_can_swap_places(monkeypatch):
     assert s.save_config.await_count == 1
 
 
+def test_a_rejected_client_leaves_the_whole_batch_unsaved(monkeypatch):
+    a = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080)])
+    b = _client("c2", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    s = _server(monkeypatch, [A], [a, b])
+    with pytest.raises(ValueError, match="not adjacent"):
+        asyncio.run(
+            s.set_layout(
+                {
+                    "c1": [_p(-1920, 0, 1920, 1080).to_dict()],
+                    "c2": [_p(99999, 0, 1920, 1080).to_dict()],
+                }
+            )
+        )
+    assert a.placements == [_p(1920, 0, 1920, 1080)]
+    assert b.placements == []
+    assert s.save_config.await_count == 0
+    s.event_bus.dispatch.assert_not_awaited()
+
+
+def test_clients_of_a_batch_may_not_overlap_each_other(monkeypatch):
+    a = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    b = _client("c2", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    s = _server(monkeypatch, [A], [a, b])
+    with pytest.raises(ValueError, match="overlaps client"):
+        asyncio.run(
+            s.set_layout(
+                {
+                    "c1": [_p(1920, 0, 1920, 1080).to_dict()],
+                    "c2": [_p(1920, 0, 1920, 1080).to_dict()],
+                }
+            )
+        )
+    assert a.placements == [] and b.placements == []
+
+
+def test_a_ghost_moved_into_place_by_the_batch_is_an_obstacle(monkeypatch):
+    # c2's placement is detached in force; the batch moves it next to the server.
+    a = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    b = _client("c2", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(5000, 0, 1920, 1080)])
+    s = _server(monkeypatch, [A], [a, b])
+    asyncio.run(s._resolve_and_publish_layout("start", server_monitors=[A]))
+    assert s._layout_resolution.inactive["c2"] == {0}
+    with pytest.raises(ValueError, match="overlaps client c2"):
+        asyncio.run(
+            s.set_layout(
+                {
+                    "c1": [_p(1920, 0, 1920, 1080).to_dict()],
+                    "c2": [_p(1920, 0, 1920, 1080).to_dict()],
+                }
+            )
+        )
+
+
+def test_a_batch_publishes_every_client_it_saved(monkeypatch):
+    a = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    b = _client("c2", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    a.is_connected = b.is_connected = False
+    s = _server(monkeypatch, [A], [a, b])
+    asyncio.run(
+        s.set_layout(
+            {
+                "c1": [_p(1920, 0, 1920, 1080).to_dict()],
+                "c2": [_p(-1920, 0, 1920, 1080).to_dict()],
+            }
+        )
+    )
+    assert _layout_events(s, "c1") and _layout_events(s, "c2")
+    assert s.save_config.await_count == 1
+
+
 def test_save_rejects_a_monitor_placed_twice(monkeypatch):
     # P11
     c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
     s = _server(monkeypatch, [A], [c])
     with pytest.raises(ValueError, match="placed twice"):
         asyncio.run(
-            s._set_client_layout_locked(
-                c, [_p(1920, 0, 960, 540, 0), _p(1920, 540, 960, 540, 0)], True
+            s.set_client_layout(
+                c.uid, [_p(1920, 0, 960, 540, 0), _p(1920, 540, 960, 540, 0)], True
             )
         )
 
@@ -341,7 +408,7 @@ def test_save_fits_the_monitor_size(monkeypatch):
     # P11
     c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
     s = _server(monkeypatch, [A], [c])
-    asyncio.run(s._set_client_layout_locked(c, [_p(1920, 0, 100, 100, 0)], True))
+    asyncio.run(s.set_client_layout(c.uid, [_p(1920, 0, 100, 100, 0)], True))
     assert c.placements == [_p(1920, 0, 1920, 1080, 0)]
 
 
@@ -350,9 +417,7 @@ def test_save_needs_the_server_monitors(monkeypatch):
     c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
     s = _server(monkeypatch, [], [c])
     with pytest.raises(ValueError, match="Server monitors unknown"):
-        asyncio.run(
-            s._set_client_layout_locked(c, [_p(99999, 99999, 100, 100, 0)], True)
-        )
+        asyncio.run(s.set_client_layout(c.uid, [_p(99999, 99999, 100, 100, 0)], True))
 
 
 def test_save_keeps_a_ghost_of_a_missing_client_monitor(monkeypatch):
@@ -360,7 +425,7 @@ def test_save_keeps_a_ghost_of_a_missing_client_monitor(monkeypatch):
     c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
     s = _server(monkeypatch, [A], [c])
     ghost = _p(-500, -500, 800, 600, 5)
-    asyncio.run(s._set_client_layout_locked(c, [_p(1920, 0, 1920, 1080), ghost], True))
+    asyncio.run(s.set_client_layout(c.uid, [_p(1920, 0, 1920, 1080), ghost], True))
     assert c.placements == [_p(1920, 0, 1920, 1080), ghost]
 
 
@@ -369,10 +434,10 @@ def test_save_keeps_a_detached_ghost_only_as_it_was_saved(monkeypatch):
     stored = _p(3360, 0, 1920, 1080)
     c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [stored])
     s = _server(monkeypatch, [LAPTOP], [c])
-    asyncio.run(s._set_client_layout_locked(c, [stored], True))
+    asyncio.run(s.set_client_layout(c.uid, [stored], True))
     assert c.placements == [stored]
     with pytest.raises(ValueError, match="not adjacent"):
-        asyncio.run(s._set_client_layout_locked(c, [stored.moved(100, 0)], True))
+        asyncio.run(s.set_client_layout(c.uid, [stored.moved(100, 0)], True))
 
 
 def test_save_may_not_cover_another_clients_layout_in_force(monkeypatch):
@@ -386,7 +451,7 @@ def test_save_may_not_cover_another_clients_layout_in_force(monkeypatch):
         effective={"c2": [_p(1920, 0, 1920, 1080)]}, inactive={"c2": set()}
     )
     with pytest.raises(ValueError, match="overlaps client c2"):
-        asyncio.run(s._set_client_layout_locked(c1, [_p(1920, 0, 1920, 1080)], True))
+        asyncio.run(s.set_client_layout(c1.uid, [_p(1920, 0, 1920, 1080)], True))
 
 
 def test_save_ignores_another_clients_ghost(monkeypatch):
@@ -394,5 +459,5 @@ def test_save_ignores_another_clients_ghost(monkeypatch):
     c2 = _client("c2", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080, 7)])
     s = _server(monkeypatch, [A], [c1, c2])
     s._layout_resolution = LayoutResolution(effective={"c2": []}, inactive={"c2": {7}})
-    asyncio.run(s._set_client_layout_locked(c1, [_p(1920, 0, 1920, 1080)], True))
+    asyncio.run(s.set_client_layout(c1.uid, [_p(1920, 0, 1920, 1080)], True))
     assert c1.placements == [_p(1920, 0, 1920, 1080)]

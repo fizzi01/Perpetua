@@ -43,6 +43,7 @@ def daemon():
     daemon = Daemon()
     daemon._server = MagicMock()
     daemon._server.ack_layout_update = AsyncMock()
+    daemon._server.set_layout = AsyncMock(return_value=[])
     daemon._notification_manager.notify_command_error = AsyncMock()
     daemon._notification_manager.notify_command_success = AsyncMock()
     return daemon
@@ -72,4 +73,29 @@ async def test_ack_without_a_server_is_an_error(daemon):
     daemon._server = None
     await daemon._handle_ack_layout_update({"resolution_id": "abc"})
     daemon._notification_manager.notify_command_error.assert_awaited_once()
+    daemon._notification_manager.notify_command_success.assert_not_awaited()
+
+
+async def test_set_layout_sends_the_whole_batch(daemon):
+    layout = {"c1": [Placement(0, 1920, 0, 1920, 1080).to_dict()], "c2": None}
+    await daemon._handle_set_layout({"layout": layout})
+    daemon._server.set_layout.assert_awaited_once_with({"c1": layout["c1"], "c2": []})
+    daemon._notification_manager.notify_command_success.assert_awaited_once()
+
+
+@pytest.mark.parametrize("params", [{}, {"layout": [1, 2]}])
+async def test_set_layout_needs_a_map(daemon, params):
+    await daemon._handle_set_layout(params)
+    daemon._server.set_layout.assert_not_awaited()
+    daemon._notification_manager.notify_command_error.assert_awaited_once_with(
+        "set_layout", "Must provide layout"
+    )
+
+
+async def test_a_rejected_layout_is_reported(daemon):
+    daemon._server.set_layout = AsyncMock(side_effect=ValueError("c1: overlaps"))
+    await daemon._handle_set_layout({"layout": {"c1": []}})
+    daemon._notification_manager.notify_command_error.assert_awaited_once_with(
+        "set_layout", "c1: overlaps"
+    )
     daemon._notification_manager.notify_command_success.assert_not_awaited()

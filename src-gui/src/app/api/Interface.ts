@@ -176,6 +176,7 @@ export enum CommandType {
     DenyClient,
     ListPendingApprovals,
     SetClientLayout,
+    SetLayout,
     AckLayoutUpdate,
 
     // SSL/Certificate management

@@ -196,6 +196,7 @@ pub enum CommandType {
     DenyClient,
     ListPendingApprovals,
     SetClientLayout,
+    SetLayout,
     AckLayoutUpdate,
 
     // SSL/Certificate management
@@ -330,6 +331,10 @@ mod tests {
         assert_eq!(
             TypeToString::to_string(&CommandType::AckLayoutUpdate).unwrap(),
             "ack_layout_update"
+        );
+        assert_eq!(
+            TypeToString::to_string(&CommandType::SetLayout).unwrap(),
+            "set_layout"
         );
         let event: NotificationEvent = serde_json::from_str(
             r#"{"event_type":"layout_status_changed","data":{"layout_alert":"update"},

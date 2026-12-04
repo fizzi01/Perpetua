@@ -19,12 +19,22 @@
 #
 
 import asyncio
+import contextlib
 import errno
 import socket
 import sys
 import threading
 
-from typing import TYPE_CHECKING, Optional, Dict, List, Tuple, Callable, Awaitable
+from typing import (
+    TYPE_CHECKING,
+    Optional,
+    Dict,
+    List,
+    Tuple,
+    Callable,
+    Awaitable,
+    Collection,
+)
 
 from config import ApplicationConfig, ServerConfig
 from model.client import ClientObj, ClientsManager, ScreenPosition
@@ -425,40 +435,88 @@ class Server:
         placements: list[dict | Placement],
         auto_save: bool = True,
     ) -> ClientObj:
-        """Replace the multi-monitor placements of one client.
+        """Replace the multi-monitor placements of one client: ``set_layout`` for one."""
+        return (await self.set_layout({uid: placements}, auto_save))[0]
 
-        Validates positive width/height and no overlap (self, with the
-        server's monitors, or with other clients' placements). On
-        success, persists and hot-reloads the mouse listener's routing
-        cache via CLIENT_LAYOUT_UPDATED.
+    async def set_layout(
+        self, layout: dict[str, list[dict | Placement]], auto_save: bool = True
+    ) -> list[ClientObj]:
+        """Replace the placements of several clients, validated as the final picture.
+
+        Each client is checked against the others of the batch in their new
+        state, plus the layout in force and the intent of everyone else. All
+        are committed with one save and one resolution, or none is.
         """
-        client = self.config.get_client(uid=uid)
-        if not client:
-            raise ValueError(f"Client {uid} not found")
+        from utils.screen import find_violations
 
-        async with self._lock_for(client.uid):
-            return await self._set_client_layout_locked(client, placements, auto_save)
+        clients: list[ClientObj] = []
+        for uid in sorted(layout):
+            client = self.config.get_client(uid=uid)
+            if not client:
+                raise ValueError(f"Client {uid} not found")
+            clients.append(client)
 
-    async def _set_client_layout_locked(
-        self, client: ClientObj, placements: list[dict | Placement], auto_save: bool
-    ) -> ClientObj:
-        # ------------------------------------------------------------------
-        # Validation: the same rules as the resolver, but strict.
-        # ------------------------------------------------------------------
-        from utils.screen import (
-            IssueKind,
-            find_violations,
-            fit_placements,
-            inactive_reason,
-        )
+        async with contextlib.AsyncExitStack() as stack:
+            # Locks in uid order, so two batches cannot deadlock.
+            for client in clients:
+                await stack.enter_async_context(self._lock_for(client.uid))
+
+            server_monitors = self._server_monitors()
+            if not server_monitors:
+                raise ValueError("Server monitors unknown: cannot validate the layout")
+            split = {
+                c.uid: self._normalize_client_layout(c, layout[c.uid], server_monitors)
+                for c in clients
+            }
+            # Ghosts are no obstacle, as in the resolver.
+            batch = {uid: active for uid, (active, _) in split.items()}
+            for client in clients:
+                # Every active placement must share an edge with the server: a
+                # chain through another client monitor has no way back.
+                violations = find_violations(
+                    batch[client.uid],
+                    server_monitors,
+                    self._layout_obstacles(client.uid, overrides=batch),
+                )
+                if violations:
+                    raise ValueError(
+                        f"{client.get_net_id()}: {violations[0].describe()}"
+                    )
+
+            # Commit.
+            for client in clients:
+                active, ghosts = split[client.uid]
+                client.placements = active + ghosts
+                self.clients_manager.update_client(client)
+                self._logger.info(
+                    "Layout set",
+                    client=client.get_net_id(),
+                    placements=len(client.placements),
+                )
+            if auto_save and clients:
+                await self.save_config()
+
+            # Hot-reload the listener's routing cache so the new placements
+            # take effect on the next crossing, without forcing a reconnect.
+            if clients:
+                await self._resolve_and_publish_layout(
+                    "save", server_monitors, force_uids=[c.uid for c in clients]
+                )
+        return clients
+
+    def _normalize_client_layout(
+        self, client: ClientObj, placements: list[dict | Placement], server_monitors
+    ) -> tuple[list[Placement], list[Placement]]:
+        """Parse, check and fit one client's placements: (active, ghosts).
+
+        The same rules as the resolver, but strict. Overlaps are checked by the caller.
+        """
+        from utils.screen import IssueKind, fit_placements, inactive_reason
 
         try:
             incoming = [Placement.coerce(raw) for raw in placements or []]
         except ValueError as e:
             raise ValueError(f"{client.get_net_id()}: {e}") from None
-        server_monitors = self._server_monitors()
-        if not server_monitors:
-            raise ValueError("Server monitors unknown: cannot validate the layout")
         ids = [p.client_monitor_id for p in incoming]
         dup = next((m for m in ids if ids.count(m) > 1), None)
         if dup is not None:
@@ -476,34 +534,7 @@ class Server:
                 ghosts.append(p)
             else:
                 active.append(p)
-        active = fit_placements(active, client.monitors, server_monitors)
-
-        # Every active placement must share an edge with the server: a chain
-        # through another client monitor has no way back to the server.
-        violations = find_violations(
-            active, server_monitors, self._layout_obstacles(client.uid)
-        )
-        if violations:
-            raise ValueError(f"{client.get_net_id()}: {violations[0].describe()}")
-        normalized = active + ghosts
-
-        # Commit.
-        client.placements = normalized
-        self.clients_manager.update_client(client)
-        if auto_save:
-            await self.save_config()
-
-        # Hot-reload the listener's routing cache so the new placements
-        # take effect on the next crossing, without forcing a reconnect.
-        await self._resolve_and_publish_layout(
-            "save", server_monitors, force_uid=client.uid
-        )
-
-        self._logger.info(
-            f"Set layout for client {client.get_net_id()}: "
-            f"{len(normalized)} placement(s)"
-        )
-        return client
+        return fit_placements(active, client.monitors, server_monitors), ghosts
 
     @staticmethod
     def _monitors_signature(monitors) -> tuple:
@@ -1504,7 +1535,10 @@ class Server:
             await clipboard_stream.stop()
 
     async def _resolve_and_publish_layout(
-        self, trigger: str, server_monitors=None, force_uid: Optional[str] = None
+        self,
+        trigger: str,
+        server_monitors=None,
+        force_uids: Collection[str] = (),
     ) -> "LayoutResolution":
         """Recompute the layout in force and push the bindings of every client it changed.
 
@@ -1547,8 +1581,8 @@ class Server:
                     or monitors_changed
                     or prev.effective.get(c.uid) != res.effective.get(c.uid)
                 )
-                # The caller's own client always gets its bindings, as before.
-                if c.uid == force_uid or (c.is_connected and changed):
+                # The caller's own clients always get their bindings, as before.
+                if c.uid in force_uids or (c.is_connected and changed):
                     await self._dispatch_layout(c, server_monitors)
 
             if prev is None or prev.resolution_id != res.resolution_id:
@@ -1635,7 +1669,8 @@ class Server:
     ) -> list:
         """What a client may not cover: the others' layout in force and their intent, ghosts excluded.
 
-        ``overrides`` replaces the intent of the clients being saved together.
+        ``overrides`` holds the new active placements of the clients saved together:
+        they replace those clients' layout in force and intent.
         """
         from utils.screen import LayoutResolution, Obstacle
 
@@ -1644,14 +1679,12 @@ class Server:
         for other in self.config.get_clients():
             if other.uid == exclude_uid:
                 continue
+            if other.uid in (overrides or {}):
+                out += [Obstacle(other.uid, p) for p in overrides[other.uid]]
+                continue
             inactive = res.inactive.get(other.uid, set())
-            intent = (overrides or {}).get(other.uid, other.placements)
-            in_force = (
-                []
-                if other.uid in (overrides or {})
-                else res.effective.get(other.uid, [])
-            )
-            mine = [p for p in intent if p.client_monitor_id not in inactive]
+            in_force = res.effective.get(other.uid, [])
+            mine = [p for p in other.placements if p.client_monitor_id not in inactive]
             out += [Obstacle(other.uid, p) for p in dict.fromkeys([*in_force, *mine])]
         return out
 
@@ -1867,7 +1900,7 @@ class Server:
         # crossing routes against the new monitor topology.
         try:
             await self._resolve_and_publish_layout(
-                "client_monitors", server_monitors, force_uid=client.uid
+                "client_monitors", server_monitors, force_uids=[client.uid]
             )
         except Exception as e:
             self._logger.warning(
