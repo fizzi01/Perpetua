@@ -280,21 +280,6 @@ export interface MonitorInfo {
 
 export type Edge = "left" | "right" | "top" | "bottom";
 
-export interface LayoutSlot {
-    monitor_id: number;
-    edge: Edge;
-    // Half-open [start, end) along the edge's secondary axis (Y for LEFT/RIGHT, X for TOP/BOTTOM).
-    segment_start: number;
-    segment_end: number;
-}
-
-export interface LayoutBinding {
-    slot: LayoutSlot;
-    client_uid: string;
-    // null = client picks.
-    client_monitor_id: number | null;
-}
-
 // Workspace model: places one client monitor in the server's virtual workspace; server monitors anchor it.
 export interface MonitorPlacement {
     client_uid: string;
