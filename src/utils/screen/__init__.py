@@ -18,6 +18,15 @@
 from utils import backend_module
 from typing import TYPE_CHECKING
 
+from ._layout_check import (
+    IssueKind,
+    IssueState,
+    Obstacle,
+    Violation,
+    describe_issue,
+    find_violations,
+    inactive_reason,
+)
 from ._monitor import (
     Edge,
     EdgeBinding,
@@ -58,4 +67,11 @@ __all__ = [
     "compute_intra_client_bindings",
     "fit_placements",
     "resize_placement",
+    "IssueKind",
+    "IssueState",
+    "Obstacle",
+    "Violation",
+    "describe_issue",
+    "find_violations",
+    "inactive_reason",
 ]
