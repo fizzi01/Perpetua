@@ -1,5 +1,5 @@
 import {StrictMode} from 'react';
-import {act, cleanup, fireEvent, render, screen} from '@testing-library/react';
+import {act, cleanup, fireEvent, render, screen, waitFor} from '@testing-library/react';
 import {configureStore} from '@reduxjs/toolkit';
 import {Provider} from 'react-redux';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
@@ -11,6 +11,7 @@ import {chooseService, getPermissions, getStatus} from './api/Sender';
 
 type Callback = (event: any, command: CommandType) => void;
 const listeners = new Map<string, Set<Callback>>();
+const generalListeners = new Map<EventType, () => void>();
 let registrationBarrier: Promise<void>;
 
 vi.mock('./api/Listener', () => ({
@@ -22,7 +23,10 @@ vi.mock('./api/Listener', () => ({
         listeners.set(key, callbacks);
         return () => { callbacks.delete(callback); };
     }),
-    listenGeneralEvent: vi.fn(async () => () => {}),
+    listenGeneralEvent: vi.fn(async (event: EventType, _noData: boolean, callback: () => void) => {
+        generalListeners.set(event, callback);
+        return () => {};
+    }),
 }));
 vi.mock('./api/Sender', () => ({
     chooseService: vi.fn(() => Promise.resolve()),
@@ -75,6 +79,7 @@ async function readyClient() {
 
 beforeEach(() => {
     listeners.clear();
+    generalListeners.clear();
     vi.clearAllMocks();
     registrationBarrier = Promise.resolve();
 });
@@ -256,5 +261,15 @@ describe('mode changes and polling', () => {
         expect(getStatus).toHaveBeenCalledTimes(3);
         await reply(CommandType.ServiceChoice, undefined, undefined, 'server');
         expect(getStatus).toHaveBeenCalledTimes(4);
+    });
+});
+
+describe('layout in force', () => {
+    it('refreshes the status when the daemon reports a layout change', async () => {
+        await readyClient();
+        await waitFor(() => expect(generalListeners.get(EventType.LayoutStatusChanged)).toBeDefined());
+        const before = vi.mocked(getStatus).mock.calls.length;
+        await act(async () => { generalListeners.get(EventType.LayoutStatusChanged)?.(); });
+        await waitFor(() => expect(vi.mocked(getStatus).mock.calls.length).toBeGreaterThan(before));
     });
 });

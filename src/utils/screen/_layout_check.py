@@ -224,6 +224,13 @@ class LayoutResolution:
             "layout_alert": str(alert) if alert else None,
             "layout_summary": self.summary(acked_id),
             "layout_resolution_id": self.resolution_id,
+            # What the editor draws: where each placement routes, and the ghosts.
+            "layout_in_force": {
+                uid: [p.to_dict() for p in ps] for uid, ps in self.effective.items()
+            },
+            "layout_inactive": {
+                uid: sorted(mids) for uid, mids in self.inactive.items()
+            },
         }
 
 

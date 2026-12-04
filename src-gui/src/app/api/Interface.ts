@@ -294,6 +294,36 @@ export interface MonitorPlacement {
     height: number;
 }
 
+// Mirrors utils.screen._layout_check (LayoutAlert, IssueKind, IssueState, LayoutResolution.status()).
+export type AlertLevel = 'error' | 'update';
+export type IssueState = 'adjusted' | 'error' | 'inactive';
+
+export interface LayoutIssue {
+    client_uid: string;
+    client_monitor_id: number;
+    kind: 'overlap_server' | 'overlap_client' | 'overlap_self' | 'detached' | 'unknown_monitor';
+    state: IssueState;
+    other: {server_monitor_id?: number; client_uid?: string; client_monitor_id?: number} | null;
+    delta: [number, number] | null;
+    /** describe_issue(): shown as is. */
+    message: string;
+}
+
+/** A stored placement without its client uid, as the daemon sends it per client. */
+export type ClientPlacement = Omit<MonitorPlacement, 'client_uid'>;
+
+export interface LayoutStatus {
+    layout_issues: LayoutIssue[];
+    layout_alert: AlertLevel | null;
+    /** LayoutResolution.summary(): shown as is. */
+    layout_summary: string | null;
+    layout_resolution_id: string;
+    /** Where each placement routes now, per client uid. */
+    layout_in_force: Record<string, ClientPlacement[]>;
+    /** Monitor ids held out of routing (ghosts), per client uid. */
+    layout_inactive: Record<string, number[]>;
+}
+
 export interface WorkspaceLayout {
     placements: MonitorPlacement[];
 }
@@ -320,7 +350,7 @@ export interface ClientEditObj {
     screen_position?: string;
 }
 
-export interface ServerStatus {
+export interface ServerStatus extends Partial<LayoutStatus> {
     start_time?: string;
     running: boolean;
     uid: string;

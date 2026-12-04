@@ -17,7 +17,7 @@
  *
  */
 
-import type {MonitorInfo, MonitorPlacement} from "../api/Interface";
+import type {LayoutStatus, MonitorInfo, MonitorPlacement} from "../api/Interface";
 
 export interface ViewMetrics {
     scale: number;
@@ -310,4 +310,63 @@ export function suggestInitialPlacement(
     const primary = serverMonitors.find(m => m.is_primary) || serverMonitors[0];
     const y = primary ? primary.min_y : bounds.y;
     return {x: bounds.x + bounds.width + 20, y};
+}
+
+/** How the daemon treats a placement: as is, moved, in error, or held out (ghost). */
+export type PlacementState = 'active' | 'adjusted' | 'error' | 'inactive';
+
+/** A placement in the editor: where it routes now, plus the daemon's verdict. */
+export interface EditorPlacement extends MonitorPlacement {
+    state?: PlacementState;
+    /** The stored position, when an error keeps the placement elsewhere. */
+    intent?: MonitorPlacement;
+}
+
+const placementKey = (uid: string, mid: number) => `${uid}:${mid}`;
+
+/**
+ * Editor placements from the stored ones and the layout in force.
+ * A placement starts where it routes, so Save confirms what the admin sees;
+ * ghosts keep their stored position and are always saved back.
+ */
+export function placementsForEditor(
+    stored: MonitorPlacement[],
+    status: Partial<LayoutStatus>,
+): EditorPlacement[] {
+    if (!status.layout_in_force) return stored.map((p) => ({...p}));
+    const inForce = new Map<string, MonitorPlacement>();
+    for (const [uid, list] of Object.entries(status.layout_in_force)) {
+        for (const p of list) inForce.set(placementKey(uid, p.client_monitor_id), {...p, client_uid: uid});
+    }
+    const inactive = new Set<string>();
+    for (const [uid, mids] of Object.entries(status.layout_inactive ?? {})) {
+        for (const mid of mids) inactive.add(placementKey(uid, mid));
+    }
+    const states = new Map<string, Set<string>>();
+    for (const i of status.layout_issues ?? []) {
+        const k = placementKey(i.client_uid, i.client_monitor_id);
+        states.set(k, (states.get(k) ?? new Set()).add(i.state));
+    }
+    return stored.map((p) => {
+        const k = placementKey(p.client_uid, p.client_monitor_id);
+        if (inactive.has(k)) return {...p, state: 'inactive'};
+        const issue = states.get(k);
+        const state: PlacementState = issue?.has('error') ? 'error' : issue?.has('adjusted') ? 'adjusted' : 'active';
+        const current = inForce.get(k);
+        if (!current) return {...p, state};
+        const moved = current.workspace_x !== p.workspace_x || current.workspace_y !== p.workspace_y;
+        return state === 'error' && moved ? {...current, state, intent: p} : {...current, state};
+    });
+}
+
+/** The placement as the admin left it: the daemon's verdict no longer applies. */
+export function asEdited<T extends MonitorPlacement>(p: T): MonitorPlacement {
+    return {
+        client_uid: p.client_uid,
+        client_monitor_id: p.client_monitor_id,
+        workspace_x: p.workspace_x,
+        workspace_y: p.workspace_y,
+        width: p.width,
+        height: p.height,
+    };
 }

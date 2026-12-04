@@ -3,7 +3,8 @@ import {act, cleanup, fireEvent, render, screen, waitFor} from '@testing-library
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {ServerTab} from './server-tab';
-import {startServer, stopServer, switchTrayIcon} from '../api/Sender';
+import {ackLayoutUpdate, setLayout, startServer, stopServer, switchTrayIcon} from '../api/Sender';
+import {emit} from '@tauri-apps/api/event';
 import {
     BIND_ALL,
     ClientObj,
@@ -60,6 +61,19 @@ vi.mock('../api/Listener', () => ({
     }),
 }));
 
+// The layout editor window: its events and a window that opens.
+const tauriHandlers = new Map<string, (event: {payload: unknown}) => void>();
+vi.mock('@tauri-apps/api/event', () => ({
+    listen: vi.fn((name: string, callback: (event: {payload: unknown}) => void) => {
+        tauriHandlers.set(name, callback);
+        return Promise.resolve(() => tauriHandlers.delete(name));
+    }),
+    emit: vi.fn(() => Promise.resolve()),
+}));
+vi.mock('@tauri-apps/api/window', () => ({
+    Window: {getByLabel: vi.fn(() => Promise.resolve({show: () => Promise.resolve(), setFocus: () => Promise.resolve()}))},
+}));
+
 const saveServerConfig = vi.fn(() => Promise.resolve());
 const listNetworkInterfaces = vi.fn(() => Promise.resolve());
 const getLocalIpAddress = vi.fn(() => Promise.resolve('192.168.1.60'));
@@ -71,6 +85,8 @@ vi.mock('../api/Sender', () => ({
     removeClient: vi.fn(() => Promise.resolve()),
     saveServerConfig: (...a: unknown[]) => saveServerConfig(...(a as [])),
     setClientLayout: vi.fn(() => Promise.resolve()),
+    setLayout: vi.fn(() => Promise.resolve()),
+    ackLayoutUpdate: vi.fn(() => Promise.resolve()),
     shareCertificate: vi.fn(() => Promise.resolve()),
     startServer: vi.fn(() => Promise.resolve()),
     stopServer: vi.fn(() => Promise.resolve()),
@@ -145,6 +161,10 @@ beforeEach(() => {
 afterEach(() => {
     vi.useRealTimers();
     cleanup();
+    tauriHandlers.clear();
+    vi.mocked(emit).mockClear();
+    vi.mocked(setLayout).mockClear();
+    vi.mocked(ackLayoutUpdate).mockClear();
 });
 
 describe('Server tab does not invent an address', () => {
@@ -485,5 +505,97 @@ describe('clients and identity', () => {
             },
         }));
         expect(screen.getAllByText(/DDDDDD/).length).toBeGreaterThan(0);
+    });
+});
+
+describe('layout in force', () => {
+    const uidA = 'A'.repeat(52);
+    const uidB = 'B'.repeat(52);
+    const client = (uid: string, name: string) => ({
+        uid, host_name: name, ip_addresses: ['10.0.0.5'], is_connected: true, screen_position: 'center',
+        first_connection_date: '', last_connection_date: '', placements: [],
+    } as unknown as ClientObj);
+    const placed = {client_uid: uidA, client_monitor_id: 0, workspace_x: 1920, workspace_y: 0, width: 1920, height: 1080};
+    const ghost = {client_uid: uidA, client_monitor_id: 5, workspace_x: -5000, workspace_y: 0, width: 800, height: 600};
+
+    async function openEditor() {
+        await act(async () => { fireEvent.click(screen.getByRole('button', {name: /layout/i})); });
+        await waitFor(() => expect(tauriHandlers.get('layout-editor:save')).toBeDefined());
+    }
+
+    function notifications() {
+        return screen.getByTestId('notifications').textContent ?? '';
+    }
+
+    it('shows the dot with its summary only when there is an alert', async () => {
+        const view = await renderServerTab();
+        expect(screen.queryByRole('status', {name: '1 layout error: open the Layout Editor'})).toBeNull();
+        view.rerender(<ServerTab state={serverState({
+            layout_alert: 'error', layout_summary: '1 layout error: open the Layout Editor',
+        })} onStatusChange={vi.fn()}/>);
+        expect(screen.getByRole('status', {name: '1 layout error: open the Layout Editor'})).toBeInTheDocument();
+    });
+
+    it('opening the editor acknowledges an update, not an error', async () => {
+        const view = await renderServerTab(serverState({layout_alert: 'error', layout_resolution_id: 'r1'}));
+        await openEditor();
+        expect(ackLayoutUpdate).not.toHaveBeenCalled();
+        view.unmount();
+
+        await renderServerTab(serverState({layout_alert: 'update', layout_resolution_id: 'r2'}));
+        await openEditor();
+        expect(ackLayoutUpdate).toHaveBeenCalledWith('r2');
+    });
+
+    it('saves every client in one command and says so only when the daemon accepts', async () => {
+        await renderServerTab(serverState({authorized_clients: [client(uidA, 'laptop'), client(uidB, 'desk')]}));
+        await openEditor();
+        await act(async () => {
+            tauriHandlers.get('layout-editor:save')?.({payload: {placements: [placed, {...ghost, state: 'inactive'}]}});
+        });
+        expect(setLayout).toHaveBeenCalledTimes(1);
+        expect(setLayout).toHaveBeenCalledWith({[uidA]: [placed, ghost], [uidB]: []});
+        expect(notifications()).not.toContain('Layout saved');
+
+        act(() => commandListeners.get(`${EventType.CommandSuccess}:${CommandType.SetLayout}`)?.(
+            {data: {command: 'set_layout'}, message: 'Layout saved'}, CommandType.SetLayout,
+        ));
+        expect(notifications()).toContain('Layout saved');
+    });
+
+    it('a rejected save shows why and reopens the editor with what was there', async () => {
+        await renderServerTab(serverState({authorized_clients: [client(uidA, 'laptop')]}));
+        await openEditor();
+        const submitted = [{...placed, workspace_x: 2000}];
+        await act(async () => {
+            tauriHandlers.get('layout-editor:save')?.({payload: {placements: submitted}});
+        });
+        vi.mocked(emit).mockClear();
+        await act(async () => {
+            commandListeners.get(`${EventType.CommandError}:${CommandType.SetLayout}`)?.(
+                {data: {command: 'set_layout', error: 'laptop: Monitor 0 is not adjacent'}, message: 'error'},
+                CommandType.SetLayout,
+            );
+        });
+        expect(notifications()).toContain('Layout not saved');
+        expect(notifications()).toContain('laptop: Monitor 0 is not adjacent');
+        expect(notifications()).not.toContain('Layout saved');
+        await waitFor(() => expect(emit).toHaveBeenCalledWith(
+            'layout-editor:init', expect.objectContaining({placements: submitted}),
+        ));
+    });
+
+    it('a layout status change shows its summary; a topology change drops nothing', async () => {
+        await renderServerTab(serverState({running: true}));
+        await waitFor(() => expect(generalListeners.get(EventType.LayoutStatusChanged)).toBeDefined());
+        act(() => generalListeners.get(EventType.LayoutStatusChanged)?.({
+            data: {layout_alert: 'update', layout_summary: 'Layout adjusted automatically: open the Layout Editor to review'},
+        } as unknown as GeneralEvent));
+        expect(notifications()).toContain('Layout adjusted automatically');
+        act(() => generalListeners.get(EventType.MonitorTopologyChanged)?.({
+            data: {orphans: [{client_uid: uidA}]},
+        } as unknown as GeneralEvent));
+        expect(notifications()).toContain('Monitor layout changed');
+        expect(notifications()).not.toContain('dropped');
     });
 });

@@ -474,6 +474,15 @@ def test_status_and_summary():
     )
 
 
+def test_status_carries_the_layout_in_force_and_the_ghosts():
+    p = Placement(0, 1920, 0, 1920, 1080)
+    ghost = Placement(5, -1920, 0, 1920, 1080)
+    res = resolve_layout([A, B], [C("c1", [p, ghost], previous=[p])])
+    st = res.status(None)
+    assert st["layout_in_force"] == {"c1": [p.moved(1920, 0).to_dict()]}
+    assert st["layout_inactive"] == {"c1": [5]}
+
+
 def test_error_summary_counts_errors():
     top = C(
         "c1",

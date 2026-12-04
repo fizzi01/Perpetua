@@ -109,6 +109,10 @@ export function Main() {
             register(listenGeneralEvent(EventType.MonitorTopologyChanged, true, () => {
                 if (!disposed) sync.refresh();
             })),
+            // The layout in force changed: STATUS carries the dot and the editor's positions.
+            register(listenGeneralEvent(EventType.LayoutStatusChanged, true, () => {
+                if (!disposed) sync.refresh();
+            })),
         ]).then(() => {
             if (disposed) return;
             registered = true;
