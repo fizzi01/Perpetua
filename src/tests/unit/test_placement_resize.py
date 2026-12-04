@@ -143,13 +143,16 @@ def _client(monitors, placements):
     )
 
 
-def _server(monkeypatch):
+def _server(monkeypatch, *clients):
     server = object.__new__(Server)
     server._logger = MagicMock()
     server.config = MagicMock()
+    server.config.get_clients = lambda: list(clients)
     server.save_config = AsyncMock()
     server.event_bus = MagicMock(dispatch=AsyncMock())
     server._send_notification = AsyncMock()
+    server._client_locks = {}
+    server._reset_layout_state()
     monkeypatch.setattr(Screen, "get_monitors_cached", classmethod(lambda cls: SERVER))
     return server
 
@@ -174,12 +177,12 @@ class TestServerFitsPlacements:
     def test_a_connect_resizes_a_placement_left_stale_while_away(self, monkeypatch):
         # The handshake replaces the monitor list directly, so the update
         # path never sees the change.
-        server = _server(monkeypatch)
-        monkeypatch.setattr(
-            "utils.screen._base.invalidate_monitors_cache", lambda: None
-        )
         client = _client(
             [MonitorInfo(0, 0, 0, 1440, 900)], [_placement(-1280, 0, 1280, 800)]
+        )
+        server = _server(monkeypatch, client)
+        monkeypatch.setattr(
+            "utils.screen._base.invalidate_monitors_cache", lambda: None
         )
 
         asyncio.run(server._on_client_connected(client, []))

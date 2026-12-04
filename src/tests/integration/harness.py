@@ -508,6 +508,7 @@ class Harness:
         server.event_bus = self.server_bus
         server.config = _StubConfig(cm)
         server._client_locks = {}
+        server._reset_layout_state()
         server._known_monitors_signature = ()
         server._notification_callback = None
         server._logger = get_logger("IntegrationReconcileServer")

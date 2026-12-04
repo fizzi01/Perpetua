@@ -285,11 +285,17 @@ class ClientObj:
             return []
         return [Placement(cm_id, wx, wy, cw, ch)]
 
-    def get_edge_bindings(self, server_monitors) -> list:
-        """Per-placement EdgeBinding list driving cross-screen routing."""
+    def get_edge_bindings(
+        self, server_monitors, placements: Optional[list[Placement]] = None
+    ) -> list:
+        """Per-placement EdgeBinding list driving cross-screen routing.
+
+        ``placements`` is the layout in force; None falls back to the intent.
+        """
         # Local import to keep ``utils.screen`` out of the model layer's
         # import graph.
-        placements = self.get_effective_placements(server_monitors)
+        if placements is None:
+            placements = self.get_effective_placements(server_monitors)
         if not placements:
             return []
         from utils.screen import compute_edge_bindings
@@ -299,13 +305,16 @@ class ClientObj:
             out.extend(compute_edge_bindings(p, server_monitors))
         return out
 
-    def get_intra_client_bindings(self, server_monitors) -> list[dict]:
+    def get_intra_client_bindings(
+        self, server_monitors, placements: Optional[list[Placement]] = None
+    ) -> list[dict]:
         """Intra-client warp bindings between abutting placements.
 
         The client uses these to override OS-level monitor adjacency;
         transitions without a binding get clamped to the source edge.
         """
-        placements = self.get_effective_placements(server_monitors)
+        if placements is None:
+            placements = self.get_effective_placements(server_monitors)
         if not placements or len(placements) < 2:
             return []
         from utils.screen import compute_intra_client_bindings

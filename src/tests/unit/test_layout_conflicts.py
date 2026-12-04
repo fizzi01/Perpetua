@@ -22,7 +22,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from event import ClientMonitorsUpdatedEvent
+from event import BusEventType, ClientMonitorsUpdatedEvent
+from event.notification import LayoutStatusChangedEvent, MonitorTopologyChangedEvent
 from input.utils import EdgeDetector
 from model.client import ClientObj
 from model.monitor import MonitorInfo
@@ -60,10 +61,7 @@ def _server(monkeypatch, monitors, clients):
     s.event_bus = MagicMock(dispatch=AsyncMock())
     s._send_notification = AsyncMock()
     s._client_locks = {}
-    # What Server.__init__ sets once F1c and F3 land; harmless before.
-    s._layout_lock = asyncio.Lock()
-    s._layout_resolution = None
-    s._layout_acked_id = None
+    s._reset_layout_state()
     monkeypatch.setattr(
         Screen, "get_monitors_cached", classmethod(lambda cls: list(monitors))
     )
@@ -80,9 +78,6 @@ def test_seam_between_server_monitors_is_not_an_edge():
     assert edge is None
 
 
-@pytest.mark.xfail(
-    strict=True, reason="F3: overlap with a new server monitor is pushed out"
-)
 def test_new_server_monitor_pushes_client_out(monkeypatch):
     c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080)])
     s = _server(monkeypatch, [A, B], [c])
@@ -93,7 +88,6 @@ def test_new_server_monitor_pushes_client_out(monkeypatch):
     assert c.placements == [_p(1920, 0, 1920, 1080)]  # intent untouched
 
 
-@pytest.mark.xfail(strict=True, reason="F3: a missing server monitor makes a ghost")
 def test_unplug_replug_keeps_layout(monkeypatch):
     c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(3360, 0, 1920, 1080)])
     s = _server(monkeypatch, [LAPTOP], [c])
@@ -107,7 +101,6 @@ def test_unplug_replug_keeps_layout(monkeypatch):
     assert s._layout_resolution.effective["c1"] == [_p(3360, 0, 1920, 1080)]
 
 
-@pytest.mark.xfail(strict=True, reason="F3: a grown client may not cover its neighbour")
 def test_grow_over_neighbour_keeps_previous(monkeypatch):
     top = _client("c1", [MonitorInfo(0, 0, 0, 1920, 540)], [_p(1920, 0, 1920, 540)])
     bottom = _client(
@@ -129,7 +122,6 @@ def test_resize_keeps_touching_length():
     assert p.workspace_y == 0  # touched 580 px before, all 400 px now
 
 
-@pytest.mark.xfail(strict=True, reason="F3: no routing to a monitor the client lacks")
 def test_connect_skips_missing_client_monitor(monkeypatch):
     c = _client(
         "c1",
@@ -146,9 +138,6 @@ def test_connect_skips_missing_client_monitor(monkeypatch):
     assert {b["client_monitor_id"] for b in ev.edge_bindings} == {0}
 
 
-@pytest.mark.xfail(
-    strict=True, reason="F3: the legacy position is used only with an empty intent"
-)
 def test_ghosts_do_not_resurrect_the_legacy_position(monkeypatch):
     # P4: the only placement becomes a ghost; routing must not fall back to
     # screen_position, which lands on the other client.
@@ -163,7 +152,6 @@ def test_ghosts_do_not_resurrect_the_legacy_position(monkeypatch):
     assert s._bindings_for(c, [LAPTOP]) == ([], [])
 
 
-@pytest.mark.xfail(strict=True, reason="F3: start does not drop or save the layout")
 def test_start_with_a_monitor_missing_keeps_the_intent(monkeypatch):
     # P12: a laptop started with the lid closed or undocked.
     c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(3360, 0, 1920, 1080)])
@@ -171,6 +159,123 @@ def test_start_with_a_monitor_missing_keeps_the_intent(monkeypatch):
     asyncio.run(s._resolve_and_publish_layout("start", server_monitors=[LAPTOP]))
     assert c.placements == [_p(3360, 0, 1920, 1080)]
     assert s.save_config.await_count == 0
+
+
+def _layout_events(s, uid):
+    return [
+        a.kwargs["data"]
+        for a in s.event_bus.dispatch.await_args_list
+        if a.kwargs["event_type"] is BusEventType.CLIENT_LAYOUT_UPDATED
+        and a.kwargs["data"].client_uid == uid
+    ]
+
+
+def test_a_server_monitor_change_repushes_unchanged_placements(monkeypatch):
+    # The placement stays, but its bindings are fractions of the server edge.
+    c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080)])
+    taller = MonitorInfo(0, 0, 0, 1920, 1200, is_primary=True)
+    s = _server(monkeypatch, [A], [c])
+    asyncio.run(s._resolve_and_publish_layout("start", server_monitors=[A]))
+    before = len(_layout_events(s, "c1"))
+    asyncio.run(
+        s._resolve_and_publish_layout("server_monitors", server_monitors=[taller])
+    )
+    assert s._layout_resolution.effective["c1"] == [_p(1920, 0, 1920, 1080)]
+    events = _layout_events(s, "c1")
+    assert len(events) == before + 1
+    assert events[-1].edge_bindings == s._bindings_for(c, [taller])[0]
+
+
+def test_an_empty_intent_routes_on_the_legacy_position(monkeypatch):
+    c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    c.screen_position = "right"
+    s = _server(monkeypatch, [A], [c])
+    asyncio.run(s._resolve_and_publish_layout("start", server_monitors=[A]))
+    edge, _ = s._bindings_for(c, [A])
+    assert edge
+    assert edge == [eb.to_dict() for eb in c.get_edge_bindings([A])]
+
+
+def test_the_layout_status_is_notified_once_per_change(monkeypatch):
+    c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080)])
+    s = _server(monkeypatch, [A, B], [c])
+    for _ in range(2):
+        asyncio.run(
+            s._resolve_and_publish_layout("server_monitors", server_monitors=[A, B])
+        )
+    sent = [a.args[0] for a in s._send_notification.await_args_list]
+    assert len(sent) == 1
+    assert isinstance(sent[0], LayoutStatusChangedEvent)
+    assert sent[0].data == s.get_layout_status()
+    assert sent[0].data["layout_alert"] == "update"
+
+
+def test_a_returning_ghost_yields_to_a_client_placed_meanwhile(monkeypatch):
+    # c1's monitor 5 was unplugged; c2 was saved where its ghost lies.
+    c1 = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080, 5)])
+    c2 = _client("c2", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080)])
+    s = _server(monkeypatch, [A], [c1, c2])
+    asyncio.run(s._resolve_and_publish_layout("start", server_monitors=[A]))
+    upd = ClientMonitorsUpdatedEvent(
+        client_uid="c1",
+        monitors=[
+            MonitorInfo(0, 0, 0, 1920, 1080).to_dict(),
+            MonitorInfo(5, 1920, 0, 3840, 1080).to_dict(),
+        ],
+    )
+    asyncio.run(s._apply_client_monitors_update(c1, upd))
+    assert s._layout_resolution.effective["c2"] == [_p(1920, 0, 1920, 1080)]
+    # Blocked, it stays a ghost: not an obstacle for the next save.
+    assert s._layout_resolution.inactive["c1"] == {5}
+    assert c1.placements == [_p(1920, 0, 1920, 1080, 5)]
+
+
+def test_the_watch_loop_resolves_the_new_server_monitors(monkeypatch):
+    c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080)])
+    s = _server(monkeypatch, [A, B], [c])
+    s._running = True
+    s.MONITOR_WATCH_INTERVAL = 0
+    s._known_monitors_signature = s._monitors_signature([A])
+    monkeypatch.setattr(Screen, "get_monitors", classmethod(lambda cls: [A, B]))
+
+    async def _notify(event):
+        if isinstance(event, MonitorTopologyChangedEvent):
+            s._running = False
+
+    s._send_notification = AsyncMock(side_effect=_notify)
+    asyncio.run(asyncio.wait_for(s._monitor_watch_loop(), 5))
+    assert s._layout_resolution.effective["c1"] == [_p(3840, 0, 1920, 1080)]
+
+
+def test_a_save_publishes_the_layout_in_force(monkeypatch):
+    c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    s = _server(monkeypatch, [A], [c])
+    asyncio.run(s._set_client_layout_locked(c, [_p(1920, 0, 1920, 1080)], True))
+    assert s._layout_resolution.effective["c1"] == [_p(1920, 0, 1920, 1080)]
+    event = _layout_events(s, "c1")[-1]
+    assert event.edge_bindings == s._bindings_for(c, [A])[0]
+    assert event.edge_bindings
+    assert event.client_monitors == [m.to_dict() for m in c.monitors]
+
+
+def test_an_error_in_the_layout_is_logged_as_a_warning(monkeypatch):
+    top = _client("c1", [MonitorInfo(0, 0, 0, 1920, 540)], [_p(1920, 0, 1920, 540)])
+    bottom = _client(
+        "c2", [MonitorInfo(0, 0, 0, 1920, 540)], [_p(1920, 540, 1920, 540)]
+    )
+    s = _server(monkeypatch, [A], [top, bottom])
+    asyncio.run(s._resolve_and_publish_layout("start", server_monitors=[A]))
+    upd = ClientMonitorsUpdatedEvent(
+        client_uid="c1", monitors=[MonitorInfo(0, 0, 0, 1920, 1080).to_dict()]
+    )
+    asyncio.run(s._apply_client_monitors_update(top, upd))
+    warned = [
+        c.kwargs
+        for c in s._logger.warning.call_args_list
+        if c.args and c.args[0] == "Layout issue"
+    ]
+    assert [w["state"] for w in warned] == ["error"]
+    assert warned[0]["trigger"] == "client_monitors"
 
 
 @pytest.mark.xfail(

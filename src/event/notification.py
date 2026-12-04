@@ -113,6 +113,8 @@ class NotificationEventType(str, Enum):
     # resolution/DPI change). Carries the new monitor list + a per-client
     # report of placements that became orphaned by the change.
     MONITOR_TOPOLOGY_CHANGED = "monitor_topology_changed"
+    # The issues of the layout in force changed (adjusted, inactive, error).
+    LAYOUT_STATUS_CHANGED = "layout_status_changed"
 
     # Transfer events
     FILE_TRANSFER_STARTED = "file_transfer_started"
@@ -663,10 +665,9 @@ class MonitorTopologyChangedEvent(NotificationEvent):
     """Server-side monitor topology changed at runtime.
 
     Lets the GUI re-fetch status to refresh the layout editor's monitor
-    panel and surface any client placements that became orphaned (no
-    longer touch any server monitor). The daemon prunes orphans
-    automatically so routing stays consistent; this event is purely
-    informational.
+    panel. The daemon no longer drops placements: ``orphans`` stays empty
+    for compatibility, and LayoutStatusChangedEvent reports what the
+    resolver did.
     """
 
     def __init__(
@@ -708,6 +709,21 @@ class MonitorTopologyChangedEvent(NotificationEvent):
             data=data,
             source="server",
             message=msg,
+        )
+
+
+@dataclass
+class LayoutStatusChangedEvent(NotificationEvent):
+    """The layout in force changed its issues: the GUI and the tray refresh their dot."""
+
+    def __init__(self, status: dict, **kwargs):
+        # ``status`` is LayoutResolution.status(): the same payload STATUS carries.
+        super().__init__(
+            event_type=NotificationEventType.LAYOUT_STATUS_CHANGED,
+            data=dict(status),
+            source="server",
+            message=status.get("layout_summary") or "Layout clean",
+            **kwargs,
         )
 
 

@@ -40,6 +40,7 @@ from event.notification import (
     ConfigSavedEvent,
     InputConsentEvent,
     MonitorTopologyChangedEvent,
+    LayoutStatusChangedEvent,
     OtpGeneratedEvent,
     PairingRequestEvent,
     StreamEnabledEvent,
@@ -188,14 +189,22 @@ class Server:
         self.MONITOR_WATCH_INTERVAL = 2.0
         self._bg_tasks = BackgroundTasks()
 
-        # Per-uid asyncio.Lock used to serialize the four paths that mutate
-        # the same client's placements/monitors: set_client_layout,
-        # _on_client_monitors_updated, _reconcile_layouts_with_monitors,
-        # CLIENT_LAYOUT_UPDATED handlers. Locks are created lazily on first
-        # access via ``_lock_for`` and dropped when the client is removed.
+        # Per-uid asyncio.Lock used to serialize the paths that mutate the
+        # same client's placements/monitors: set_client_layout,
+        # _on_client_monitors_updated, _on_client_connected. Locks are created
+        # lazily on first access via ``_lock_for`` and dropped when the client
+        # is removed.
         self._client_locks: Dict[str, asyncio.Lock] = {}
-        # Layout in force, from the resolver; None until the first resolution.
+        self._reset_layout_state()
+
+    def _reset_layout_state(self) -> None:
+        """No layout in force yet: the first resolution publishes every client."""
+        # ``_layout_lock`` is always taken after a per-client lock, never before.
+        self._layout_lock = asyncio.Lock()
         self._layout_resolution: Optional["LayoutResolution"] = None
+        self._layout_acked_id: Optional[str] = None
+        # Server monitors the bindings in force were computed against.
+        self._layout_monitors_signature: Optional[tuple] = None
 
     @property
     def clients_manager(self) -> ClientsManager:
@@ -486,18 +495,8 @@ class Server:
 
         # Hot-reload the listener's routing cache so the new placements
         # take effect on the next crossing, without forcing a reconnect.
-        edge_bindings = [
-            eb.to_dict() for eb in client.get_edge_bindings(server_monitors)
-        ]
-        intra_client_bindings = client.get_intra_client_bindings(server_monitors)
-        await self.event_bus.dispatch(
-            event_type=BusEventType.CLIENT_LAYOUT_UPDATED,
-            data=ClientLayoutUpdatedEvent(
-                client_uid=client.uid,
-                edge_bindings=edge_bindings,
-                intra_client_bindings=intra_client_bindings,
-                client_monitors=[m.to_dict() for m in client.monitors],
-            ),
+        await self._resolve_and_publish_layout(
+            "save", server_monitors, force_uid=client.uid
         )
 
         self._logger.info(
@@ -528,120 +527,6 @@ class Server:
             )
         sig.sort()
         return tuple(sig)
-
-    async def _reconcile_layouts_with_monitors(
-        self,
-        server_monitors,
-        notify: bool = True,
-    ) -> list[dict]:
-        """Drop client placements that no longer touch any server monitor.
-
-        Returns a list of orphan descriptors (one per dropped placement)
-        so the GUI can show the admin which placements went away. When
-        ``notify`` is True the bus is also re-dispatched per affected
-        client so the mouse listener's edge-binding cache stays in sync.
-        """
-        from utils.screen import compute_edge_bindings
-
-        orphans: list[dict] = []
-
-        # Snapshot the client list once so add/remove churn during iteration
-        # doesn't trip us up. We acquire the per-client lock for each section
-        # (never two at once) to keep set_client_layout / monitor updates
-        # from racing against this reconciliation.
-        for client in list(self.config.get_clients()):
-            try:
-                async with asyncio.timeout(5.0):
-                    async with self._lock_for(client.uid):
-                        await self._reconcile_single_client(
-                            client,
-                            server_monitors,
-                            notify,
-                            orphans,
-                            compute_edge_bindings,
-                        )
-            except asyncio.TimeoutError:
-                self._logger.warning(
-                    f"Reconciliation timeout for client {client.get_net_id()} "
-                    f"(uid={client.uid}); skipping"
-                )
-
-        if orphans:
-            try:
-                await self.save_config()
-            except Exception as e:
-                self._logger.warning(
-                    "Failed to persist layout reconciliation", error=str(e)
-                )
-
-        return orphans
-
-    async def _reconcile_single_client(
-        self,
-        client: ClientObj,
-        server_monitors,
-        notify: bool,
-        orphans: list[dict],
-        compute_edge_bindings,
-    ) -> None:
-        placements = list(client.placements or [])
-        if not placements:
-            return
-
-        # Server-adjacency rule: every placement must touch a server
-        # monitor on at least one edge. Chained client-only hops are
-        # rejected here so the cursor's return path back to the
-        # server is well-defined for every placed monitor.
-        kept: list[Placement] = []
-        dropped: list[Placement] = []
-        for p in placements:
-            if compute_edge_bindings(p, server_monitors):
-                kept.append(p)
-            else:
-                dropped.append(p)
-
-        if not dropped:
-            return
-
-        for p in dropped:
-            orphans.append(
-                {
-                    "client_uid": client.uid,
-                    "client_net_id": client.get_net_id(),
-                    "placement": p.to_dict(),
-                }
-            )
-
-        client.placements = kept
-        try:
-            self.clients_manager.update_client(client)
-        except Exception as e:
-            self._logger.warning(
-                f"Failed to persist pruned layout for {client.get_net_id()} ({e})"
-            )
-
-        if notify and client.is_connected:
-            try:
-                edge_bindings = [
-                    eb.to_dict() for eb in client.get_edge_bindings(server_monitors)
-                ]
-                intra_client_bindings = client.get_intra_client_bindings(
-                    server_monitors
-                )
-                await self.event_bus.dispatch(
-                    event_type=BusEventType.CLIENT_LAYOUT_UPDATED,
-                    data=ClientLayoutUpdatedEvent(
-                        client_uid=client.uid,
-                        edge_bindings=edge_bindings,
-                        intra_client_bindings=intra_client_bindings,
-                        client_monitors=[m.to_dict() for m in client.monitors],
-                    ),
-                )
-            except Exception as e:
-                self._logger.warning(
-                    f"Failed to refresh bindings for "
-                    f"{client.get_net_id()} after monitor change ({e})"
-                )
 
     async def _monitor_watch_loop(self) -> None:
         """Background poller that surfaces server-monitor topology changes.
@@ -680,23 +565,20 @@ class Server:
                     f"{len(monitors)} monitor(s) now connected"
                 )
                 # Refresh the mouse layer's cached local geometry BEFORE
-                # reconciling: the listener/controller re-read Screen, so
-                # the CLIENT_LAYOUT_UPDATED that reconciliation dispatches
+                # resolving: the listener/controller re-read Screen, so
+                # the CLIENT_LAYOUT_UPDATED the resolution dispatches
                 # (and any server_bbox re-push) sees fresh monitor bounds.
                 await self.event_bus.dispatch(
                     event_type=BusEventType.LOCAL_MONITORS_UPDATED,
                     data=None,
                 )
-                orphans = await self._reconcile_layouts_with_monitors(monitors)
+                await self._resolve_and_publish_layout("server_monitors", monitors)
                 try:
                     monitor_dicts = [m.to_dict() for m in monitors]
                 except Exception:
                     monitor_dicts = []
                 await self._send_notification(
-                    MonitorTopologyChangedEvent(
-                        monitors=monitor_dicts,
-                        orphans=orphans,
-                    )
+                    MonitorTopologyChangedEvent(monitors=monitor_dicts)
                 )
             except asyncio.CancelledError:
                 return
@@ -1142,23 +1024,15 @@ class Server:
             self._known_monitors_signature = ()
             startup_monitors = []
 
-        # Drop stored placements that no longer abut any server monitor
-        # (saved against an older monitor layout). ``notify=False``: the
-        # watcher emits MONITOR_TOPOLOGY_CHANGED later only when the live
-        # topology *changes*; the startup pass just cleans up.
+        # The layout in force for the boot-time monitors. The stored intent
+        # is never rewritten: placements that no longer fit are only held
+        # out of routing until they fit again.
         if startup_monitors:
             try:
-                orphans = await self._reconcile_layouts_with_monitors(
-                    startup_monitors, notify=False
-                )
-                if orphans:
-                    self._logger.warning(
-                        f"Dropped {len(orphans)} stored placement(s) that no "
-                        f"longer abut any server monitor on startup"
-                    )
+                await self._resolve_and_publish_layout("start", startup_monitors)
             except Exception as e:
                 self._logger.warning(
-                    "Failed to reconcile layouts at startup", error=str(e)
+                    "Failed to resolve the layout at startup", error=str(e)
                 )
 
         try:
@@ -1629,6 +1503,120 @@ class Server:
         if clipboard_stream:
             await clipboard_stream.stop()
 
+    async def _resolve_and_publish_layout(
+        self, trigger: str, server_monitors=None, force_uid: Optional[str] = None
+    ) -> "LayoutResolution":
+        """Recompute the layout in force and push the bindings of every client it changed.
+
+        Never takes a per-client lock: callers may hold theirs, and this lock
+        is always taken last.
+        """
+        from utils.screen import ClientLayoutInput, resolve_layout
+
+        async with self._layout_lock:
+            if server_monitors is None:
+                server_monitors = self._server_monitors()
+            prev = self._layout_resolution
+            clients = [c for c in self.config.get_clients() if c.uid]
+            inputs = [
+                ClientLayoutInput(
+                    uid=c.uid,
+                    intent=tuple(c.placements),
+                    monitor_ids=c.monitor_ids,
+                    previous=(
+                        tuple(prev.effective[c.uid])
+                        if prev and c.uid in prev.effective
+                        else None
+                    ),
+                    previous_inactive=(
+                        frozenset(prev.inactive.get(c.uid, ())) if prev else frozenset()
+                    ),
+                )
+                for c in clients
+            ]
+            res = resolve_layout(server_monitors, inputs)
+            self._layout_resolution = res
+
+            # Bindings depend on the server monitors too, not only on the placements.
+            signature = self._monitors_signature(server_monitors)
+            monitors_changed = signature != self._layout_monitors_signature
+            self._layout_monitors_signature = signature
+            for c in clients:
+                changed = (
+                    prev is None
+                    or monitors_changed
+                    or prev.effective.get(c.uid) != res.effective.get(c.uid)
+                )
+                # The caller's own client always gets its bindings, as before.
+                if c.uid == force_uid or (c.is_connected and changed):
+                    await self._dispatch_layout(c, server_monitors)
+
+            if prev is None or prev.resolution_id != res.resolution_id:
+                self._log_layout(res, trigger)
+                await self._send_notification(
+                    LayoutStatusChangedEvent(self.get_layout_status())
+                )
+            return res
+
+    def _placements_in_force(self, client: ClientObj) -> Optional[list[Placement]]:
+        """None lets ClientObj fall back to the legacy position; only an empty intent may."""
+        if not client.placements or self._layout_resolution is None:
+            return None
+        return self._layout_resolution.effective.get(client.uid, [])
+
+    def _bindings_for(
+        self, client: ClientObj, server_monitors
+    ) -> tuple[list[dict], list[dict]]:
+        """Edge and intra-client bindings of the layout in force."""
+        placements = self._placements_in_force(client)
+        edge = [
+            eb.to_dict() for eb in client.get_edge_bindings(server_monitors, placements)
+        ]
+        return edge, client.get_intra_client_bindings(server_monitors, placements)
+
+    async def _dispatch_layout(self, client: ClientObj, server_monitors) -> None:
+        """The only place that sends CLIENT_LAYOUT_UPDATED."""
+        edge, intra = self._bindings_for(client, server_monitors)
+        await self.event_bus.dispatch(
+            event_type=BusEventType.CLIENT_LAYOUT_UPDATED,
+            data=ClientLayoutUpdatedEvent(
+                client_uid=client.uid,
+                edge_bindings=edge,
+                intra_client_bindings=intra,
+                client_monitors=[m.to_dict() for m in client.monitors],
+            ),
+        )
+
+    def _log_layout(self, res: "LayoutResolution", trigger: str) -> None:
+        from utils.screen import IssueState, describe_issue
+
+        for i in res.issues:
+            log = (
+                self._logger.warning
+                if i.state is IssueState.ERROR
+                else self._logger.info
+            )
+            log(
+                "Layout issue",
+                trigger=trigger,
+                state=str(i.state),
+                kind=str(i.kind),
+                client=i.client_uid,
+                monitor=i.client_monitor_id,
+                delta=i.delta,
+                detail=describe_issue(i.kind, i.client_monitor_id, i.other),
+            )
+        if not res.issues:
+            self._logger.info("Layout clean", trigger=trigger)
+
+    def get_layout_status(self) -> dict:
+        """Issues of the layout in force: the payload of STATUS and of the notification."""
+        from utils.screen import LayoutResolution
+
+        return (self._layout_resolution or LayoutResolution()).status(
+            self._layout_acked_id
+        )
+
     def _layout_obstacles(
         self, exclude_uid: str, overrides: Optional[dict] = None
     ) -> list:
@@ -1696,17 +1684,18 @@ class Server:
         server_monitors = self._server_monitors(fresh=True)
         # The handshake replaced the monitor list; sizes may have changed
         # while the client was away. save_config below persists the fit.
-        if self._fit_placements_to_monitors(client, server_monitors):
-            try:
-                self.clients_manager.update_client(client)
-            except Exception as e:
-                self._logger.warning(
-                    "Failed to update resized placements", error=str(e)
-                )
-        edge_bindings = [
-            eb.to_dict() for eb in client.get_edge_bindings(server_monitors)
-        ]
-        intra_client_bindings = client.get_intra_client_bindings(server_monitors)
+        async with self._lock_for(client.uid):
+            if self._fit_placements_to_monitors(client, server_monitors):
+                try:
+                    self.clients_manager.update_client(client)
+                except Exception as e:
+                    self._logger.warning(
+                        "Failed to update resized placements", error=str(e)
+                    )
+            await self._resolve_and_publish_layout("client_connected", server_monitors)
+        edge_bindings, intra_client_bindings = self._bindings_for(
+            client, server_monitors
+        )
 
         await self.event_bus.dispatch(
             event_type=BusEventType.CLIENT_CONNECTED,
@@ -1792,14 +1781,13 @@ class Server:
           2. Parse the wire monitor dicts into MonitorInfo (drop malformed).
           3. Detect whether anything actually changed - reconnects send
              the same list, no need to recompute then.
-          4. Reconcile stored placements against the new monitor ids.
-             Placements pointing to a removed monitor are dropped; the
-             rest are kept as-is.
-          5. Refresh the cached edge / intra bindings on the listener
-             via ``CLIENT_LAYOUT_UPDATED`` so the next crossing uses
-             the new topology without forcing a reconnect.
-          6. Notify the GUI so the layout editor can show which (if
-             any) placements were orphaned.
+          4. Fit the placements to the new monitor sizes. Nothing is
+             dropped: a placement whose monitor went away is held out
+             of routing by the resolver until the monitor comes back.
+          5. Resolve the layout in force and refresh the cached edge /
+             intra bindings on the listener via ``CLIENT_LAYOUT_UPDATED``
+             so the next crossing uses the new topology without a reconnect.
+          6. Notify the GUI so the layout editor refreshes.
         """
         if data is None or not data.client_uid:
             return
@@ -1845,26 +1833,6 @@ class Server:
         client.monitors = new_monitors
 
         server_monitors = self._server_monitors()
-
-        # Drop placements whose ``client_monitor_id`` is no longer
-        # advertised; the rest follow their monitor's new size.
-        known_ids = {m.monitor_id for m in new_monitors}
-        orphans: list[dict] = []
-        kept: list[Placement] = []
-        for p in client.placements:
-            if p.client_monitor_id in known_ids:
-                kept.append(p)
-            else:
-                orphans.append(
-                    {
-                        "client_uid": client.uid,
-                        "client_net_id": client.get_net_id(),
-                        "placement": p.to_dict(),
-                    }
-                )
-
-        if orphans:
-            client.placements = kept
         self._fit_placements_to_monitors(client, server_monitors)
 
         try:
@@ -1885,18 +1853,8 @@ class Server:
         # Refresh the listener's edge-binding cache so the next
         # crossing routes against the new monitor topology.
         try:
-            edge_bindings = [
-                eb.to_dict() for eb in client.get_edge_bindings(server_monitors)
-            ]
-            intra_client_bindings = client.get_intra_client_bindings(server_monitors)
-            await self.event_bus.dispatch(
-                event_type=BusEventType.CLIENT_LAYOUT_UPDATED,
-                data=ClientLayoutUpdatedEvent(
-                    client_uid=client.uid,
-                    edge_bindings=edge_bindings,
-                    intra_client_bindings=intra_client_bindings,
-                    client_monitors=[m.to_dict() for m in client.monitors],
-                ),
+            await self._resolve_and_publish_layout(
+                "client_monitors", server_monitors, force_uid=client.uid
             )
         except Exception as e:
             self._logger.warning(
@@ -1913,7 +1871,6 @@ class Server:
         await self._send_notification(
             MonitorTopologyChangedEvent(
                 monitors=monitor_dicts,
-                orphans=orphans,
                 source_kind="client",
                 client_uid=client.uid,
                 client_net_id=client.get_net_id() or "",
