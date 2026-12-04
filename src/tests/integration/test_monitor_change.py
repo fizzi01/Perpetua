@@ -24,6 +24,7 @@ from event import (
 )
 from model.client import ClientObj
 from model.monitor import MonitorInfo
+from model.placement import Placement
 
 from tests.integration.harness import build_bridge
 
@@ -43,15 +44,7 @@ def _client_with_two_monitors(uid="client1"):
     ]
     # Monitor 1 placed to the RIGHT of the server monitor (abuts its right
     # edge at workspace_x=1920); monitor 0 unplaced.
-    placements = [
-        {
-            "client_monitor_id": 1,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
-    ]
+    placements = [Placement(1, 1920, 0, 1920, 1080)]
     return ClientObj(
         uid=uid,
         hostname="clienthost",
@@ -185,7 +178,7 @@ async def test_reconcile_repushes_topology_when_bindings_survive():
             if et == BusEventType.ACTIVE_SCREEN_CHANGED and d.active_screen is None
         ]
         # The placement survived.
-        assert any(p["client_monitor_id"] == 1 for p in client_obj.placements)
+        assert any(p.client_monitor_id == 1 for p in client_obj.placements)
         # Client received the refreshed topology over the command stream.
         assert h.client.mouse._edge_bindings, "topology should have been re-pushed"
         assert h.client.mouse._server_bbox == (0, 0, 1920, 1080)
@@ -348,15 +341,7 @@ def _single_monitor_client(uid, hostname):
                 monitor_id=0, min_x=0, min_y=0, max_x=1920, max_y=1080, is_primary=True
             )
         ],
-        placements=[
-            {
-                "client_monitor_id": 0,
-                "workspace_x": -1920,
-                "workspace_y": 0,
-                "width": 1920,
-                "height": 1080,
-            }
-        ],
+        placements=[Placement(0, -1920, 0, 1920, 1080)],
     )
 
 
@@ -390,7 +375,7 @@ async def test_multi_client_reconcile_isolates_other_client():
         assert [m.monitor_id for m in client_a.monitors] == [0]
         # B untouched: same placement, same monitors.
         assert len(client_b.placements) == 1
-        assert client_b.placements[0]["client_monitor_id"] == 0
+        assert client_b.placements[0].client_monitor_id == 0
         assert [m.monitor_id for m in client_b.monitors] == [0]
 
         seen = {et for et, _ in events}

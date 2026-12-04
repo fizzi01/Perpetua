@@ -24,6 +24,7 @@ import pytest
 
 from input.mouse._routing import AbsolutePointerTracker, Position, Return
 from model.monitor import MonitorInfo
+from model.placement import Placement
 from utils.screen._monitor import compute_edge_bindings, compute_intra_client_bindings
 
 SERVER = [MonitorInfo(0, 0, 0, 1920, 1080, True)]
@@ -44,13 +45,7 @@ def _tracker(client_monitors, placements):
 def right_of_server():
     """One 1280x800 client monitor placed right of the server."""
     mon = MonitorInfo(0, 0, 0, 1280, 800, True)
-    placement = {
-        "client_monitor_id": 0,
-        "workspace_x": 1920,
-        "workspace_y": 0,
-        "width": 1280,
-        "height": 800,
-    }
+    placement = Placement(0, 1920, 0, 1280, 800)
     return _tracker([mon], [placement])
 
 
@@ -114,13 +109,7 @@ class TestReturn:
         # Entered from the top (hotkey-style lock on another edge): the left
         # edge is bound and not locked, so one move through it returns.
         mon = MonitorInfo(0, 0, 0, 1280, 800, True)
-        placement = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1280,
-            "height": 800,
-        }
+        placement = Placement(0, 1920, 0, 1280, 800)
         t = _tracker([mon], [placement])
         t.activate(0, 0.002, 0.5, "top")
         assert isinstance(t.move(-10, 0), Return)
@@ -131,20 +120,8 @@ class TestIntraClient:
         left = MonitorInfo(0, 0, 0, 1280, 800, True)
         right = MonitorInfo(1, 1280, 0, 2560, 800)
         placements = [
-            {
-                "client_monitor_id": 0,
-                "workspace_x": 1920,
-                "workspace_y": 0,
-                "width": 1280,
-                "height": 800,
-            },
-            {
-                "client_monitor_id": 1,
-                "workspace_x": 3200,
-                "workspace_y": 0,
-                "width": 1280,
-                "height": 800,
-            },
+            Placement(0, 1920, 0, 1280, 800),
+            Placement(1, 3200, 0, 1280, 800),
         ]
         t = _tracker([left, right], placements)
         t.activate(0, -1, -1, None)
@@ -161,20 +138,8 @@ class TestIntraClient:
         big = MonitorInfo(0, 0, 0, 1280, 1000, True)
         small = MonitorInfo(1, 1280, 0, 2280, 600)
         placements = [
-            {
-                "client_monitor_id": 0,
-                "workspace_x": 1920,
-                "workspace_y": 0,
-                "width": 1280,
-                "height": 1000,
-            },
-            {
-                "client_monitor_id": 1,
-                "workspace_x": 3200,
-                "workspace_y": 0,
-                "width": 1000,
-                "height": 600,
-            },
+            Placement(0, 1920, 0, 1280, 1000),
+            Placement(1, 3200, 0, 1000, 600),
         ]
         t = _tracker([big, small], placements)
         t.activate(0, -1, -1, None)

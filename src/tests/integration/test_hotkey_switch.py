@@ -25,6 +25,7 @@ command bridge.
 
 import pytest
 
+from model.placement import Placement
 from event import (
     BusEventType,
     ClientLayoutUpdatedEvent,
@@ -41,20 +42,8 @@ from tests.integration.test_topology import _1080P, _bindings_for, _server_monit
 def _edge_placement(server_edge):
     """A client placement abutting one server edge of the 1080p monitor."""
     return {
-        "left": {
-            "client_monitor_id": 0,
-            "workspace_x": -1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        },
-        "right": {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        },
+        "left": Placement(0, -1920, 0, 1920, 1080),
+        "right": Placement(0, 1920, 0, 1920, 1080),
     }[server_edge]
 
 

@@ -25,6 +25,7 @@ import pytest
 from event import ClientMonitorsUpdatedEvent
 from model.client import ClientObj
 from model.monitor import MonitorInfo
+from model.placement import Placement
 from service.server import Server
 from utils.screen import Screen, compute_edge_bindings, resize_placement
 
@@ -32,32 +33,26 @@ SERVER = [MonitorInfo(0, 0, 0, 1920, 1080, is_primary=True)]
 
 
 def _placement(x, y, w, h, mid=0):
-    return {
-        "client_monitor_id": mid,
-        "workspace_x": x,
-        "workspace_y": y,
-        "width": w,
-        "height": h,
-    }
+    return Placement(mid, x, y, w, h)
 
 
 class TestResizePlacement:
     def test_left_of_the_server_keeps_its_right_edge(self):
         p = resize_placement(_placement(-1280, 0, 1280, 800), 1440, 900, SERVER)
-        assert (p["workspace_x"], p["workspace_y"]) == (-1440, 0)
-        assert (p["width"], p["height"]) == (1440, 900)
+        assert (p.workspace_x, p.workspace_y) == (-1440, 0)
+        assert (p.width, p.height) == (1440, 900)
 
     def test_right_of_the_server_keeps_its_left_edge(self):
         p = resize_placement(_placement(1920, 100, 1280, 800), 960, 600, SERVER)
-        assert (p["workspace_x"], p["workspace_y"]) == (1920, 100)
+        assert (p.workspace_x, p.workspace_y) == (1920, 100)
 
     def test_above_the_server_keeps_its_bottom_edge(self):
         p = resize_placement(_placement(0, -800, 1280, 800), 1440, 900, SERVER)
-        assert (p["workspace_x"], p["workspace_y"]) == (0, -900)
+        assert (p.workspace_x, p.workspace_y) == (0, -900)
 
     def test_below_the_server_keeps_its_top_edge(self):
         p = resize_placement(_placement(0, 1080, 1280, 800), 1440, 900, SERVER)
-        assert (p["workspace_x"], p["workspace_y"]) == (0, 1080)
+        assert (p.workspace_x, p.workspace_y) == (0, 1080)
 
     @pytest.mark.parametrize(
         "start",
@@ -69,9 +64,10 @@ class TestResizePlacement:
         p = resize_placement(_placement(*start, 1280, 800), *size, SERVER)
         assert compute_edge_bindings(p, SERVER)
 
-    def test_other_keys_survive(self):
-        p = resize_placement(dict(_placement(1920, 0, 10, 10), extra=1), 20, 20, SERVER)
-        assert p["extra"] == 1
+    def test_other_fields_survive(self):
+        # A Placement has no extra keys: the field that is not geometry is the monitor id.
+        p = resize_placement(_placement(1920, 0, 10, 10, mid=5), 20, 20, SERVER)
+        assert p.client_monitor_id == 5
 
 
 def _client(monitors, placements):

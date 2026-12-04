@@ -20,6 +20,8 @@ from typing import Optional
 from pynput.keyboard import Key, KeyCode
 import enum
 from collections import deque
+
+from model.geometry import Edge
 from typing import Callable
 
 
@@ -197,19 +199,21 @@ class EdgeDetector:
         # in that direction at the orthogonal coordinate.
         x_edge = None
         x_axis_sign = 0
-        if x <= monitor.min_x and not layout.has_neighbor_left(monitor, y):
+        if x <= monitor.min_x and not layout.has_neighbor(monitor, Edge.LEFT, y):
             x_edge = ScreenEdge.LEFT
             x_axis_sign = -1
-        elif x >= monitor.max_x - 1 and not layout.has_neighbor_right(monitor, y):
+        elif x >= monitor.max_x - 1 and not layout.has_neighbor(monitor, Edge.RIGHT, y):
             x_edge = ScreenEdge.RIGHT
             x_axis_sign = 1
 
         y_edge = None
         y_axis_sign = 0
-        if y <= monitor.min_y and not layout.has_neighbor_top(monitor, x):
+        if y <= monitor.min_y and not layout.has_neighbor(monitor, Edge.TOP, x):
             y_edge = ScreenEdge.TOP
             y_axis_sign = -1
-        elif y >= monitor.max_y - 1 and not layout.has_neighbor_bottom(monitor, x):
+        elif y >= monitor.max_y - 1 and not layout.has_neighbor(
+            monitor, Edge.BOTTOM, x
+        ):
             y_edge = ScreenEdge.BOTTOM
             y_axis_sign = 1
 

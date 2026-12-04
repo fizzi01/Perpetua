@@ -2399,7 +2399,7 @@ class Daemon:
                 result_data={
                     "client_uid": updated.uid,
                     "net_id": updated.get_net_id(),
-                    "placements": list(updated.placements),
+                    "placements": [p.to_dict() for p in updated.placements],
                 },
             )
         except Exception as e:

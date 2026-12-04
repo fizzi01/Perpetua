@@ -29,6 +29,7 @@ from ._monitor import (
     MonitorLayout,
     compute_edge_bindings,
     compute_intra_client_bindings,
+    fit_placements,
     reconcile_bindings_with_client_monitors,
     resize_placement,
 )
@@ -55,5 +56,6 @@ __all__ = [
     "EdgeBinding",
     "compute_edge_bindings",
     "compute_intra_client_bindings",
+    "fit_placements",
     "resize_placement",
 ]

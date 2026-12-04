@@ -28,6 +28,7 @@ from typing import Optional, Dict, List, Tuple, Callable, Awaitable
 
 from config import ApplicationConfig, ServerConfig
 from model.client import ClientObj, ClientsManager, ScreenPosition
+from model.placement import Placement
 from event.bus import AsyncEventBus
 from event.notification import (
     NotificationEvent,
@@ -407,7 +408,7 @@ class Server:
     async def set_client_layout(
         self,
         uid: str,
-        placements: list[dict],
+        placements: list[dict | Placement],
         auto_save: bool = True,
     ) -> ClientObj:
         """Replace the multi-monitor placements of one client.
@@ -425,67 +426,29 @@ class Server:
             return await self._set_client_layout_locked(client, placements, auto_save)
 
     async def _set_client_layout_locked(
-        self, client: ClientObj, placements: list[dict], auto_save: bool
+        self, client: ClientObj, placements: list[dict | Placement], auto_save: bool
     ) -> ClientObj:
         # ------------------------------------------------------------------
         # Validation
         # ------------------------------------------------------------------
-        from utils.screen import Screen
+        from utils.screen import compute_edge_bindings
 
-        normalized: list[dict] = []
-        for raw in placements or []:
-            try:
-                width = int(raw["width"])
-                height = int(raw["height"])
-            except (KeyError, TypeError, ValueError):
-                raise ValueError(f"Placement missing width/height: {raw!r}")
-            if width <= 0 or height <= 0:
-                raise ValueError(f"Placement has non-positive size: {raw!r}")
-            normalized.append(
-                {
-                    "client_monitor_id": int(raw.get("client_monitor_id", 0)),
-                    "workspace_x": int(raw.get("workspace_x", 0)),
-                    "workspace_y": int(raw.get("workspace_y", 0)),
-                    "width": width,
-                    "height": height,
-                }
-            )
-
-        def _rects_overlap(a: dict, b: dict) -> bool:
-            ax2 = a["workspace_x"] + a["width"]
-            ay2 = a["workspace_y"] + a["height"]
-            bx2 = b["workspace_x"] + b["width"]
-            by2 = b["workspace_y"] + b["height"]
-            return not (
-                ax2 <= b["workspace_x"]
-                or bx2 <= a["workspace_x"]
-                or ay2 <= b["workspace_y"]
-                or by2 <= a["workspace_y"]
-            )
+        normalized = [Placement.coerce(raw) for raw in placements or []]
 
         # Self-overlap.
         for i, a in enumerate(normalized):
             for b in normalized[i + 1 :]:
-                if _rects_overlap(a, b):
+                if a.overlaps(b):
                     raise ValueError(
                         f"Placements of {client.get_net_id()} overlap each other: "
                         f"{a} vs {b}"
                     )
 
         # Overlap with server monitors.
-        try:
-            server_monitors = Screen.get_monitors_cached()
-        except Exception:
-            server_monitors = []
+        server_monitors = self._server_monitors()
         for m in server_monitors:
-            sm = {
-                "workspace_x": m.min_x,
-                "workspace_y": m.min_y,
-                "width": m.max_x - m.min_x,
-                "height": m.max_y - m.min_y,
-            }
             for p in normalized:
-                if _rects_overlap(p, sm):
+                if p.overlaps(m):
                     raise ValueError(
                         f"Placement {p} overlaps server monitor #{m.monitor_id}"
                     )
@@ -495,17 +458,11 @@ class Server:
         # (A↔server, B↔A but B not touching the server) are forbidden
         # because the cursor's reverse routing has nowhere to land back
         # to the server when it leaves B's outer edge.
-        if server_monitors and normalized:
-            from utils.screen import compute_edge_bindings
-
+        if server_monitors:
             for p in normalized:
-                try:
-                    bindings = compute_edge_bindings(p, server_monitors)
-                except Exception:
-                    bindings = []
-                if not bindings:
+                if not compute_edge_bindings(p, server_monitors):
                     raise ValueError(
-                        f"Placement for client_monitor_id={p['client_monitor_id']} "
+                        f"Placement for client_monitor_id={p.client_monitor_id} "
                         f"is not adjacent to any server monitor. Every client "
                         f"placement must share at least one edge with the server."
                     )
@@ -515,19 +472,11 @@ class Server:
             if other is client or (client.uid and other.uid == client.uid):
                 continue
             for op in other.placements:
-                op_norm = {
-                    "workspace_x": int(op.get("workspace_x", 0)),
-                    "workspace_y": int(op.get("workspace_y", 0)),
-                    "width": int(op.get("width", 0)),
-                    "height": int(op.get("height", 0)),
-                }
-                if op_norm["width"] <= 0 or op_norm["height"] <= 0:
-                    continue
                 for p in normalized:
-                    if _rects_overlap(p, op_norm):
+                    if p.overlaps(op):
                         raise ValueError(
                             f"Placement {p} overlaps {other.get_net_id()}'s "
-                            f"placement {op_norm}"
+                            f"placement {op}"
                         )
 
         # Commit.
@@ -644,14 +593,10 @@ class Server:
         # monitor on at least one edge. Chained client-only hops are
         # rejected here so the cursor's return path back to the
         # server is well-defined for every placed monitor.
-        kept: list[dict] = []
-        dropped: list[dict] = []
+        kept: list[Placement] = []
+        dropped: list[Placement] = []
         for p in placements:
-            try:
-                bindings = compute_edge_bindings(p, server_monitors)
-            except Exception:
-                bindings = []
-            if bindings:
+            if compute_edge_bindings(p, server_monitors):
                 kept.append(p)
             else:
                 dropped.append(p)
@@ -664,7 +609,7 @@ class Server:
                 {
                     "client_uid": client.uid,
                     "client_net_id": client.get_net_id(),
-                    "placement": dict(p),
+                    "placement": p.to_dict(),
                 }
             )
 
@@ -1685,6 +1630,18 @@ class Server:
         if clipboard_stream:
             await clipboard_stream.stop()
 
+    def _server_monitors(self, fresh: bool = False) -> list:
+        """Server monitors from the cache, or empty when they cannot be read."""
+        from utils.screen import Screen
+        from utils.screen._base import invalidate_monitors_cache
+
+        try:
+            if fresh:
+                invalidate_monitors_cache()
+            return Screen.get_monitors_cached()
+        except Exception:
+            return []
+
     def _fit_placements_to_monitors(self, client: ClientObj, server_monitors) -> bool:
         """Give each placement its client monitor's current size.
 
@@ -1692,25 +1649,10 @@ class Server:
         later resolution or scale change on the client has to reach it here;
         the editor draws the stored size. The workspace position stays.
         """
-        from utils.screen import resize_placement
+        from utils.screen import fit_placements
 
-        sizes = {m.monitor_id: (m.width, m.height) for m in client.monitors or []}
-        changed = False
-        fitted: list[dict] = []
-        for p in client.placements or []:
-            try:
-                size = sizes.get(int(p.get("client_monitor_id")))
-            except (TypeError, ValueError):
-                size = None
-            if (
-                size is not None
-                and size[0] > 0
-                and size[1] > 0
-                and (p.get("width"), p.get("height")) != size
-            ):
-                p = resize_placement(p, size[0], size[1], server_monitors)
-                changed = True
-            fitted.append(p)
+        fitted = fit_placements(client.placements, client.monitors, server_monitors)
+        changed = fitted != client.placements
         if changed:
             client.placements = fitted
             self._logger.info(
@@ -1727,14 +1669,7 @@ class Server:
         # window could otherwise get bindings computed against a stale
         # server topology. Refreshing here also repopulates the shared
         # cache for subsequent hot reads.
-        try:
-            from utils.screen import Screen
-            from utils.screen._base import invalidate_monitors_cache
-
-            invalidate_monitors_cache()
-            server_monitors = Screen.get_monitors_cached()
-        except Exception:
-            server_monitors = []
+        server_monitors = self._server_monitors(fresh=True)
         # The handshake replaced the monitor list; sizes may have changed
         # while the client was away. save_config below persists the fit.
         if self._fit_placements_to_monitors(client, server_monitors):
@@ -1860,7 +1795,6 @@ class Server:
         self, client: ClientObj, data: ClientMonitorsUpdatedEvent
     ) -> None:
         from model.monitor import MonitorInfo
-        from utils.screen import Screen
 
         new_monitors: list[MonitorInfo] = []
         for m in data.monitors or []:
@@ -1886,36 +1820,22 @@ class Server:
 
         client.monitors = new_monitors
 
-        try:
-            server_monitors = Screen.get_monitors_cached()
-        except Exception:
-            server_monitors = []
+        server_monitors = self._server_monitors()
 
         # Drop placements whose ``client_monitor_id`` is no longer
         # advertised; the rest follow their monitor's new size.
         known_ids = {m.monitor_id for m in new_monitors}
         orphans: list[dict] = []
-        kept: list[dict] = []
-        for p in list(client.placements or []):
-            try:
-                pid = int(p.get("client_monitor_id"))
-            except (TypeError, ValueError):
-                orphans.append(
-                    {
-                        "client_uid": client.uid,
-                        "client_net_id": client.get_net_id(),
-                        "placement": dict(p),
-                    }
-                )
-                continue
-            if pid in known_ids:
+        kept: list[Placement] = []
+        for p in client.placements:
+            if p.client_monitor_id in known_ids:
                 kept.append(p)
             else:
                 orphans.append(
                     {
                         "client_uid": client.uid,
                         "client_net_id": client.get_net_id(),
-                        "placement": dict(p),
+                        "placement": p.to_dict(),
                     }
                 )
 
