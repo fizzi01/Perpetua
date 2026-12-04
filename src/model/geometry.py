@@ -17,7 +17,7 @@
 """Box geometry shared by server monitors and client placements (server workspace coordinates)."""
 
 from enum import StrEnum
-from typing import Iterable, Protocol
+from typing import Iterable, Optional, Protocol
 
 #: Gap still counted as a shared edge (rounding between scaled displays).
 ABUTMENT_TOLERANCE_PX = 2
@@ -30,6 +30,14 @@ class Edge(StrEnum):
     RIGHT = "right"
     TOP = "top"
     BOTTOM = "bottom"
+
+    @classmethod
+    def parse(cls, value: object) -> "Optional[Edge]":
+        """The edge named by ``value``, or None when it names none."""
+        try:
+            return cls(value)
+        except ValueError:
+            return None
 
     @property
     def opposite(self) -> "Edge":

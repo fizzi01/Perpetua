@@ -425,7 +425,7 @@ class TestDirectionalHotkeyRaisesNoDialog:
 
     @pytest.mark.anyio
     async def test_no_controller_is_constructed(self, wayland_listener):
-        from input.utils import ScreenEdge
+        from model.geometry import Edge
         from event import ScreenSwitchDirectionalRequestEvent
 
         wayland_listener._listening = True
@@ -433,7 +433,7 @@ class TestDirectionalHotkeyRaisesNoDialog:
 
         with patch("input.mouse.backend.MouseController") as controller_cls:
             await wayland_listener._on_hotkey_directional(
-                ScreenSwitchDirectionalRequestEvent(edge=ScreenEdge.RIGHT)
+                ScreenSwitchDirectionalRequestEvent(edge=Edge.RIGHT)
             )
 
         controller_cls.assert_not_called()

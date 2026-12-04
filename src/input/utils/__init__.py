@@ -34,13 +34,6 @@ class ButtonMapping(enum.Enum):
     right = 3
 
 
-class ScreenEdge(enum.Enum):
-    LEFT = 1
-    RIGHT = 2
-    TOP = 3
-    BOTTOM = 4
-
-
 def _as_bbox(screen_size: tuple) -> tuple[int, int, int, int]:
     """Normalize ``(w, h)`` or ``(min_x, min_y, max_x, max_y)`` to a bbox."""
     if len(screen_size) == 4:
@@ -97,7 +90,7 @@ class EdgeDetector:
         screen_size,
         is_dragging: bool,
         direction_ratio: float = 0.85,
-    ) -> Optional[ScreenEdge]:
+    ) -> Optional[Edge]:
         """Return the edge the cursor is heading into, if any.
 
         With a :class:`MonitorLayout` an edge "counts" only if no
@@ -126,19 +119,19 @@ class EdgeDetector:
         x_edge = None
         x_axis_sign = 0
         if x <= min_x:
-            x_edge = ScreenEdge.LEFT
+            x_edge = Edge.LEFT
             x_axis_sign = -1
         elif x >= max_x - 1:
-            x_edge = ScreenEdge.RIGHT
+            x_edge = Edge.RIGHT
             x_axis_sign = 1
 
         y_edge = None
         y_axis_sign = 0
         if y <= min_y:
-            y_edge = ScreenEdge.TOP
+            y_edge = Edge.TOP
             y_axis_sign = -1
         elif y >= max_y - 1:
-            y_edge = ScreenEdge.BOTTOM
+            y_edge = Edge.BOTTOM
             y_axis_sign = 1
 
         if x_edge is None and y_edge is None:
@@ -176,7 +169,7 @@ class EdgeDetector:
         y: float | int,
         layout,
         direction_ratio: float,
-    ) -> Optional[ScreenEdge]:
+    ) -> Optional[Edge]:
         """Per-monitor variant of :meth:`is_at_edge` for MonitorLayout."""
         # Cursor may sit in a dead zone (L-shaped layout) or just shy of
         # a monitor edge — snap to the closest monitor.
@@ -200,21 +193,21 @@ class EdgeDetector:
         x_edge = None
         x_axis_sign = 0
         if x <= monitor.min_x and not layout.has_neighbor(monitor, Edge.LEFT, y):
-            x_edge = ScreenEdge.LEFT
+            x_edge = Edge.LEFT
             x_axis_sign = -1
         elif x >= monitor.max_x - 1 and not layout.has_neighbor(monitor, Edge.RIGHT, y):
-            x_edge = ScreenEdge.RIGHT
+            x_edge = Edge.RIGHT
             x_axis_sign = 1
 
         y_edge = None
         y_axis_sign = 0
         if y <= monitor.min_y and not layout.has_neighbor(monitor, Edge.TOP, x):
-            y_edge = ScreenEdge.TOP
+            y_edge = Edge.TOP
             y_axis_sign = -1
         elif y >= monitor.max_y - 1 and not layout.has_neighbor(
             monitor, Edge.BOTTOM, x
         ):
-            y_edge = ScreenEdge.BOTTOM
+            y_edge = Edge.BOTTOM
             y_axis_sign = 1
 
         if x_edge is None and y_edge is None:
@@ -237,7 +230,7 @@ class EdgeDetector:
         y: float | int,
         screen_size: tuple,
         is_dragging: bool,
-        callbacks: dict[ScreenEdge, Callable],
+        callbacks: dict[Edge, Callable],
     ):
         """Invoke the matching callback when the cursor hits a screen edge."""
         edge = self.is_at_edge(movement_history, x, y, screen_size, is_dragging)

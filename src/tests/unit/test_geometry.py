@@ -243,6 +243,11 @@ class TestEdge:
         assert [e.value for e in Edge] == ["left", "right", "top", "bottom"]
         assert Edge("left") is Edge.LEFT and Edge.LEFT == "left"
 
+    def test_parse(self):
+        assert Edge.parse("top") is Edge.TOP and Edge.parse(Edge.TOP) is Edge.TOP
+        assert Edge.parse(None) is None and Edge.parse("") is None
+        assert Edge.parse("diagonal") is None and Edge.parse(3) is None
+
     def test_opposite_outward_vertical(self):
         assert all(e.opposite.opposite is e and e.opposite is not e for e in Edge)
         for e in Edge:

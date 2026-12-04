@@ -25,7 +25,7 @@ import type {
     MonitorPlacement,
 } from "../api/Interface";
 
-// Mirrors utils.screen._monitor's overlap/routing helpers - keep in lock-step with the Python side.
+// Mirrors model.geometry's overlap/adjacency helpers - keep in lock-step with the Python side.
 
 export function slotsOverlap(a: LayoutSlot, b: LayoutSlot): boolean {
     if (a.monitor_id !== b.monitor_id || a.edge !== b.edge) return false;

@@ -33,7 +33,7 @@ from event import (
     ScreenSwitchCycleRequestEvent,
     ScreenSwitchDirectionalRequestEvent,
 )
-from input.utils import ScreenEdge
+from model.geometry import Edge
 
 from tests.integration.harness import build_bridge
 from tests.integration.test_topology import _1080P, _bindings_for, _server_monitors
@@ -74,7 +74,7 @@ async def test_directional_hotkey_activates_neighbour():
         # No client above the server -> a TOP directional resolves nothing.
         await h.server_bus.dispatch(
             event_type=BusEventType.SCREEN_SWITCH_DIRECTIONAL_REQUEST,
-            data=ScreenSwitchDirectionalRequestEvent(edge=ScreenEdge.TOP),
+            data=ScreenSwitchDirectionalRequestEvent(edge=Edge.TOP),
         )
         await h.settle(10)
         assert listener._active_client_uid is None
@@ -83,7 +83,7 @@ async def test_directional_hotkey_activates_neighbour():
         # RIGHT directional resolves the client bound off the right edge.
         await h.server_bus.dispatch(
             event_type=BusEventType.SCREEN_SWITCH_DIRECTIONAL_REQUEST,
-            data=ScreenSwitchDirectionalRequestEvent(edge=ScreenEdge.RIGHT),
+            data=ScreenSwitchDirectionalRequestEvent(edge=Edge.RIGHT),
         )
         await h.wait_until(lambda: h.client.mouse._is_active)
 
@@ -135,7 +135,7 @@ async def test_switch_to_server_force_deactivates_client():
         # Activate via a directional hotkey first.
         await h.server_bus.dispatch(
             event_type=BusEventType.SCREEN_SWITCH_DIRECTIONAL_REQUEST,
-            data=ScreenSwitchDirectionalRequestEvent(edge=ScreenEdge.RIGHT),
+            data=ScreenSwitchDirectionalRequestEvent(edge=Edge.RIGHT),
         )
         await h.wait_until(lambda: h.client.mouse._is_active)
 
@@ -166,7 +166,7 @@ async def test_active_client_losing_bindings_returns_to_server():
         # Activate the client via a directional hotkey.
         await h.server_bus.dispatch(
             event_type=BusEventType.SCREEN_SWITCH_DIRECTIONAL_REQUEST,
-            data=ScreenSwitchDirectionalRequestEvent(edge=ScreenEdge.RIGHT),
+            data=ScreenSwitchDirectionalRequestEvent(edge=Edge.RIGHT),
         )
         await h.wait_until(lambda: h.client.mouse._is_active)
         assert listener._active_client_uid == h.client_uid

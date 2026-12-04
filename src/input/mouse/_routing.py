@@ -25,24 +25,20 @@ as absolute coordinates.
 from dataclasses import dataclass
 from typing import Optional, Protocol, Sequence
 
+from model.geometry import Bounds, Edge
+
 #: Distance from the server edge where a returning cursor lands, in px.
 RETURN_EDGE_MARGIN = 6
 #: Outward push needed to leave through the edge the cursor entered by, in px.
 RETURN_PUSH_MARGIN = 12
 
-_OUTWARD = {"left": ("x", -1), "right": ("x", 1), "top": ("y", -1), "bottom": ("y", 1)}
 
-
-class MonitorRect(Protocol):
+class MonitorRect(Bounds, Protocol):
     monitor_id: int
-    min_x: int
-    min_y: int
-    max_x: int
-    max_y: int
 
 
 def _axis_norm(monitor: MonitorRect, edge: str, x: float, y: float) -> float:
-    if edge in ("left", "right"):
+    if Edge(edge).vertical:
         span = max(1, monitor.max_y - monitor.min_y)
         value = (y - monitor.min_y) / span
     else:
@@ -171,16 +167,16 @@ def resolve_intra_warp(
     return None
 
 
-def exit_edge(monitor: MonitorRect, x: float, y: float) -> Optional[str]:
+def exit_edge(monitor: MonitorRect, x: float, y: float) -> Optional[Edge]:
     """Edge of ``monitor`` that ``(x, y)`` lies beyond (half-open box), or None."""
     if x < monitor.min_x:
-        return "left"
+        return Edge.LEFT
     if x >= monitor.max_x:
-        return "right"
+        return Edge.RIGHT
     if y < monitor.min_y:
-        return "top"
+        return Edge.TOP
     if y >= monitor.max_y:
-        return "bottom"
+        return Edge.BOTTOM
     return None
 
 
@@ -219,7 +215,7 @@ class AbsolutePointerTracker:
         self._monitor: Optional[MonitorRect] = None
         self._x = 0.0
         self._y = 0.0
-        self._locked_edge: Optional[str] = None
+        self._locked_edge: Optional[Edge] = None
         self._outward_push = 0.0
 
     @property
@@ -282,7 +278,7 @@ class AbsolutePointerTracker:
         self._x = monitor.min_x + x_norm * width
         self._y = monitor.min_y + y_norm * height
         self._clamp()
-        self._locked_edge = entry_edge
+        self._locked_edge = Edge.parse(entry_edge)
         self._outward_push = 0.0
         return self.position
 
@@ -333,14 +329,14 @@ class AbsolutePointerTracker:
         self._clamp()
         return self.position
 
-    def _update_push(self, edge: Optional[str], dx: float, dy: float) -> None:
+    def _update_push(self, edge: Optional[Edge], dx: float, dy: float) -> None:
         # Mirrors the client: only a continuous push against the entry edge
         # counts. Pushing back in or leaving the edge starts over; sliding
         # along it neither adds nor resets.
         if self._locked_edge is None:
             return
-        axis, sign = _OUTWARD[self._locked_edge]
-        outward = (dx if axis == "x" else dy) * sign
+        ox, oy = self._locked_edge.outward
+        outward = dx * ox + dy * oy
         if edge != self._locked_edge:
             if not (outward == 0 and self._on_edge(self._locked_edge)):
                 self._outward_push = 0.0
@@ -352,14 +348,15 @@ class AbsolutePointerTracker:
                 self._outward_push + outward, float(RETURN_PUSH_MARGIN)
             )
 
-    def _on_edge(self, edge: str) -> bool:
+    def _on_edge(self, edge: Edge) -> bool:
         m = self._monitor
-        return {
-            "left": self._x <= m.min_x,
-            "right": self._x >= m.max_x - 1,
-            "top": self._y <= m.min_y,
-            "bottom": self._y >= m.max_y - 1,
-        }[edge]
+        if edge is Edge.LEFT:
+            return self._x <= m.min_x
+        if edge is Edge.RIGHT:
+            return self._x >= m.max_x - 1
+        if edge is Edge.TOP:
+            return self._y <= m.min_y
+        return self._y >= m.max_y - 1
 
     def _clamp(self) -> None:
         m = self._monitor
