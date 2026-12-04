@@ -24,7 +24,7 @@ import socket
 import sys
 import threading
 
-from typing import Optional, Dict, List, Tuple, Callable, Awaitable
+from typing import TYPE_CHECKING, Optional, Dict, List, Tuple, Callable, Awaitable
 
 from config import ApplicationConfig, ServerConfig
 from model.client import ClientObj, ClientsManager, ScreenPosition
@@ -82,6 +82,9 @@ from utils.crypto.trust import ROLE_CLIENT, TrustStore
 from utils.logging import get_logger
 
 from . import ServiceDiscovery
+
+if TYPE_CHECKING:
+    from utils.screen import LayoutResolution
 
 
 class ServerStartError(Exception):
@@ -191,6 +194,8 @@ class Server:
         # CLIENT_LAYOUT_UPDATED handlers. Locks are created lazily on first
         # access via ``_lock_for`` and dropped when the client is removed.
         self._client_locks: Dict[str, asyncio.Lock] = {}
+        # Layout in force, from the resolver; None until the first resolution.
+        self._layout_resolution: Optional["LayoutResolution"] = None
 
     @property
     def clients_manager(self) -> ClientsManager:
@@ -429,55 +434,49 @@ class Server:
         self, client: ClientObj, placements: list[dict | Placement], auto_save: bool
     ) -> ClientObj:
         # ------------------------------------------------------------------
-        # Validation
+        # Validation: the same rules as the resolver, but strict.
         # ------------------------------------------------------------------
-        from utils.screen import compute_edge_bindings
+        from utils.screen import (
+            IssueKind,
+            find_violations,
+            fit_placements,
+            inactive_reason,
+        )
 
-        normalized = [Placement.coerce(raw) for raw in placements or []]
-
-        # Self-overlap.
-        for i, a in enumerate(normalized):
-            for b in normalized[i + 1 :]:
-                if a.overlaps(b):
-                    raise ValueError(
-                        f"Placements of {client.get_net_id()} overlap each other: "
-                        f"{a} vs {b}"
-                    )
-
-        # Overlap with server monitors.
+        try:
+            incoming = [Placement.coerce(raw) for raw in placements or []]
+        except ValueError as e:
+            raise ValueError(f"{client.get_net_id()}: {e}") from None
         server_monitors = self._server_monitors()
-        for m in server_monitors:
-            for p in normalized:
-                if p.overlaps(m):
-                    raise ValueError(
-                        f"Placement {p} overlaps server monitor #{m.monitor_id}"
-                    )
+        if not server_monitors:
+            raise ValueError("Server monitors unknown: cannot validate the layout")
+        ids = [p.client_monitor_id for p in incoming]
+        dup = next((m for m in ids if ids.count(m) > 1), None)
+        if dup is not None:
+            raise ValueError(f"Monitor {dup} of {client.get_net_id()} is placed twice")
 
-        # Server-adjacency rule: every client monitor must abut at least
-        # one server monitor on a shared edge. Chained client-only hops
-        # (A↔server, B↔A but B not touching the server) are forbidden
-        # because the cursor's reverse routing has nowhere to land back
-        # to the server when it leaves B's outer edge.
-        if server_monitors:
-            for p in normalized:
-                if not compute_edge_bindings(p, server_monitors):
-                    raise ValueError(
-                        f"Placement for client_monitor_id={p.client_monitor_id} "
-                        f"is not adjacent to any server monitor. Every client "
-                        f"placement must share at least one edge with the server."
-                    )
+        stored = {p.client_monitor_id: p for p in client.placements}
+        active: list[Placement] = []
+        ghosts: list[Placement] = []
+        for p in incoming:
+            reason = inactive_reason(p, client.monitor_ids, server_monitors)
+            # A missing client monitor is always kept; a detached one only as it was saved.
+            if reason is IssueKind.UNKNOWN_MONITOR or (
+                reason is IssueKind.DETACHED and stored.get(p.client_monitor_id) == p
+            ):
+                ghosts.append(p)
+            else:
+                active.append(p)
+        active = fit_placements(active, client.monitors, server_monitors)
 
-        # Overlap with OTHER clients' placements.
-        for other in self.config.get_clients():
-            if other is client or (client.uid and other.uid == client.uid):
-                continue
-            for op in other.placements:
-                for p in normalized:
-                    if p.overlaps(op):
-                        raise ValueError(
-                            f"Placement {p} overlaps {other.get_net_id()}'s "
-                            f"placement {op}"
-                        )
+        # Every active placement must share an edge with the server: a chain
+        # through another client monitor has no way back to the server.
+        violations = find_violations(
+            active, server_monitors, self._layout_obstacles(client.uid)
+        )
+        if violations:
+            raise ValueError(f"{client.get_net_id()}: {violations[0].describe()}")
+        normalized = active + ghosts
 
         # Commit.
         client.placements = normalized
@@ -1629,6 +1628,31 @@ class Server:
         clipboard_stream = self._stream_handlers.get(StreamType.CLIPBOARD)
         if clipboard_stream:
             await clipboard_stream.stop()
+
+    def _layout_obstacles(
+        self, exclude_uid: str, overrides: Optional[dict] = None
+    ) -> list:
+        """What a client may not cover: the others' layout in force and their intent, ghosts excluded.
+
+        ``overrides`` replaces the intent of the clients being saved together.
+        """
+        from utils.screen import LayoutResolution, Obstacle
+
+        res = self._layout_resolution or LayoutResolution()
+        out = []
+        for other in self.config.get_clients():
+            if other.uid == exclude_uid:
+                continue
+            inactive = res.inactive.get(other.uid, set())
+            intent = (overrides or {}).get(other.uid, other.placements)
+            in_force = (
+                []
+                if other.uid in (overrides or {})
+                else res.effective.get(other.uid, [])
+            )
+            mine = [p for p in intent if p.client_monitor_id not in inactive]
+            out += [Obstacle(other.uid, p) for p in dict.fromkeys([*in_force, *mine])]
+        return out
 
     def _server_monitors(self, fresh: bool = False) -> list:
         """Server monitors from the cache, or empty when they cannot be read."""
