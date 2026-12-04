@@ -278,6 +278,32 @@ def test_an_error_in_the_layout_is_logged_as_a_warning(monkeypatch):
     assert warned[0]["trigger"] == "client_monitors"
 
 
+def test_the_ack_drops_the_update_dot_for_the_id_shown(monkeypatch):
+    c = _client("c1", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080)])
+    s = _server(monkeypatch, [A, B], [c])
+    asyncio.run(
+        s._resolve_and_publish_layout("server_monitors", server_monitors=[A, B])
+    )
+    shown = s.get_layout_status()
+    assert shown["layout_alert"] == "update"
+    s._send_notification.reset_mock()
+
+    # A stale id: newer changes arrived and still need to be seen.
+    asyncio.run(s.ack_layout_update("stale"))
+    assert s.get_layout_status()["layout_alert"] == "update"
+    s._send_notification.assert_not_awaited()
+
+    for _ in range(2):
+        asyncio.run(s.ack_layout_update(shown["layout_resolution_id"]))
+    status = s.get_layout_status()
+    assert status["layout_alert"] is None
+    assert status["layout_issues"] == shown["layout_issues"]
+    sent = [a.args[0] for a in s._send_notification.await_args_list]
+    assert len(sent) == 1
+    assert isinstance(sent[0], LayoutStatusChangedEvent)
+    assert sent[0].data == status
+
+
 @pytest.mark.xfail(
     strict=True, reason="F6: clients saved together are validated as one picture"
 )

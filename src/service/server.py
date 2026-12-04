@@ -1609,6 +1609,19 @@ class Server:
         if not res.issues:
             self._logger.info("Layout clean", trigger=trigger)
 
+    async def ack_layout_update(self, resolution_id: str) -> None:
+        """The admin saw the automatic changes of ``resolution_id``."""
+        res = self._layout_resolution
+        # A stale id means newer changes arrived: they still need to be seen.
+        if res is None or res.resolution_id != resolution_id:
+            return
+        if self._layout_acked_id == resolution_id:
+            return
+        self._layout_acked_id = resolution_id
+        await self._send_notification(
+            LayoutStatusChangedEvent(self.get_layout_status())
+        )
+
     def get_layout_status(self) -> dict:
         """Issues of the layout in force: the payload of STATUS and of the notification."""
         from utils.screen import LayoutResolution

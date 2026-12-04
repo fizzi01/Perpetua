@@ -105,6 +105,8 @@ pub enum EventType {
     ScreenTransitionStarted,
     ScreenTransitionCompleted,
     MonitorTopologyChanged,
+    // Issues of the layout in force changed (payload: the STATUS layout fields)
+    LayoutStatusChanged,
 
     // Transfer events
     FileTransferStarted,
@@ -194,6 +196,7 @@ pub enum CommandType {
     DenyClient,
     ListPendingApprovals,
     SetClientLayout,
+    AckLayoutUpdate,
 
     // SSL/Certificate management
     EnableSsl,
@@ -314,5 +317,25 @@ impl<'a, T: Event> Parser<'a, T> for EventParser {
         T: Serialize,
     {
         serde_json::to_string(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The daemon's DaemonCommand and NotificationEventType values.
+    #[test]
+    fn layout_names_match_the_daemon() {
+        assert_eq!(
+            TypeToString::to_string(&CommandType::AckLayoutUpdate).unwrap(),
+            "ack_layout_update"
+        );
+        let event: NotificationEvent = serde_json::from_str(
+            r#"{"event_type":"layout_status_changed","data":{"layout_alert":"update"},
+                "timestamp":"t","source":"server","message":null,"metadata":null}"#,
+        )
+        .unwrap();
+        assert_eq!(event.event_type, EventType::LayoutStatusChanged);
     }
 }

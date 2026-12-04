@@ -71,6 +71,11 @@ export function setClientLayout(
     });
 }
 
+/** Tell the daemon the admin saw the automatic layout changes of `resolutionId`. */
+export function ackLayoutUpdate(resolutionId: string): Promise<void> {
+    return invoke(getType(CommandType, CommandType.AckLayoutUpdate), {resolutionId});
+}
+
 export function saveServerConfig(host: string, port: number, sslEnabled: boolean): Promise<void> {
     return invoke(getType(CommandType, CommandType.SetServerConfig), {host, port, sslEnabled});
 }

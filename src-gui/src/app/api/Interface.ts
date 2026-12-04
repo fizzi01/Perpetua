@@ -103,6 +103,8 @@ export enum EventType {
     ScreenTransitionStarted,
     ScreenTransitionCompleted,
     MonitorTopologyChanged,
+    // Issues of the layout in force changed (payload: the STATUS layout fields)
+    LayoutStatusChanged,
 
     // Transfer events
     FileTransferStarted,
@@ -174,6 +176,7 @@ export enum CommandType {
     DenyClient,
     ListPendingApprovals,
     SetClientLayout,
+    AckLayoutUpdate,
 
     // SSL/Certificate management
     EnableSsl,

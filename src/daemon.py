@@ -120,6 +120,7 @@ class DaemonCommand(StrEnum):
     LIST_PENDING_APPROVALS = "list_pending_approvals"
     # Multi-monitor layout (server only)
     SET_CLIENT_LAYOUT = "set_client_layout"
+    ACK_LAYOUT_UPDATE = "ack_layout_update"
 
     # SSL/Certificate management
     ENABLE_SSL = "enable_ssl"
@@ -1643,6 +1644,7 @@ class Daemon:
                 "monitors": server_monitors,
                 "pending_approvals": pending_approvals,
                 "security_info": self._server.get_security_info(),
+                **self._server.get_layout_status(),
             }  # ty:ignore[invalid-assignment]
 
         if self._client_config and self._client:
@@ -2404,6 +2406,23 @@ class Daemon:
             )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
+
+    @CommandHandler.register(DaemonCommand.ACK_LAYOUT_UPDATE)
+    async def _handle_ack_layout_update(self, params: Dict[str, Any]) -> None:
+        """The admin saw the automatic layout changes: drop the blue dot.
+
+        Params: ``resolution_id``, the ``layout_resolution_id`` the GUI showed.
+        """
+        command = DaemonCommand.ACK_LAYOUT_UPDATE.value
+        if not self._server:
+            await self._notification_manager.notify_command_error(
+                command, "Server is not enabled"
+            )
+            return
+        await self._server.ack_layout_update(str(params.get("resolution_id") or ""))
+        await self._notification_manager.notify_command_success(
+            command, "Layout update acknowledged"
+        )
 
     @CommandHandler.register(DaemonCommand.LIST_CLIENTS)
     async def _handle_list_clients(self, params: Dict[str, Any]) -> None:

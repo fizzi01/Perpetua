@@ -154,6 +154,31 @@ pub async fn set_client_layout(
     Ok(())
 }
 
+/// The admin saw the automatic layout changes of `resolution_id`.
+#[tauri::command]
+pub async fn ack_layout_update(
+    resolution_id: String,
+    s: tauri::State<'_, AtomicAsyncWriter>,
+) -> Result<(), String> {
+    let payload = serde_json::json!({ "resolution_id": resolution_id });
+    let command = CommandEvent::build(CommandType::AckLayoutUpdate, &payload.to_string());
+    let command = EventParser::serialize(&command).map_err(|e| {
+        format!(
+            "Failed to serialize {} command: {}",
+            CommandType::AckLayoutUpdate,
+            e
+        )
+    })?;
+    s.send(command).await.map_err(|e| {
+        format!(
+            "Failed to send {} command ({})",
+            CommandType::AckLayoutUpdate,
+            e
+        )
+    })?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn deny_client(
     client_uid: String,
