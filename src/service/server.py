@@ -480,7 +480,8 @@ class Server:
                 )
                 if violations:
                     raise ValueError(
-                        f"{client.get_net_id()}: {violations[0].describe()}"
+                        f"{client.get_net_id()}: "
+                        f"{violations[0].describe(self._client_names())}"
                     )
 
             # Commit.
@@ -488,11 +489,12 @@ class Server:
                 active, ghosts = split[client.uid]
                 client.placements = active + ghosts
                 self.clients_manager.update_client(client)
-                self._logger.info(
-                    "Layout set",
-                    client=client.get_net_id(),
-                    placements=len(client.placements),
-                )
+            self._logger.info(
+                "Layout set",
+                placements={
+                    c.get_net_id() or c.uid: len(c.placements) for c in clients
+                },
+            )
             if auto_save and clients:
                 await self.save_config()
 
@@ -1638,7 +1640,9 @@ class Server:
                 client=i.client_uid,
                 monitor=i.client_monitor_id,
                 delta=i.delta,
-                detail=describe_issue(i.kind, i.client_monitor_id, i.other),
+                detail=describe_issue(
+                    i.kind, i.client_monitor_id, i.other, self._client_names()
+                ),
             )
         if not res.issues:
             self._logger.info("Layout clean", trigger=trigger)
@@ -1661,8 +1665,16 @@ class Server:
         from utils.screen import LayoutResolution
 
         return (self._layout_resolution or LayoutResolution()).status(
-            self._layout_acked_id
+            self._layout_acked_id, self._client_names()
         )
+
+    def _client_names(self) -> dict[str, str]:
+        """Device id to client name, for issue messages; unnamed clients keep their id."""
+        return {
+            c.uid: c.host_name
+            for c in self.config.get_clients()
+            if c.uid and c.host_name
+        }
 
     def _layout_obstacles(
         self, exclude_uid: str, overrides: Optional[dict] = None

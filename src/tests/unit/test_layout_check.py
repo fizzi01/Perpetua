@@ -168,6 +168,18 @@ class TestDescribe:
     def test_every_kind_has_a_text(self):
         assert all(describe_issue(k, 0, {}) for k in IssueKind)
 
+    def test_the_other_client_is_named_when_its_name_is_known(self):
+        other = {"client_uid": "c2", "client_monitor_id": 0}
+        names = {"c2": "desk"}
+        text = "Monitor 2 overlaps client desk"
+        assert describe_issue(IssueKind.OVERLAP_CLIENT, 2, other, names) == text
+        v = Violation(_p(0, 0, mid=2), IssueKind.OVERLAP_CLIENT, other)
+        assert v.describe(names) == text
+        # Unknown name: the device id is the only label there is.
+        assert describe_issue(IssueKind.OVERLAP_CLIENT, 2, other, {}) == (
+            "Monitor 2 overlaps client c2"
+        )
+
 
 # --- Resolver ---
 
@@ -694,3 +706,24 @@ def test_property_a_client_event_never_moves_another_valid_client():
             valid = not any(i.client_uid == uid for i in r0.issues)
             if uid != y and valid:
                 assert set(r.effective[uid]) == set(r0.effective[uid]), (uid, y)
+
+
+def test_status_names_the_other_client_without_changing_the_resolution_id():
+    top = C(
+        "c1",
+        [Placement(0, 1920, 0, 1920, 1080)],
+        previous=[Placement(0, 1920, 0, 1920, 540)],
+    )
+    bottom = C(
+        "c2",
+        [Placement(0, 1920, 540, 1920, 540)],
+        previous=[Placement(0, 1920, 540, 1920, 540)],
+    )
+    res = resolve_layout([A], [top, bottom])
+    named = res.status(None, {"c1": "laptop", "c2": "desk"})
+    messages = [
+        i["message"] for i in named["layout_issues"] if i["kind"] == "overlap_client"
+    ]
+    assert messages and all("c1" not in m and "c2" not in m for m in messages)
+    assert any("desk" in m or "laptop" in m for m in messages)
+    assert named["layout_resolution_id"] == res.status(None)["layout_resolution_id"]

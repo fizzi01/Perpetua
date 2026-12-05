@@ -461,3 +461,77 @@ def test_save_ignores_another_clients_ghost(monkeypatch):
     s._layout_resolution = LayoutResolution(effective={"c2": []}, inactive={"c2": {7}})
     asyncio.run(s.set_client_layout(c1.uid, [_p(1920, 0, 1920, 1080)], True))
     assert c1.placements == [_p(1920, 0, 1920, 1080)]
+
+
+def _named(uid, name, monitors, placements):
+    c = _client(uid, monitors, placements)
+    c.host_name = name
+    return c
+
+
+def test_a_save_error_names_the_other_client(monkeypatch):
+    a = _named("c1", "laptop", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    b = _named("c2", "desk", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    s = _server(monkeypatch, [A], [a, b])
+    with pytest.raises(ValueError) as err:
+        asyncio.run(
+            s.set_layout(
+                {
+                    "c1": [_p(1920, 0, 1920, 1080).to_dict()],
+                    "c2": [_p(1920, 0, 1920, 1080).to_dict()],
+                }
+            )
+        )
+    assert "overlaps client laptop" in str(err.value) or "overlaps client desk" in str(
+        err.value
+    )
+    assert "c1" not in str(err.value).split(":", 1)[1]
+    assert "c2" not in str(err.value).split(":", 1)[1]
+
+
+def test_the_layout_status_and_log_name_the_other_client(monkeypatch):
+    top = _named(
+        "c1", "laptop", [MonitorInfo(0, 0, 0, 1920, 1080)], [_p(1920, 0, 1920, 1080)]
+    )
+    bottom = _named(
+        "c2", "desk", [MonitorInfo(0, 0, 0, 1920, 540)], [_p(1920, 540, 1920, 540)]
+    )
+    s = _server(monkeypatch, [A], [top, bottom])
+    asyncio.run(s._resolve_and_publish_layout("start", server_monitors=[A]))
+    overlaps = [
+        i
+        for i in s.get_layout_status()["layout_issues"]
+        if i["kind"] == "overlap_client"
+    ]
+    assert overlaps
+    for i in overlaps:
+        other = i["other"]["client_uid"]
+        assert {"c1": "laptop", "c2": "desk"}[other] in i["message"]
+        assert other not in i["message"]
+    logged = [
+        c.kwargs.get("detail", "")
+        for c in s._logger.warning.call_args_list + s._logger.info.call_args_list
+        if c.args and c.args[0] == "Layout issue"
+    ]
+    assert any(
+        "overlaps client laptop" in d or "overlaps client desk" in d for d in logged
+    )
+
+
+def test_a_batch_save_is_logged_once(monkeypatch):
+    a = _named("c1", "laptop", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    b = _named("c2", "desk", [MonitorInfo(0, 0, 0, 1920, 1080)], [])
+    s = _server(monkeypatch, [A], [a, b])
+    asyncio.run(
+        s.set_layout(
+            {
+                "c1": [_p(1920, 0, 1920, 1080).to_dict()],
+                "c2": [],
+            }
+        )
+    )
+    saved = [
+        c for c in s._logger.info.call_args_list if c.args and c.args[0] == "Layout set"
+    ]
+    assert len(saved) == 1
+    assert saved[0].kwargs["placements"] == {"laptop": 1, "desk": 0}

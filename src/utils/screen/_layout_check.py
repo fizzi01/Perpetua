@@ -19,7 +19,7 @@
 from dataclasses import dataclass, field
 from enum import StrEnum
 from hashlib import sha1
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 from model.geometry import Edge, bounding_box
 from model.monitor import MonitorInfo
@@ -46,14 +46,22 @@ class IssueState(StrEnum):
 
 
 def describe_issue(
-    kind: IssueKind, client_monitor_id: int, other: Optional[dict]
+    kind: IssueKind,
+    client_monitor_id: int,
+    other: Optional[dict],
+    names: Optional[Mapping[str, str]] = None,
 ) -> str:
-    """The one text for each kind: save errors, the issue list and the logs all use it."""
+    """The one text for each kind: save errors, the issue list and the logs all use it.
+
+    ``names`` maps device ids to client names; an unnamed client shows its id.
+    """
     other = other or {}
+    other_uid = other.get("client_uid")
+    other_client = (names or {}).get(other_uid) or other_uid
     return {
         IssueKind.OVERLAP_SELF: f"Monitor {client_monitor_id} overlaps another monitor of the same client",
         IssueKind.OVERLAP_SERVER: f"Monitor {client_monitor_id} overlaps server monitor #{other.get('server_monitor_id')}",
-        IssueKind.OVERLAP_CLIENT: f"Monitor {client_monitor_id} overlaps client {other.get('client_uid')}",
+        IssueKind.OVERLAP_CLIENT: f"Monitor {client_monitor_id} overlaps client {other_client}",
         IssueKind.DETACHED: f"Monitor {client_monitor_id} is not adjacent to any server monitor",
         IssueKind.UNKNOWN_MONITOR: f"Monitor {client_monitor_id} is not connected to the client",
     }[kind]
@@ -90,8 +98,10 @@ class Violation:
     kind: IssueKind
     other: Optional[dict] = None
 
-    def describe(self) -> str:
-        return describe_issue(self.kind, self.placement.client_monitor_id, self.other)
+    def describe(self, names: Optional[Mapping[str, str]] = None) -> str:
+        return describe_issue(
+            self.kind, self.placement.client_monitor_id, self.other, names
+        )
 
 
 def find_violations(
@@ -155,7 +165,7 @@ class LayoutIssue:
     ) -> "LayoutIssue":
         return cls(uid, v.placement.client_monitor_id, v.kind, state, v.other, delta)
 
-    def to_dict(self) -> dict:
+    def to_dict(self, names: Optional[Mapping[str, str]] = None) -> dict:
         return {
             "client_uid": self.client_uid,
             "client_monitor_id": self.client_monitor_id,
@@ -163,7 +173,9 @@ class LayoutIssue:
             "state": str(self.state),
             "other": self.other,
             "delta": list(self.delta) if self.delta else None,
-            "message": describe_issue(self.kind, self.client_monitor_id, self.other),
+            "message": describe_issue(
+                self.kind, self.client_monitor_id, self.other, names
+            ),
         }
 
 
@@ -216,11 +228,16 @@ class LayoutResolution:
             return "Layout adjusted automatically: open the Layout Editor to review"
         return None
 
-    def status(self, acked_id: Optional[str]) -> dict:
-        """What STATUS and the change notification carry, built in one place."""
+    def status(
+        self, acked_id: Optional[str], names: Optional[Mapping[str, str]] = None
+    ) -> dict:
+        """What STATUS and the change notification carry, built in one place.
+
+        ``names`` only changes the messages: the resolution id stays the same.
+        """
         alert = self.alert(acked_id)
         return {
-            "layout_issues": [i.to_dict() for i in self.issues],
+            "layout_issues": [i.to_dict(names) for i in self.issues],
             "layout_alert": str(alert) if alert else None,
             "layout_summary": self.summary(acked_id),
             "layout_resolution_id": self.resolution_id,
