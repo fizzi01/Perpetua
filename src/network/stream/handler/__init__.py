@@ -432,6 +432,20 @@ class _ServerStreamHandler(StreamHandler):
         """
         self._outbound_filter = outbound_filter
 
+    def set_inbound_filter(self, inbound_filter) -> None:
+        """Install ``(message, origin) -> message | None`` before every delivery.
+
+        ``origin`` is the uid of the client the message came from, as this
+        side knows it. It may rewrite the message or drop it (``None``).
+        See ``MessageExchange.set_inbound_filter``.
+        """
+        self.msg_exchange.set_inbound_filter(inbound_filter)
+
+    @property
+    def active_client_uid(self) -> Optional[str]:
+        """Uid of the client this stream sends to, or None."""
+        return self._active_client.uid if self._active_client is not None else None
+
     async def _send_logic(self):
         """
         Core sending logic for the stream handler.
@@ -441,30 +455,24 @@ class _ServerStreamHandler(StreamHandler):
         if self._active_client is None:
             raise AttributeError("Client is not active")
 
-        client = self._active_client
-        screen = (
-            client.get_screen_position()
-        )  # Before the first await to avoid missing active client
+        client = self._active_client  # Before the first await
         data = await self._send_queue.get()
         if self._outbound_filter is not None:
             # Runs in the one sender task, so it sees events in send order.
             data = await self._outbound_filter(data, client)
             if data is None:
                 return
-        # Retake screen in case active client changed during await
-        # Only a switch to None can occur here,
-        # because we have screen A -> None -> screen B,
-        screen = (
-            self._active_client.get_screen_position()
-            if self._active_client is not None
-            else screen
-        )
+        # Retake the client in case it changed during await; if it went to
+        # None (screen A -> None -> screen B) keep the one we had.
+        if self._active_client is not None:
+            client = self._active_client
         if not isinstance(data, dict) and hasattr(data, "to_dict"):
             data = data.to_dict()
         await self.msg_exchange.send_stream_type_message(
             stream_type=self.stream_type,
             source=self.source,
-            target=screen,
+            target=client.get_screen_position(),
+            route=client.uid,
             **data,
         )
 

@@ -76,7 +76,7 @@ from network.stream.handler.server import (
 from network.stream import StreamType
 from network.stream.handler import StreamHandler
 
-from command import CommandHandler
+from command import CommandHandler, verify_client_commands
 
 from input.cursor import CursorHandlerWorker
 from input.mouse import ServerMouseListener, ServerMouseController
@@ -1355,6 +1355,11 @@ class Server:
 
         self._components["command_handler"] = CommandHandler(
             event_bus=self.event_bus, stream=command_stream
+        )
+        # The command stream hears every client: trust only what the server
+        # knows of the sender (its device id), and only the driven one steers.
+        command_stream.set_inbound_filter(
+            verify_client_commands(lambda: command_stream.active_client_uid)
         )
 
         # Subscribe AFTER the CommandHandler is wired so the bus has a

@@ -23,6 +23,7 @@ Layer responsible for handling message exchanges between network nodes, using pr
 from asyncio.queues import Queue
 
 import asyncio
+import contextlib
 from dataclasses import dataclass
 from time import monotonic, time
 from typing import Callable, Dict, Optional, Any, List, Coroutine
@@ -119,18 +120,23 @@ class MessageExchange:
         ] = {}
         self._last_chunk_gc: float = 0.0
 
-        # Transport layer callbacks
-        # We support multiple transports for multicast scenarios
-        self._send_callbacks: Dict[str, Optional[Callable[[bytes], Any]]] = {}
-        self._receive_callbacks: Dict[str, Optional[Callable[[int], Any]]] = {}
+        # Transport callbacks by transport id: one per peer in multicast,
+        # DEFAULT_TRANSPORT_ID otherwise. Only configured callbacks are kept.
+        self._send_callbacks: Dict[str, Callable[[bytes], Any]] = {}
+        self._receive_callbacks: Dict[str, Callable[[int], Any]] = {}
         self._send_async: Dict[str, bool] = {}
+        # One reader task per transport with a receive callback.
+        self._readers: Dict[str, asyncio.Task] = {}
+        # Optional (message, transport id) -> message | None before delivery.
+        self._inbound_filter: Optional[
+            Callable[[ProtocolMessage, str], Optional[ProtocolMessage]]
+        ] = None
 
         # Metrics
         self._metrics: Optional[ConnectionMetrics] = None
         self._metrics_collector: Optional[MetricsCollector] = metrics_collector
 
         # Asyncio components
-        self._receive_task: Optional[asyncio.Task] = None
         self._message_queue: Optional[asyncio.Queue] = None
         self._running = False
 
@@ -141,12 +147,10 @@ class MessageExchange:
         self._logger = get_logger(f"{self.__class__.__name__}({self._id})")
 
     async def start(self):
-        """Start asyncio task for incoming messages."""
+        """Start reading every configured transport."""
         if self._running:
             return
 
-        # if not self._receive_callback:
-        #     raise RuntimeError("Transport layer not configured. Call set_transport() first.")
         if self._metrics_collector is not None:
             self._metrics = await self._metrics_collector.register_connection(self._id)
 
@@ -158,7 +162,8 @@ class MessageExchange:
             self.config.message_queue_maxsize * self.config.queue_high_watermark
         )
         self._last_high_water_warn: float = 0.0
-        self._receive_task = asyncio.create_task(self._receive_loop())
+        for tr_id, receive_callback in self._receive_callbacks.items():
+            self._start_reader(tr_id, receive_callback)
 
         self._logger.debug("Started")
 
@@ -210,233 +215,168 @@ class MessageExchange:
                 )
 
     async def stop(self):
-        """Cleanup and shutdown the message exchange layer."""
+        """Stop every reader. Transports stay configured for the next start."""
         self._running = False
 
-        if self._receive_task:
-            self._receive_task.cancel()
-            try:
-                await self._receive_task
-            except asyncio.CancelledError:
-                pass
+        readers = [t for t in self._readers.values() if t is not asyncio.current_task()]
+        self._readers.clear()
+        for task in readers:
+            task.cancel()
+        for task in readers:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
         self._chunk_buffer.clear()
         self._logger.debug("Stopped")
 
-    async def _receive_logic(
-        self,
-        receive_callback: Optional[Callable[[int], Any]],
-        persistent_buffer: bytearray,
-        prefix_len: int,
-        max_msg_size: int,
+    def _start_reader(self, tr_id: str, receive_callback: Callable[[int], Any]) -> None:
+        # A task per transport: a silent or closed peer never holds up another.
+        self._readers[tr_id] = asyncio.create_task(
+            self._read_transport(tr_id, receive_callback),
+            name=f"{self._id}:{tr_id}",
+        )
+
+    def _drop_reader(self, tr_id: str) -> None:
+        task = self._readers.pop(tr_id, None)
+        # A handler reconfiguring the transport it was dispatched from runs
+        # in that reader: it is not cancelled, it ends after the current read.
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _read_transport(
+        self, tr_id: str, receive_callback: Callable[[int], Any]
     ) -> None:
-        # Round-robin
-        if receive_callback is None:
-            await asyncio.sleep(0)
-            return
+        """Read one transport until EOF, an error, or replacement.
 
+        Disconnects end only this reader; the connection layer owns teardown.
+        """
+        me = asyncio.current_task()
+        buffer = bytearray()
         try:
-            # Receive new data in a non-blocking way
-            # async with self._lock:
-            try:
-                new_data = await asyncio.wait_for(
-                    receive_callback(self.config.receive_buffer_size),
-                    timeout=0.1,
-                )
-            except asyncio.TimeoutError:
-                # await asyncio.sleep(0)
-                return
+            while self._readers.get(tr_id) is me:
+                data = await receive_callback(self.config.receive_buffer_size)
+                if not data:
+                    break  # read() returns b"" only at EOF
+                if self._metrics:
+                    self._metrics.record_received(len(data))
+                buffer.extend(data)
+                for message in self._drain_frames(buffer):
+                    await self._receive_message(message, tr_id)
+                # One yield per read: a full buffer holds the loop for one batch.
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, OSError) as e:
+            self._logger.debug("Transport closed", transport=tr_id, error=repr(e))
+        except Exception as e:
+            self._logger.error("Transport read failed", transport=tr_id, error=str(e))
+        finally:
+            if self._readers.get(tr_id) is me:
+                del self._readers[tr_id]
+                self._on_transport_closed()
 
-            if not new_data:
-                # read() returns b"" only at EOF: stop instead of spinning.
-                raise ConnectionResetError("peer closed the connection")
+    def _on_transport_closed(self) -> None:
+        # Wake up a pending get_received_message(): None means closed. Only
+        # with a single transport: in multicast the other peers are still here.
+        if not self.config.multicast and self._message_queue is not None:
+            with contextlib.suppress(asyncio.QueueFull):
+                self._message_queue.put_nowait(None)
 
-            if self._metrics:
-                self._metrics.record_received(len(new_data))
+    def _drain_frames(self, buffer: bytearray) -> List[ProtocolMessage]:
+        """Cut every complete frame off the front of ``buffer``.
 
-            persistent_buffer.extend(new_data)
-            buffer_len = len(persistent_buffer)
-            offset = 0
-
-            # Wrap the buffer once in a memoryview so prefix/body slicing
-            # below stays zero-copy. msgspec and struct.unpack* accept
-            # memoryview directly, avoiding a `bytes()` alloc per message
-            # (hot on mouse-stream at high event rates).
-            buffer_view = memoryview(persistent_buffer)
-
-            # Process all complete messages in the buffer
-            while offset + prefix_len <= buffer_len:
+        An invalid or oversized prefix skips one byte to find the next frame;
+        an incomplete frame stays for the next read.
+        """
+        prefix_len = ProtocolMessage.prefix_lenght
+        max_msg_size = self.config.max_chunk_size * 100
+        messages: List[ProtocolMessage] = []
+        size = len(buffer)
+        offset = 0
+        # Zero-copy slices: msgspec and struct accept a memoryview.
+        view = memoryview(buffer)
+        try:
+            while offset + prefix_len <= size:
                 try:
-                    # If prefix is invalid, this will raise ValueError and we will skip 1 byte
-                    msg_length = ProtocolMessage.read_lenght_prefix(
-                        buffer_view[offset : offset + prefix_len], False
+                    length = ProtocolMessage.read_lenght_prefix(
+                        view[offset : offset + prefix_len], False
                     )
-
-                    if msg_length > max_msg_size:
+                    if length > max_msg_size:
                         if self._logger.is_enabled_for(Logger.DEBUG):
                             self._logger.debug(
-                                f"Received message length {msg_length} exceeds maximum allowed {max_msg_size}. Skipping."
+                                "Skipping oversized frame",
+                                length=length,
+                                limit=max_msg_size,
                             )
-                        # Message too large, seek next marker
                         offset += 1
-                        # await asyncio.sleep(0)
                         continue
-
-                    total_length = prefix_len + msg_length
-
-                    # Check if we have the complete message
-                    if offset + total_length > buffer_len:
-                        # Incomplete message, keep from offset onwards
-                        # await asyncio.sleep(0)
-                        if self._logger.is_enabled_for(Logger.DEBUG):
-                            self._logger.debug(
-                                f"Incomplete message received. Expected length: {total_length}, current buffer length: {buffer_len - offset}. Waiting for more data."
-                            )
+                    end = offset + prefix_len + length
+                    if end > size:
                         break
-
-                    # Extract and process the complete message (zero-copy slice).
-                    message = ProtocolMessage.from_bytes(
-                        buffer_view[offset : offset + total_length],
-                        validate=False,
-                        length=msg_length,
+                    messages.append(
+                        ProtocolMessage.from_bytes(
+                            view[offset:end], validate=False, length=length
+                        )
                     )
-                    # message.timestamp = time()
-                    if message.timestamp:
-                        receive_latency = time() - message.timestamp
-                        if self._metrics:
-                            self._metrics.record_latency(receive_latency)
-
-                    if message.is_heartbeat():
-                        # Ignore heartbeat messages
-                        offset += total_length
-                        continue
-
-                    # Handle chunk/normal message
-                    if message.is_chunk:
-                        reconstructed = await self._handle_chunk(message)
-                        if reconstructed:
-                            if self.config.auto_dispatch:
-                                await self.dispatch_message(reconstructed)
-                            elif self._message_queue:
-                                await self._enqueue_message(reconstructed)
-                    else:
-                        if self.config.auto_dispatch:
-                            await self.dispatch_message(message)
-                        elif self._message_queue:
-                            await self._enqueue_message(message)
-
-                    offset += total_length
-                    # print(f"Received message of type {message.message_type}, length {msg_length} bytes")
-                    # print(f"Current buffer length: {len(persistent_buffer) - offset} bytes")
-                    # print(f"Next offset: {offset}")
-                    await asyncio.sleep(0)
-                    # return
-
+                    offset = end
                 except ValueError:
-                    # Invalid prefix, advance by 1 byte
                     offset += 1
                     if self._metrics:
                         self._metrics.connection_errors += 1
-                    await asyncio.sleep(0)
-                    continue
+        finally:
+            view.release()
+        if offset:
+            del buffer[:offset]
+        return messages
 
-            # Release the memoryview
-            buffer_view.release()
-
-            # Remove processed data from buffer
-            if offset > 0:
-                del persistent_buffer[:offset]
-
-            await asyncio.sleep(0)
-
-        except asyncio.CancelledError:
-            pass
-        except AttributeError:
-            # Transport layer disconnected
-            self._logger.log(
-                "Transport layer disconnected, stopping receive loop.",
-                Logger.WARNING,
-            )
-            self._running = False
-            raise
-        except RuntimeError as e:
-            self._logger.critical(
-                "Error in receive loop", exchange_id=self._id, error=str(e)
-            )
-            self._running = False
-            raise e
-        except Exception as e:
-            # Catch broken pipe or connection reset errors
-            if isinstance(
-                e,
-                (
-                    ConnectionResetError,
-                    BrokenPipeError,
-                    ConnectionError,
-                    ConnectionAbortedError,
-                ),
-            ):
-                self._logger.error("Connection error in receive loop", error=str(e))
-                self._running = False
-                raise e
-            # Avoid infinite loop if no receive callback is set
-            if receive_callback is None:
-                self._logger.debug("Receive callback is None, stopping receive loop.")
-                self._running = False
-                raise e
-
-            self._logger.error(
-                "Error in receive loop", exchange_id=self._id, error=str(e)
-            )
-            await asyncio.sleep(0)
+    async def _receive_message(self, message: ProtocolMessage, origin: str) -> None:
+        """Reassemble, filter and deliver one received message."""
+        if message.timestamp and self._metrics:
+            self._metrics.record_latency(time() - message.timestamp)
+        if message.is_heartbeat():
             return
+        if message.is_chunk:
+            message = await self._handle_chunk(message)
+            if message is None:
+                return
+        if self._inbound_filter is not None:
+            message = self._filter_inbound(message, origin)
+            if message is None:
+                return
+        if self.config.auto_dispatch:
+            await self.dispatch_message(message)
+        elif self._message_queue is not None:
+            await self._enqueue_message(message)
 
-    async def _receive_loop(self):
-        """
-        Core loop for receiving and processing incoming messages.
-        Handles chunk reassembly and dispatching to registered handlers.
-
-        Network-level disconnect exceptions are swallowed at the loop
-        boundary so the task does not surface "Task exception was never
-        retrieved" - the connection layer is responsible for handling
-        teardown; this loop just stops cleanly.
-        """
-        buffers: Dict[str, bytearray] = {}
-        prefix_len = ProtocolMessage.prefix_lenght
-        max_msg_size = self.config.max_chunk_size * 100
-
+    def _filter_inbound(
+        self, message: ProtocolMessage, origin: str
+    ) -> Optional[ProtocolMessage]:
         try:
-            while self._running:
-                await asyncio.sleep(0)
-                callbacks_snapshot = list(self._receive_callbacks.items())
-                for tr_id, receive_callback in callbacks_snapshot:
-                    if tr_id not in buffers:
-                        buffers[tr_id] = bytearray()
-                    await self._receive_logic(
-                        receive_callback,
-                        buffers[tr_id],
-                        prefix_len,
-                        max_msg_size,
-                    )
-                    await asyncio.sleep(0)
-        except asyncio.CancelledError:
-            raise
-        except (
-            ConnectionResetError,
-            ConnectionAbortedError,
-            BrokenPipeError,
-            ConnectionError,
-            OSError,
-        ) as e:
-            self._logger.log(
-                f"Receive loop {self._id} ended on disconnect "
-                f"(exc_type={type(e).__name__}, exc={e!r})",
-                Logger.DEBUG,
+            filtered = self._inbound_filter(message, origin)
+        except Exception as e:
+            self._logger.error("Inbound filter failed, message dropped", error=str(e))
+            return None
+        if filtered is None and self._logger.is_enabled_for(Logger.DEBUG):
+            self._logger.debug(
+                "Inbound message filtered",
+                origin=origin,
+                message_type=message.message_type,
             )
-            self._running = False
-            # Wake up a pending get_received_message(): None means closed.
-            if self._message_queue is not None:
-                self._message_queue.put_nowait(None)
+        return filtered
+
+    def set_inbound_filter(
+        self,
+        inbound_filter: Optional[
+            Callable[[ProtocolMessage, str], Optional[ProtocolMessage]]
+        ],
+    ) -> None:
+        """Install ``(message, origin) -> message | None`` before every delivery.
+
+        ``origin`` is the transport id the message was read from (the peer's
+        device id in multicast), known to this side, not claimed by the peer.
+        The filter may rewrite the message or drop it (``None``).
+        """
+        self._inbound_filter = inbound_filter
 
     async def set_transport(
         self,
@@ -448,6 +388,9 @@ class MessageExchange:
         Sets the transport callbacks for sending and receiving messages. If the
         configuration is for a single transport, the callbacks are set to a default
         transport ID. For multicast configurations, a transport ID must be provided.
+
+        A None callback removes that direction. A new receive callback gets a
+        reader with an empty buffer; the same one keeps its reader.
 
         Parameters:
             send_callback: Optional[Callable]
@@ -465,9 +408,21 @@ class MessageExchange:
                 "Transport ID must be provided for multicast configuration."
             )
 
-        self._send_callbacks[effective_id] = send_callback
-        self._receive_callbacks[effective_id] = receive_callback
-        self._send_async[effective_id] = asyncio.iscoroutinefunction(send_callback)
+        if send_callback is None:
+            self._send_callbacks.pop(effective_id, None)
+            self._send_async.pop(effective_id, None)
+        else:
+            self._send_callbacks[effective_id] = send_callback
+            self._send_async[effective_id] = asyncio.iscoroutinefunction(send_callback)
+
+        if receive_callback != self._receive_callbacks.get(effective_id):
+            self._drop_reader(effective_id)
+        if receive_callback is None:
+            self._receive_callbacks.pop(effective_id, None)
+        else:
+            self._receive_callbacks[effective_id] = receive_callback
+            if self._running and effective_id not in self._readers:
+                self._start_reader(effective_id, receive_callback)
         await asyncio.sleep(0)
 
     def register_handler(
@@ -494,13 +449,14 @@ class MessageExchange:
         is_pressed: bool = False,
         source: Optional[str] = None,
         target: Optional[str] = None,
+        route: Optional[str] = None,
         **kwargs,
     ):
         """Send a mouse event message."""
         message = self.builder.create_mouse_message(
             x, y, dx, dy, event, is_pressed, source=source, target=target, **kwargs
         )
-        await self._send_message(message)
+        await self._send_message(message, route)
 
     async def send_keyboard_data(
         self,
@@ -508,12 +464,13 @@ class MessageExchange:
         event: str,
         source: Optional[str] = None,
         target: Optional[str] = None,
+        route: Optional[str] = None,
     ):
         """Send a keyboard event message."""
         message = self.builder.create_keyboard_message(
             key, event, source=source, target=target
         )
-        await self._send_message(message)
+        await self._send_message(message, route)
 
     async def send_clipboard_data(
         self,
@@ -521,12 +478,13 @@ class MessageExchange:
         content_type: str = "text",
         source: Optional[str] = None,
         target: Optional[str] = None,
+        route: Optional[str] = None,
     ):
         """Send clipboard data message."""
         message = self.builder.create_clipboard_message(
             content, content_type, source=source, target=target
         )
-        await self._send_message(message)
+        await self._send_message(message, route)
 
     async def send_file_data(
         self,
@@ -534,12 +492,13 @@ class MessageExchange:
         data: Dict[str, Any],
         source: Optional[str] = None,
         target: Optional[str] = None,
+        route: Optional[str] = None,
     ):
         """Send file transfer message."""
         message = self.builder.create_file_message(
             command, data, source=source, target=target
         )
-        await self._send_message(message)
+        await self._send_message(message, route)
 
     async def send_screen_command(
         self,
@@ -560,12 +519,13 @@ class MessageExchange:
         params: Optional[Dict[str, Any]] = None,
         source: Optional[str] = None,
         target: Optional[str] = None,
+        route: Optional[str] = None,
     ):
         """Send a generic command message."""
         message = self.builder.create_command_message(
             command, params, source=source, target=target
         )
-        await self._send_message(message)
+        await self._send_message(message, route)
 
     async def send_handshake_message(
         self,
@@ -606,24 +566,29 @@ class MessageExchange:
         stream_type: int,
         source: Optional[str] = None,
         target: Optional[str] = None,
+        route: Optional[str] = None,
         **kwargs,
     ):
-        """Send stream type message."""
+        """Send stream type message.
 
+        ``route`` picks the transport in multicast (None: all of them); the
+        wire ``target`` is independent of it.
+        """
+        addr = {"source": source, "target": target, "route": route}
         if stream_type == StreamType.MOUSE:
-            await self.send_mouse_data(source=source, target=target, **kwargs)
+            await self.send_mouse_data(**addr, **kwargs)
             return
         elif stream_type == StreamType.KEYBOARD:
-            await self.send_keyboard_data(source=source, target=target, **kwargs)
+            await self.send_keyboard_data(**addr, **kwargs)
             return
         elif stream_type == StreamType.CLIPBOARD:
-            await self.send_clipboard_data(source=source, target=target, **kwargs)
+            await self.send_clipboard_data(**addr, **kwargs)
             return
         elif stream_type == StreamType.FILE:
-            await self.send_file_data(source=source, target=target, **kwargs)
+            await self.send_file_data(**addr, **kwargs)
             return
         elif stream_type == StreamType.COMMAND:
-            await self.send_command_message(source=source, target=target, **kwargs)
+            await self.send_command_message(**addr, **kwargs)
             return
         else:
             self._logger.error("Unknown stream type", stream_type=stream_type)
@@ -648,36 +613,31 @@ class MessageExchange:
         )
         await self._send_message(message)
 
-    async def _send_message(self, message: ProtocolMessage):
+    async def _send_message(
+        self, message: ProtocolMessage, route: Optional[str] = None
+    ):
         """
         Internal method to send a message via the transport layer.
-        If multicast is enabled, sends via all configured transports.
         Handles automatic chunking if enabled.
 
-        In multicast mode, ``message.target`` is treated as a routing key:
-        when it matches a configured ``tr_id`` the send is unicast to
-        that peer only. Targets that don't match any tr_id fall back to
-        broadcast (legacy semantics for routes that label the wire with
-        a peer-defined string like ``"server"``).
+        In multicast mode ``route`` names the one transport to send through;
+        without it the message goes to every transport. A route with no
+        transport raises instead of falling back to a broadcast.
         """
-        # Cycle through all send callbacks
-        callback_snapshot = list(self._send_callbacks.items())
+        if self.config.multicast and route is not None:
+            send_callback = self._send_callbacks.get(route)
+            if send_callback is None:
+                raise MissingTransportError(f"No transport for route {route!r}")
+            callback_snapshot = [(route, send_callback)]
+        else:
+            callback_snapshot = list(self._send_callbacks.items())
         # Guard against a silent drop
         if not callback_snapshot:
             raise MissingTransportError(
                 "Transport layer not configured (no send callbacks). "
                 "Call set_transport() first."
             )
-        if self.config.multicast and message.target:
-            matched = [(tr, cb) for tr, cb in callback_snapshot if tr == message.target]
-            if matched:
-                callback_snapshot = matched
-        for tr_id, send_callback in callback_snapshot:  # Round-robin
-            if not send_callback:
-                raise MissingTransportError(
-                    "Transport layer not configured. Call set_transport() first."
-                )
-
+        for tr_id, send_callback in callback_snapshot:
             # Set target if not already set
             message.target = message.target if message.target else tr_id
             data = message.to_bytes()

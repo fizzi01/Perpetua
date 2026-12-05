@@ -18,6 +18,8 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+from typing import Callable, Optional
+
 from event import (
     BusEventType,
     CommandEvent,
@@ -35,8 +37,52 @@ from event import (
 )
 from event.bus import EventBus
 from network.stream.handler import StreamHandler
-from network.protocol.message import MessageType
+from network.protocol.message import MessageType, ProtocolMessage
 from utils.logging import get_logger
+
+# Commands that move the cursor between screens.
+DIRECTIONAL_COMMANDS = frozenset(
+    {CommandEvent.CROSS_SCREEN, CommandEvent.FORCE_SCREEN_CHANGE}
+)
+# Commands a client sends about itself: their ``client_uid`` names it.
+SELF_REPORTED_COMMANDS = frozenset(
+    {CommandEvent.CLIENT_MONITORS_UPDATE, CommandEvent.CLIENT_INPUT_CONSENT}
+)
+
+_policy_logger = get_logger("CommandPolicy")
+
+
+def verify_client_commands(
+    peer: Callable[[], Optional[str]],
+) -> Callable[[ProtocolMessage, str], Optional[ProtocolMessage]]:
+    """Server inbound filter: trust only what the server knows of the sender.
+
+    ``origin`` is the device id of the TLS peer the message was read from.
+    A client's own reports carry that id, whatever ``client_uid`` it wrote.
+    Only the client ``peer()`` names (the one the server is driving) may
+    steer the cursor: a stale return from another must not move it.
+    """
+
+    def verify(message: ProtocolMessage, origin: str) -> Optional[ProtocolMessage]:
+        if message.message_type != MessageType.COMMAND:
+            return message
+        command = message.payload.get("command")
+        if command in DIRECTIONAL_COMMANDS:
+            return message if origin == peer() else None
+        params = message.payload.get("params")
+        if command in SELF_REPORTED_COMMANDS and isinstance(params, dict):
+            claimed = params.get("client_uid")
+            if claimed and claimed != origin:
+                _policy_logger.warning(
+                    "Client reported another id; using its own",
+                    command=command,
+                    claimed=claimed,
+                    origin=origin,
+                )
+            params["client_uid"] = origin
+        return message
+
+    return verify
 
 
 class CommandHandler:
