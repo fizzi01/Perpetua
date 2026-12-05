@@ -16,14 +16,14 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-import {useCallback, useEffect, useRef, useState} from "react";
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from "react";
 import {emit, listen, type UnlistenFn} from "@tauri-apps/api/event";
 import {getCurrentWindow} from "@tauri-apps/api/window";
 import {motion} from "motion/react";
-import {LoaderCircle} from "lucide-react";
+import {ChevronDown, Eye, EyeOff, LoaderCircle} from "lucide-react";
 
 import {LayoutEditor, type LayoutEditorClient} from "./components/LayoutEditor";
-import {Switch} from "./components/ui/switch";
+import {Tooltip} from "./components/ui/tooltip";
 import {ALERT_COLOR, alertOfState} from "./components/ui/alert-dot";
 import type {LayoutIssue, MonitorInfo} from "./api/Interface";
 import type {EditorPlacement} from "./commons/layout";
@@ -49,6 +49,11 @@ const LAYOUT_READY_EVENT = "layout-editor:ready";
 const LAYOUT_SAVE_EVENT = "layout-editor:save";
 const LAYOUT_CANCEL_EVENT = "layout-editor:cancel";
 
+// Up to this many issues the list starts open; more start folded into the counts.
+const ISSUES_OPEN_UP_TO = 2;
+// Vertical padding of the editor around its canvas (p-3).
+const EDITOR_PADDING_Y = 24;
+
 export default function LayoutEditorWindow() {
     const [initialised, setInitialised] = useState(false);
     const [serverMonitors, setServerMonitors] = useState<MonitorInfo[]>([]);
@@ -56,11 +61,15 @@ export default function LayoutEditorWindow() {
     const [placements, setPlacements] = useState<EditorPlacement[]>([]);
     const [issues, setIssues] = useState<LayoutIssue[]>([]);
     const [showInactive, setShowInactive] = useState(false);
+    // null: follow the number of issues; set once the admin folds or unfolds the list.
+    const [issuesOpen, setIssuesOpen] = useState<boolean | null>(null);
     const [preselectClientUid, setPreselectClientUid] = useState<
         string | undefined
     >(undefined);
     const [valid, setValid] = useState(true);
-    const [windowHeight, setWindowHeight] = useState(window.innerHeight);
+    // The canvas takes what the window leaves below the header and the issues.
+    const editorAreaRef = useRef<HTMLDivElement | null>(null);
+    const [editorAreaHeight, setEditorAreaHeight] = useState<number | null>(null);
     const initialPlacementsRef = useRef<EditorPlacement[]>([]);
     // Set by the first edit (drag, add, remove, Forget): a refresh may no longer replace the placements.
     const dirtyRef = useRef(false);
@@ -87,6 +96,7 @@ export default function LayoutEditorWindow() {
         initialisedRef.current = false;
         dirtyRef.current = false;
         setShowInactive(false);
+        setIssuesOpen(null);
         setInitialised(false);
     }, []);
 
@@ -95,10 +105,14 @@ export default function LayoutEditorWindow() {
         setPlacements(next);
     }, []);
 
-    useEffect(() => {
-        const handleResize = () => setWindowHeight(window.innerHeight);
-        window.addEventListener('resize', handleResize);
-        return () => window.removeEventListener('resize', handleResize);
+    useLayoutEffect(() => {
+        const area = editorAreaRef.current;
+        if (!area) return;
+        const observer = new ResizeObserver((entries) => {
+            for (const e of entries) setEditorAreaHeight(e.contentRect.height);
+        });
+        observer.observe(area);
+        return () => observer.disconnect();
     }, []);
 
     useEffect(() => {
@@ -165,6 +179,10 @@ export default function LayoutEditorWindow() {
     // Ghosts are counted, not listed: they raise no alert.
     const alerting = issues.filter((i) => alertOfState(i.state) !== null);
     const inactiveCount = placements.filter((p) => p.state === "inactive").length;
+    const errorCount = alerting.filter((i) => alertOfState(i.state) === "error").length;
+    const adjustedCount = alerting.length - errorCount;
+    const showIssues = issuesOpen ?? alerting.length <= ISSUES_OPEN_UP_TO;
+    const inactiveLabel = showInactive ? "Hide inactive monitors" : "Show inactive monitors";
 
     async function handleSave() {
         if (!canSave) return;
@@ -241,36 +259,82 @@ export default function LayoutEditorWindow() {
             )}
 
             {initialised && (alerting.length > 0 || inactiveCount > 0) && (
-                <div className="flex items-start gap-3 text-sm px-3 py-2 rounded-lg"
-                     style={{backgroundColor: "var(--app-bg-tertiary)", color: "var(--app-text-secondary)"}}>
-                    <ul aria-label="Layout issues" className="flex-1 flex flex-col gap-1 min-w-0">
-                        {alerting.map((i) => {
-                            const level = alertOfState(i.state)!;
-                            const who = clients.find((c) => c.uid === i.client_uid)?.name || i.client_uid;
-                            return (
-                                <li key={`${i.client_uid}:${i.client_monitor_id}:${i.kind}`} className="flex items-center gap-2">
-                                    <span className="w-2 h-2 rounded-full shrink-0"
-                                          style={{backgroundColor: ALERT_COLOR[level]}}/>
-                                    <span className="truncate">{who}: {i.message}{i.state === "adjusted" ? " (moved automatically)" : ""}</span>
-                                </li>
-                            );
-                        })}
-                    </ul>
-                    {inactiveCount > 0 && (
-                        <label className="flex items-center gap-2 shrink-0 text-xs">
-                            <span>{inactiveCount} inactive</span>
-                            <Switch
-                                aria-label="Show inactive monitors"
-                                checked={showInactive}
-                                onCheckedChange={setShowInactive}
-                            />
-                            <span>Show inactive monitors</span>
-                        </label>
+                <section aria-label="Layout status" className="flex flex-col text-sm rounded-lg"
+                         style={{backgroundColor: "var(--app-bg-tertiary)", color: "var(--app-text-secondary)"}}>
+                    <div className="flex items-center gap-3 px-3 py-1.5">
+                        {alerting.length > 0 ? (
+                            <button
+                                type="button"
+                                aria-expanded={showIssues}
+                                aria-controls="layout-issues"
+                                onClick={() => setIssuesOpen(!showIssues)}
+                                className="flex items-center gap-3 min-w-0 cursor-pointer rounded-md px-1 -mx-1 py-0.5 hover:brightness-110 focus-visible:outline focus-visible:outline-2"
+                                style={{outlineColor: "var(--app-primary-light)"}}
+                            >
+                                {errorCount > 0 && (
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                        <span className="w-2 h-2 rounded-full" style={{backgroundColor: ALERT_COLOR.error}}/>
+                                        {errorCount} error{errorCount === 1 ? "" : "s"}
+                                    </span>
+                                )}
+                                {adjustedCount > 0 && (
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                        <span className="w-2 h-2 rounded-full" style={{backgroundColor: ALERT_COLOR.update}}/>
+                                        {adjustedCount} moved automatically
+                                    </span>
+                                )}
+                                <ChevronDown size={14} aria-hidden
+                                             className={`shrink-0 transition-transform ${showIssues ? "rotate-180" : ""}`}/>
+                                <span className="sr-only">{showIssues ? "Hide details" : "Show details"}</span>
+                            </button>
+                        ) : null}
+                        <span className="flex-1"/>
+                        {inactiveCount > 0 && (
+                            <Tooltip label={showInactive
+                                ? "Hide the placements of monitors that are not connected or not next to the server"
+                                : "Show the placements of monitors that are not connected or not next to the server"}>
+                                <button
+                                    type="button"
+                                    aria-label={inactiveLabel}
+                                    aria-pressed={showInactive}
+                                    onClick={() => setShowInactive(!showInactive)}
+                                    className="flex items-center gap-1.5 shrink-0 px-2 py-1 rounded-md text-xs font-medium transition-all cursor-pointer hover:scale-105 active:scale-95 focus-visible:outline focus-visible:outline-2"
+                                    style={{
+                                        backgroundColor: showInactive ? "var(--app-primary)" : "var(--app-secondary)",
+                                        color: showInactive ? "#ffffff" : "var(--app-text-muted)",
+                                        outlineColor: "var(--app-primary-light)",
+                                    }}
+                                >
+                                    {showInactive
+                                        ? <Eye size={14} aria-hidden data-icon="eye"/>
+                                        : <EyeOff size={14} aria-hidden data-icon="eye-off"/>}
+                                    <span>{inactiveCount} inactive</span>
+                                </button>
+                            </Tooltip>
+                        )}
+                    </div>
+                    {alerting.length > 0 && showIssues && (
+                        <ul id="layout-issues" aria-label="Layout issues"
+                            className="flex flex-col gap-1 min-w-0 max-h-28 overflow-y-auto px-3 pb-2">
+                            {alerting.map((i) => {
+                                const level = alertOfState(i.state)!;
+                                const who = clients.find((c) => c.uid === i.client_uid)?.name || i.client_uid;
+                                const text = `${who}: ${i.message}${i.state === "adjusted" ? " (moved automatically)" : ""}`;
+                                return (
+                                    <li key={`${i.client_uid}:${i.client_monitor_id}:${i.kind}`} className="flex items-center gap-2" title={text}>
+                                        <span className="w-2 h-2 rounded-full shrink-0"
+                                              style={{backgroundColor: ALERT_COLOR[level]}}/>
+                                        <span className="truncate">{text}</span>
+                                    </li>
+                                );
+                            })}
+                        </ul>
                     )}
-                </div>
+                </section>
             )}
 
             <div
+                ref={editorAreaRef}
                 className="flex-1 flex overflow-hidden rounded-xl shadow-sm"
                 style={{
                     minHeight: 0,
@@ -294,7 +358,9 @@ export default function LayoutEditorWindow() {
                         waitingForClientMonitors={waitingForClientMonitors}
                         onChange={editPlacements}
                         onValidityChange={(ok) => setValid(ok)}
-                        height={Math.max(280, windowHeight - 90 - (waitingForClientMonitors ? 90 : 0))}
+                        height={editorAreaHeight === null
+                            ? undefined
+                            : Math.max(200, editorAreaHeight - EDITOR_PADDING_Y)}
                     />
                 )}
             </div>

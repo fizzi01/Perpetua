@@ -85,16 +85,79 @@ describe('Layout editor and the layout in force', () => {
         expect(screen.getByText('1 inactive')).toBeInTheDocument();
         expect(screen.queryByRole('button', {name: 'Laptop monitor 5'})).not.toBeInTheDocument();
 
-        fireEvent.click(screen.getByRole('switch', {name: 'Show inactive monitors'}));
+        fireEvent.click(screen.getByRole('button', {name: 'Show inactive monitors'}));
         expect(screen.getByRole('button', {name: 'Laptop monitor 5'})).toBeInTheDocument();
         expect(await savedPlacements()).toEqual([right, ghost]);
 
         vi.mocked(emit).mockClear();
         initWith({placements: [right, ghost]});
-        fireEvent.click(screen.getByRole('switch', {name: 'Show inactive monitors'}));
+        fireEvent.click(screen.getByRole('button', {name: 'Show inactive monitors'}));
         fireEvent.click(screen.getByRole('button', {name: 'Forget Laptop monitor 5'}));
         expect(screen.queryByText('1 inactive')).not.toBeInTheDocument();
         expect(await savedPlacements()).toEqual([right]);
+    });
+
+    it('the inactive toggle is an eye that says what it does', async () => {
+        await act(async () => { render(<LayoutEditorWindow/>); });
+        initWith({placements: [right, ghost]});
+        const toggle = screen.getByRole('button', {name: 'Show inactive monitors'});
+        expect(toggle).toHaveAttribute('aria-pressed', 'false');
+        expect(toggle.querySelector('[data-icon="eye-off"]')).not.toBeNull();
+
+        await act(async () => { fireEvent.focus(toggle); });
+        expect(await screen.findByRole('tooltip')).toHaveTextContent('Show the placements of monitors that are not connected');
+
+        fireEvent.click(toggle);
+        const pressed = screen.getByRole('button', {name: 'Hide inactive monitors'});
+        expect(pressed).toHaveAttribute('aria-pressed', 'true');
+        expect(pressed.querySelector('[data-icon="eye"]')).not.toBeNull();
+        expect(screen.getByRole('button', {name: 'Laptop monitor 5'})).toBeInTheDocument();
+    });
+
+    it('many issues fold into their counts, and the list scrolls instead of growing', async () => {
+        await act(async () => { render(<LayoutEditorWindow/>); });
+        const issue = {client_uid: 'c1', kind: 'overlap_server' as const, other: null, delta: null, message: 'Monitor overlaps server monitor 1'};
+        initWith({
+            placements: [right],
+            issues: [
+                ...[0, 1, 2].map((m) => ({...issue, client_monitor_id: m, state: 'error' as const})),
+                {...issue, client_monitor_id: 3, state: 'adjusted' as const},
+            ],
+        });
+        expect(screen.queryByRole('list', {name: 'Layout issues'})).not.toBeInTheDocument();
+        const summary = screen.getByRole('button', {name: /3 errors.*1 moved automatically/});
+        expect(summary).toHaveAttribute('aria-expanded', 'false');
+
+        fireEvent.click(summary);
+        const list = screen.getByRole('list', {name: 'Layout issues'});
+        expect(list.querySelectorAll('li')).toHaveLength(4);
+        expect(list).toHaveClass('max-h-28', 'overflow-y-auto');
+        expect(summary).toHaveAttribute('aria-expanded', 'true');
+
+        fireEvent.click(summary);
+        expect(screen.queryByRole('list', {name: 'Layout issues'})).not.toBeInTheDocument();
+    });
+
+    it('the canvas takes the height the issues leave, not a fixed share of the window', async () => {
+        const observers: Array<{cb: ResizeObserverCallback; el?: Element}> = [];
+        vi.stubGlobal('ResizeObserver', class {
+            private entry: {cb: ResizeObserverCallback; el?: Element};
+            constructor(cb: ResizeObserverCallback) { this.entry = {cb}; observers.push(this.entry); }
+            observe(el: Element) { this.entry.el = el; }
+            unobserve() {}
+            disconnect() {}
+        });
+        try {
+            await act(async () => { render(<LayoutEditorWindow/>); });
+            initWith({placements: [right]});
+            act(() => observers.forEach(({cb, el}) => el && cb(
+                [{contentRect: {height: 500, width: 800}} as ResizeObserverEntry], {} as ResizeObserver,
+            )));
+            const canvas = [...document.querySelectorAll<HTMLElement>('div')].find((d) => d.style.minHeight === '476px');
+            expect(canvas).toBeDefined();
+        } finally {
+            vi.unstubAllGlobals();
+        }
     });
 
     it('takes a refresh as a whole until the admin edits', async () => {
