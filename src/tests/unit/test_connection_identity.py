@@ -29,6 +29,7 @@ from network.connection.client import ConnectionHandler as ClientHandler
 from network.connection.client import StaleCertificateError
 from network.connection.server import ConnectionHandler as ServerHandler
 from network.data.exchange import MessageExchange, MessageExchangeConfig
+from network.protocol.message import MessageBuilder
 from network.stream import StreamType
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.tls import build_context
@@ -81,10 +82,12 @@ async def server(devices):
     await handler.stop()
 
 
-async def handshake(port, device, uid, hostname, tls=True):
+async def handshake(port, device, uid, hostname, tls=True, source=None):
     """Answer the server handshake as ``device``, declaring ``uid``.
 
-    Returns the server answer, or None when the connection is closed first.
+    ``hostname`` is the name in the payload, ``source`` what the frame
+    claims to come from. Returns the server answer, or None when the
+    connection is closed first.
     """
     context = device.client_context() if tls else None
     reader, writer = await open_channel("127.0.0.1", port, Channel.SESSION, context)
@@ -97,9 +100,11 @@ async def handshake(port, device, uid, hostname, tls=True):
     try:
         if await asyncio.wait_for(exchange.get_received_message(), 5) is None:
             return None
-        await exchange.send_handshake_message(
-            ack=True, client_name=uid, source=hostname, target="server", streams=[]
+        response = MessageBuilder().create_handshake_message(
+            client_name=uid, screen_resolution=None, source=source, target="server"
         )
+        response.payload["host_name"] = hostname
+        await exchange._send_message(response)
         return await asyncio.wait_for(exchange.get_received_message(), 5)
     finally:
         await exchange.stop()
@@ -288,6 +293,16 @@ async def test_a_renamed_device_from_a_new_address_is_admitted(devices, server):
     assert ack.payload["ack"] is True
     assert record.host_name == "Mac di Fede"
     assert record.has_ip("127.0.0.1")
+
+
+async def test_the_name_comes_from_the_payload_not_from_the_frame(devices, server):
+    _, victim, _ = devices
+    record = server.clients.get_client(uid=victim.id)
+    ack = await handshake(
+        server._listener.port, victim, victim.id, "laptop", source="impostor"
+    )
+    assert ack.payload["ack"] is True
+    assert record.host_name == "laptop"
 
 
 async def test_client_refuses_a_stream_that_reaches_another_server(

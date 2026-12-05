@@ -29,6 +29,7 @@ from input._platform import cursor_feedback_available
 from model.client import ClientsManager, ClientObj
 from model.connection import StreamWrapper, ClientConnection
 
+from network.data import SERVER_PEER_ID
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from network.protocol.message import MessageType, ProtocolMessage
 from network.stream import StreamType
@@ -569,6 +570,7 @@ class ConnectionHandler(BaseConnectionHandler):
             await self._msg_exchange.set_transport(
                 self._command_stream.get_writer_call(),
                 self._command_stream.get_reader_call(),
+                tr_id=SERVER_PEER_ID,
             )
 
             # Start receive loop
@@ -619,13 +621,6 @@ class ConnectionHandler(BaseConnectionHandler):
                 self._logger.log("Invalid handshake request", Logger.ERROR)
                 return False
 
-            if handshake_req.source != "server":
-                self._logger.log(
-                    f"Handshake source is not server: {handshake_req.source}",
-                    Logger.ERROR,
-                )
-                return False
-
             self._logger.log(
                 "Received valid handshake request from server", Logger.DEBUG
             )
@@ -651,7 +646,7 @@ class ConnectionHandler(BaseConnectionHandler):
             await self._msg_exchange.send_handshake_message(
                 ack=True,
                 client_name=self._client_obj.uid,
-                source=self._client_obj.host_name,
+                host_name=self._client_obj.host_name,
                 target="server",
                 streams=self.open_streams,
                 screen_position=self._client_obj.screen_position,

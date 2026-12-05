@@ -60,7 +60,7 @@ from network.stream.handler.client import (
 )
 from network.stream import StreamType
 from network.stream.handler import StreamHandler
-from command import CommandHandler
+from command import ClientCommandHandler
 from input.mouse import ClientMouseController
 from input.keyboard import ClientKeyboardController
 from input.clipboard import ClipboardListener, ClipboardController
@@ -877,13 +877,6 @@ class Client:
         sig.sort()
         return tuple(sig)
 
-    def _own_uid(self) -> str:
-        return (
-            (self.main_client.uid if self.main_client else "")
-            or self.config.get_uid()
-            or ""
-        )
-
     async def _push_monitor_update(self, monitors) -> bool:
         """Send the current monitor list to the server over the command stream.
 
@@ -900,31 +893,13 @@ class Client:
             )
             return False
 
-        client_uid = self._own_uid()
-        if not client_uid:
-            self._logger.warning(
-                "Cannot push monitor update: client uid not assigned yet"
-            )
-            return False
-
-        screen_position = ""
-        if self.main_client is not None:
-            try:
-                screen_position = self.main_client.get_screen_position() or ""
-            except Exception:
-                screen_position = ""
-
         try:
             payload_monitors = [m.to_dict() for m in monitors]
         except Exception:
             payload_monitors = []
 
-        event = ClientMonitorsUpdateCommandEvent(
-            source=screen_position,
-            target="server",
-            client_uid=client_uid,
-            monitors=payload_monitors,
-        )
+        # No id in the payload: the server knows which client sent it.
+        event = ClientMonitorsUpdateCommandEvent(monitors=payload_monitors)
 
         try:
             await command_stream.send(event)
@@ -1568,7 +1543,7 @@ class Client:
         # Command Handler - handles incoming commands from server
         command_handler = self._components.get("command_handler")
         if not command_handler:
-            command_handler = CommandHandler(
+            command_handler = ClientCommandHandler(
                 event_bus=self.event_bus, stream=command_stream
             )
             self._components["command_handler"] = command_handler
@@ -1817,14 +1792,11 @@ class Client:
         repeats a pending state once it does.
         """
         command_stream = self._stream_handlers.get(StreamType.COMMAND)
-        client_uid = self._own_uid()
-        if command_stream is None or not command_stream.is_active() or not client_uid:
+        if command_stream is None or not command_stream.is_active():
             return
         try:
             await command_stream.send(
-                ClientInputConsentCommandEvent(
-                    client_uid=client_uid, state=state, reason=reason
-                )
+                ClientInputConsentCommandEvent(state=state, reason=reason)
             )
             if flush:
                 await command_stream.flush()

@@ -540,16 +540,19 @@ class MessageBuilder:
         target: Optional[str] = None,
         monitors: Optional[List[Dict[str, Any]]] = None,
         capabilities: Optional[Dict[str, Any]] = None,
+        host_name: Optional[str] = None,
     ) -> ProtocolMessage:
         """Create a handshake message with timestamp. ``monitors`` is the
-        optional per-monitor layout and ``capabilities`` what the client can
-        do (``cursor_feedback``); legacy peers ignore unknown keys."""
+        optional per-monitor layout, ``capabilities`` what the client can
+        do (``cursor_feedback``) and ``host_name`` its display name, a label;
+        legacy peers ignore unknown keys."""
         return ProtocolMessage(
             message_type=MessageType.EXCHANGE,
             timestamp=time.time(),
             sequence_id=self._next_sequence_id(),
             payload={
                 "client_name": client_name,
+                "host_name": host_name,
                 "screen_resolution": screen_resolution,
                 "screen_position": screen_position,
                 "ack": ack,

@@ -114,8 +114,8 @@ async def test_a_denial_reaches_the_server_before_the_client_stops():
 
     (cmd,) = _sent(stream)
     assert cmd.command == CommandEvent.CLIENT_INPUT_CONSENT
+    # No id in the payload: the server knows which client sent it.
     assert cmd.params == {
-        "client_uid": "c1",
         "state": "denied",
         "reason": "not answered",
     }

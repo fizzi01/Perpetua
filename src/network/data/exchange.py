@@ -112,25 +112,23 @@ class MessageExchange:
             str, Callable[[ProtocolMessage], Coroutine[Any, Any, None]]
         ] = {}
 
-        # Chunk reassembly buffer: message_id -> (chunks, monotonic_created_at)
+        # Chunk reassembly: (transport id, message_id) -> (chunks, created_at).
+        # Keyed per transport so one peer can't complete another's message.
         # Stale entries are dropped after CHUNK_REASSEMBLY_TTL to avoid leaks when
         # a sender drops mid-stream and never delivers the final chunk.
         self._chunk_buffer: Dict[
-            str, tuple[list[Optional[ProtocolMessage]], float]
+            tuple[str, str], tuple[list[Optional[ProtocolMessage]], float]
         ] = {}
         self._last_chunk_gc: float = 0.0
 
-        # Transport callbacks by transport id: one per peer in multicast,
-        # DEFAULT_TRANSPORT_ID otherwise. Only configured callbacks are kept.
+        # Transport callbacks by transport id, the peer's id as this side
+        # knows it: one per peer in multicast, at most one otherwise.
+        # Only configured callbacks are kept.
         self._send_callbacks: Dict[str, Callable[[bytes], Any]] = {}
         self._receive_callbacks: Dict[str, Callable[[int], Any]] = {}
         self._send_async: Dict[str, bool] = {}
         # One reader task per transport with a receive callback.
         self._readers: Dict[str, asyncio.Task] = {}
-        # Optional (message, transport id) -> message | None before delivery.
-        self._inbound_filter: Optional[
-            Callable[[ProtocolMessage, str], Optional[ProtocolMessage]]
-        ] = None
 
         # Metrics
         self._metrics: Optional[ConnectionMetrics] = None
@@ -330,53 +328,21 @@ class MessageExchange:
         return messages
 
     async def _receive_message(self, message: ProtocolMessage, origin: str) -> None:
-        """Reassemble, filter and deliver one received message."""
+        """Reassemble and deliver one message read from transport ``origin``."""
         if message.timestamp and self._metrics:
             self._metrics.record_latency(time() - message.timestamp)
         if message.is_heartbeat():
             return
         if message.is_chunk:
-            message = await self._handle_chunk(message)
+            message = await self._handle_chunk(message, origin)
             if message is None:
                 return
-        if self._inbound_filter is not None:
-            message = self._filter_inbound(message, origin)
-            if message is None:
-                return
+        # The sender is the transport it came from, never what it claims.
+        message.source = origin
         if self.config.auto_dispatch:
             await self.dispatch_message(message)
         elif self._message_queue is not None:
             await self._enqueue_message(message)
-
-    def _filter_inbound(
-        self, message: ProtocolMessage, origin: str
-    ) -> Optional[ProtocolMessage]:
-        try:
-            filtered = self._inbound_filter(message, origin)
-        except Exception as e:
-            self._logger.error("Inbound filter failed, message dropped", error=str(e))
-            return None
-        if filtered is None and self._logger.is_enabled_for(Logger.DEBUG):
-            self._logger.debug(
-                "Inbound message filtered",
-                origin=origin,
-                message_type=message.message_type,
-            )
-        return filtered
-
-    def set_inbound_filter(
-        self,
-        inbound_filter: Optional[
-            Callable[[ProtocolMessage, str], Optional[ProtocolMessage]]
-        ],
-    ) -> None:
-        """Install ``(message, origin) -> message | None`` before every delivery.
-
-        ``origin`` is the transport id the message was read from (the peer's
-        device id in multicast), known to this side, not claimed by the peer.
-        The filter may rewrite the message or drop it (``None``).
-        """
-        self._inbound_filter = inbound_filter
 
     async def set_transport(
         self,
@@ -385,9 +351,13 @@ class MessageExchange:
         tr_id: Optional[str] = None,
     ):
         """
-        Sets the transport callbacks for sending and receiving messages. If the
-        configuration is for a single transport, the callbacks are set to a default
-        transport ID. For multicast configurations, a transport ID must be provided.
+        Sets the transport callbacks for sending and receiving messages.
+
+        ``tr_id`` is the peer as this side knows it (its device id, or
+        "server" on a client): every message read from the transport carries
+        it as ``source``. Required in multicast; without multicast a
+        transport replaces any other, and ``tr_id`` defaults to
+        DEFAULT_TRANSPORT_ID.
 
         A None callback removes that direction. A new receive callback gets a
         reader with an empty buffer; the same one keeps its reader.
@@ -398,15 +368,21 @@ class MessageExchange:
             receive_callback: Optional[Callable]
                 The callback function to handle receiving messages.
             tr_id: Optional[str]
-                The transport ID associated with the callbacks, required in multicast
-                configurations.
+                The peer id of the transport.
         """
-        # Single transport if not multicast, otherwise use provided transport ID
-        effective_id = tr_id if self.config.multicast else self.DEFAULT_TRANSPORT_ID
-        if effective_id is None:
-            raise ValueError(
-                "Transport ID must be provided for multicast configuration."
-            )
+        if self.config.multicast:
+            if tr_id is None:
+                raise ValueError(
+                    "Transport ID must be provided for multicast configuration."
+                )
+            effective_id = tr_id
+        else:
+            effective_id = tr_id or self.DEFAULT_TRANSPORT_ID
+            # One transport: a new peer replaces the previous one.
+            for other in (
+                self._send_callbacks.keys() | self._receive_callbacks.keys()
+            ) - {effective_id}:
+                self._remove_transport(other)
 
         if send_callback is None:
             self._send_callbacks.pop(effective_id, None)
@@ -424,6 +400,12 @@ class MessageExchange:
             if self._running and effective_id not in self._readers:
                 self._start_reader(effective_id, receive_callback)
         await asyncio.sleep(0)
+
+    def _remove_transport(self, tr_id: str) -> None:
+        self._send_callbacks.pop(tr_id, None)
+        self._send_async.pop(tr_id, None)
+        self._receive_callbacks.pop(tr_id, None)
+        self._drop_reader(tr_id)
 
     def register_handler(
         self,
@@ -540,6 +522,7 @@ class MessageExchange:
         target: Optional[str] = None,
         monitors: Optional[List[Dict[str, Any]]] = None,
         capabilities: Optional[Dict[str, Any]] = None,
+        host_name: Optional[str] = None,
     ):
         """Send handshake message.
 
@@ -558,6 +541,7 @@ class MessageExchange:
             target=target,
             monitors=monitors,
             capabilities=capabilities,
+            host_name=host_name,
         )
         await self._send_message(message)
 
@@ -699,20 +683,22 @@ class MessageExchange:
             return
         self._last_chunk_gc = now
         stale = [
-            mid
-            for mid, (_chunks, created) in self._chunk_buffer.items()
+            key
+            for key, (_chunks, created) in self._chunk_buffer.items()
             if now - created > CHUNK_REASSEMBLY_TTL
         ]
         if not stale:
             return
-        for mid in stale:
-            del self._chunk_buffer[mid]
+        for key in stale:
+            del self._chunk_buffer[key]
         self._logger.warning(
             f"Dropped {len(stale)} stale chunk-reassembly buffer(s) "
             f"older than {CHUNK_REASSEMBLY_TTL}s"
         )
 
-    async def _handle_chunk(self, chunk: ProtocolMessage) -> Optional[ProtocolMessage]:
+    async def _handle_chunk(
+        self, chunk: ProtocolMessage, origin: str
+    ) -> Optional[ProtocolMessage]:
         """
         Handle a chunked message and reassemble when complete.
 
@@ -730,16 +716,17 @@ class MessageExchange:
         now = monotonic()
         self._gc_stale_chunks(now)
 
-        entry = self._chunk_buffer.get(message_id)
+        key = (origin, message_id)
+        entry = self._chunk_buffer.get(key)
         if entry is None:
             entry = ([None] * chunk.total_chunks, now)  # ty:ignore[unsupported-operator]
-            self._chunk_buffer[message_id] = entry
+            self._chunk_buffer[key] = entry
         chunks_list = entry[0]
         chunks_list[chunk.chunk_index] = chunk  # ty:ignore[invalid-assignment]
 
         # Check if all chunks received
         if all(c is not None for c in chunks_list):
-            del self._chunk_buffer[message_id]
+            del self._chunk_buffer[key]
             return self.builder.reconstruct_from_chunks(chunks_list)
 
         return None

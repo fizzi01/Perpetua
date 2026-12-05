@@ -62,7 +62,6 @@ class UnidirectionalStreamHandler(_ServerStreamHandler):
                     client=self._active_client,
                     stream_type=self.stream_type,
                     msg_exchange=self.msg_exchange,
-                    transport_id=None,
                 ):
                     # If send only, we disable the active client if no valid transport
                     if self._sender:
@@ -86,7 +85,7 @@ class UnidirectionalStreamHandler(_ServerStreamHandler):
                 self._active_client = None
                 self._notify_send_not_ready()
                 await self.msg_exchange.set_transport(
-                    send_callback=None, receive_callback=None
+                    send_callback=None, receive_callback=None, tr_id=client_uid
                 )
             finally:
                 self._clear_buffer()
@@ -109,7 +108,6 @@ class UnidirectionalStreamHandler(_ServerStreamHandler):
                     client=c,
                     stream_type=self.stream_type,
                     msg_exchange=self.msg_exchange,
-                    transport_id=None,
                 ):
                     # If send only, we disable the active client if no valid transport
                     if self._sender:

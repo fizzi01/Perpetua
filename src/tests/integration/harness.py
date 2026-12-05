@@ -35,6 +35,7 @@ monitor reconciliation - is production code.
 from tests.unit import _MOCK_PYNPUT
 
 import asyncio
+import functools
 from contextlib import ExitStack, contextmanager
 from typing import Optional
 from unittest.mock import MagicMock, patch
@@ -142,9 +143,10 @@ class BridgeStreamHandler:
     ``send`` builds an outbound frame with the *real* ``MessageExchange``
     builder (identical to :meth:`_ServerStreamHandler._send_logic`) and
     ships the encoded bytes to the peer's :meth:`deliver_bytes`, which
-    decodes with ``ProtocolMessage.from_bytes`` and dispatches through
-    the peer exchange's registered handler - exercising the production
-    encode/decode path while skipping only the socket + TLS + reassembly.
+    decodes with ``ProtocolMessage.from_bytes`` and hands it to the peer
+    exchange's receive path, stamped with this side's id as a real
+    transport would - exercising the production encode/decode path while
+    skipping only the socket + TLS.
     """
 
     def __init__(
@@ -168,9 +170,9 @@ class BridgeStreamHandler:
         """Route this side's outbound sends to ``peer``'s inbound dispatch."""
         self._peer = peer
         await self._exchange.set_transport(
-            send_callback=peer.deliver_bytes,
+            send_callback=functools.partial(peer.deliver_bytes, self._default_source),
             receive_callback=None,
-            tr_id="default",
+            tr_id=peer._default_source,
         )
         self._transport_ready = True
 
@@ -198,9 +200,10 @@ class BridgeStreamHandler:
         asyncio.ensure_future(self.send(data))
         return True
 
-    async def deliver_bytes(self, data: bytes) -> None:
+    async def deliver_bytes(self, origin: str, data: bytes) -> None:
+        """Receive ``data`` from the peer whose transport id is ``origin``."""
         msg = ProtocolMessage.from_bytes(data)
-        await self._exchange.dispatch_message(msg)
+        await self._exchange._receive_message(msg, origin)
 
 
 # ============================================================================
@@ -340,6 +343,7 @@ class Harness:
         self.client.bus = self.client_bus
 
         self._guard: Optional[_CursorGuardShim] = None
+        self._driven: Optional[str] = None
         self._reconciler = None
         self._reconcile_clients: Optional[ClientsManager] = None
 
@@ -382,7 +386,7 @@ class Harness:
         await self._c_cmd.connect_to(self._s_cmd)
 
     async def build(self) -> "Harness":
-        from command import CommandHandler
+        from command import ClientCommandHandler, ServerCommandHandler
 
         await self._wire_transports()
 
@@ -427,8 +431,8 @@ class Harness:
                     self._s_clip,
                     clipboard=self.server.clipboard,
                 )
-                self.server.command_handler = CommandHandler(
-                    self.server_bus, self._s_cmd
+                self.server.command_handler = ServerCommandHandler(
+                    self.server_bus, self._s_cmd, driven=lambda: self._driven
                 )
 
         # -- client components, under the client geometry ------------------
@@ -467,13 +471,30 @@ class Harness:
                     self._c_clip,
                     clipboard=self.client.clipboard,
                 )
-                self.client.command_handler = CommandHandler(
+                self.client.command_handler = ClientCommandHandler(
                     self.client_bus, self._c_cmd
                 )
 
         # Server-bus SCREEN_CHANGE_GUARD -> ACTIVE_SCREEN_CHANGED shim.
         self._guard = _CursorGuardShim(self.server_bus)
+        # The client the server command stream drives: the last one
+        # activated, kept on the return to the server (as in production).
+        self.server_bus.subscribe(
+            BusEventType.ACTIVE_SCREEN_CHANGED, self._on_active_screen_changed
+        )
         return self
+
+    def focus_server_on_client(self) -> None:
+        """Put the server in the state it reaches driving the bridge client."""
+        listener = self.server.listener
+        listener._active_clients = {self.client_uid: True}
+        listener._active_client_uid = self.client_uid
+        listener._listening = True
+        self._driven = self.client_uid
+
+    async def _on_active_screen_changed(self, data):
+        if data is not None and data.active_screen is not None:
+            self._driven = data.active_screen
 
     # -- server monitor reconciliation (step 2f) --------------------------
 

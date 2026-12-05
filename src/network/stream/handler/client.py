@@ -56,7 +56,6 @@ class UnidirectionalStreamHandler(_ClientStreamHandler):
                 client=self._main_client,
                 stream_type=self.stream_type,
                 msg_exchange=self.msg_exchange,
-                transport_id=None,
             ):
                 self._is_active = False
                 self._notify_send_not_ready()
@@ -100,7 +99,6 @@ class UnidirectionalStreamHandler(_ClientStreamHandler):
             client=self._main_client,
             stream_type=self.stream_type,
             msg_exchange=self.msg_exchange,
-            transport_id=None,
         ):
             self._is_active = False
             self._notify_send_not_ready()
@@ -171,7 +169,6 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
                 client=self._main_client,
                 stream_type=self.stream_type,
                 msg_exchange=self.msg_exchange,
-                transport_id=None,
             ):
                 self._is_active = False
                 self._notify_send_not_ready()
@@ -214,7 +211,6 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
             client=self._main_client,
             stream_type=self.stream_type,
             msg_exchange=self.msg_exchange,
-            transport_id=None,
         ):
             self._is_active = False
             self._notify_send_not_ready()

@@ -20,7 +20,6 @@
 import asyncio
 import time
 
-import msgspec
 import pytest
 
 from network.data import MissingTransportError
@@ -250,59 +249,109 @@ async def test_broadcast_skips_a_removed_transport():
     assert len(b.sent) == 1
 
 
-async def test_inbound_filter_sees_the_origin_and_can_drop():
+async def test_a_message_carries_the_transport_it_was_read_from():
     exchange = multicast()
-    got, seen = [], []
+    got = []
 
     async def handler(message):
-        got.append(n_of(message))
-
-    def only_from_a(message, origin):
-        seen.append((n_of(message), origin))
-        return message if origin == "a" else None
+        got.append((n_of(message), message.source))
 
     exchange.register_handler(MessageType.COMMAND, handler)
-    exchange.set_inbound_filter(only_from_a)
     a, b = Pipe(), Pipe()
     await exchange.set_transport(a.send, a.recv, tr_id="a")
     await exchange.set_transport(b.send, b.recv, tr_id="b")
     await exchange.start()
     try:
-        b.reader.feed_data(frame(1))
+        # b claims to be a: the claim is not what the receiver sees.
+        b.reader.feed_data(
+            BUILDER.create_command_message("probe", {"n": 1}, source="a").to_bytes()
+        )
         a.reader.feed_data(frame(2))
-        assert await wait_until(lambda: len(seen) == 2)
-        await asyncio.sleep(0.05)
+        assert await wait_until(lambda: len(got) == 2)
     finally:
         await exchange.stop()
 
-    assert sorted(seen) == [(1, "b"), (2, "a")]
-    assert got == [2]
+    assert sorted(got) == [(1, "b"), (2, "a")]
 
 
-async def test_inbound_filter_can_rewrite_what_is_delivered():
+async def test_a_queued_message_carries_its_transport_too():
+    exchange = MessageExchange(MessageExchangeConfig(auto_dispatch=False))
+    pipe = Pipe()
+    await exchange.set_transport(pipe.send, pipe.recv, tr_id="server")
+    await exchange.start()
+    try:
+        pipe.reader.feed_data(
+            BUILDER.create_command_message("probe", {"n": 1}, source="x").to_bytes()
+        )
+        message = await asyncio.wait_for(exchange.get_received_message(), 1)
+    finally:
+        await exchange.stop()
+
+    assert (n_of(message), message.source) == (1, "server")
+
+
+def chunks_of(n: int, message_id: str, source: str) -> list[bytes]:
+    message = BUILDER.create_command_message(
+        "probe", {"n": n, "pad": str(n) * 3000}, source=source
+    )
+    chunks = BUILDER.create_chunked_message(message, 1024)
+    assert len(chunks) > 2
+    for chunk in chunks:
+        chunk.message_id = message_id
+    return [chunk.to_bytes() for chunk in chunks]
+
+
+async def test_chunks_from_two_transports_do_not_mix():
     exchange = multicast()
     got = []
 
     async def handler(message):
-        got.append(message.payload["params"])
-
-    def stamp(message, origin):
-        # A new message: only what the filter returns may be delivered.
-        return msgspec.structs.replace(
-            message, payload={"command": "probe", "params": {"who": origin}}
-        )
+        params = message.payload["params"]
+        got.append((message.source, params["n"], params["pad"]))
 
     exchange.register_handler(MessageType.COMMAND, handler)
-    exchange.set_inbound_filter(stamp)
-    pipe = Pipe()
-    await exchange.set_transport(pipe.send, pipe.recv, tr_id="peer")
+    a, b = Pipe(), Pipe()
+    await exchange.set_transport(a.send, a.recv, tr_id="a")
+    await exchange.set_transport(b.send, b.recv, tr_id="b")
     await exchange.start()
     try:
-        pipe.reader.feed_data(
-            BUILDER.create_command_message("probe", {"who": "forged"}).to_bytes()
-        )
-        assert await wait_until(lambda: got)
+        # Same message id from two peers, chunks interleaved: b also
+        # claims a's name, so only the transport tells them apart.
+        from_a = chunks_of(1, "same", source="a")
+        from_b = chunks_of(2, "same", source="a")
+        for chunk_a, chunk_b in zip(from_a, from_b):
+            a.reader.feed_data(chunk_a)
+            await asyncio.sleep(0.01)
+            b.reader.feed_data(chunk_b)
+            await asyncio.sleep(0.01)
+        assert await wait_until(lambda: len(got) == 2)
+        await asyncio.sleep(0.05)
     finally:
         await exchange.stop()
 
-    assert got == [{"who": "peer"}]
+    assert sorted(got) == [("a", 1, "1" * 3000), ("b", 2, "2" * 3000)]
+
+
+async def test_a_single_transport_is_replaced_by_the_next_peer():
+    exchange = MessageExchange(MessageExchangeConfig(auto_dispatch=True))
+    got = []
+
+    async def handler(message):
+        got.append((n_of(message), message.source))
+
+    exchange.register_handler(MessageType.COMMAND, handler)
+    old, new = Pipe(), Pipe()
+    await exchange.set_transport(old.send, old.recv, tr_id="old")
+    await exchange.start()
+    try:
+        await exchange.set_transport(new.send, new.recv, tr_id="new")
+        old.reader.feed_data(frame(1))
+        new.reader.feed_data(frame(2))
+        assert await wait_until(lambda: got)
+        await asyncio.sleep(0.05)
+        await exchange.send_command_message(command="probe")
+    finally:
+        await exchange.stop()
+
+    assert got == [(2, "new")]
+    assert old.sent == [] and len(new.sent) == 1

@@ -71,10 +71,10 @@ class Peer:
             uid=uid, is_connected=True, conn_socket=conn, screen_position=position
         )
 
-    def say(self, command: str, **params) -> None:
+    def say(self, command: str, to: str = "server", **params) -> None:
         self.reader.feed_data(
             BUILDER.create_command_message(
-                command, params, source=self.client.uid
+                command, params, source=self.client.uid, target=to
             ).to_bytes()
         )
 
@@ -218,99 +218,163 @@ async def test_a_disconnected_client_does_not_silence_the_others():
         await handler.stop()
 
 
-async def test_directional_commands_only_from_the_driven_client():
-    from command import verify_client_commands
+async def server_commands(*peers: Peer):
+    """The server command stream and its handler, recording the bus."""
+    from command import ServerCommandHandler
 
-    a, b = Peer("a", StreamType.COMMAND, "left"), Peer("b", StreamType.COMMAND, "right")
-    bus, handler, got = await command_stream(a, b)
-    handler.set_inbound_filter(
-        verify_client_commands(lambda: handler.active_client_uid)
+    bus, handler, _ = await command_stream(*peers)
+    ServerCommandHandler(
+        event_bus=bus, stream=handler, driven=lambda: handler.active_client_uid
     )
+    seen: list[tuple[str, object]] = []
+
+    def record(name, field):
+        async def on(data):
+            seen.append((name, getattr(data, field) if data is not None else None))
+
+        return on
+
+    for event_type, name, field in (
+        (BusEventType.SCREEN_CHANGE_GUARD, "return", "client"),
+        (BusEventType.CLIENT_MONITORS_UPDATED, "monitors", "client_uid"),
+        (BusEventType.CLIENT_INPUT_CONSENT_CHANGED, "consent", "client_uid"),
+        (BusEventType.CLIENT_ACTIVE, "active", "client_uid"),
+        (BusEventType.CLIENT_INACTIVE, "inactive", "client_uid"),
+        (BusEventType.CLIENT_TOPOLOGY_UPDATED, "topology", "server_bbox"),
+    ):
+        bus.subscribe(event_type, record(name, field))
+    return bus, handler, seen
+
+
+async def test_only_the_driven_client_returns_the_cursor():
+    a, b = Peer("a", StreamType.COMMAND, "left"), Peer("b", StreamType.COMMAND, "right")
+    bus, handler, seen = await server_commands(a, b)
     try:
+        # Nobody driven yet: nobody steers.
+        a.say(CommandEvent.CROSS_SCREEN, x=0, y=0)
+        await asyncio.sleep(0.1)
         await activate(bus, "a")
         # b was driven before: its stale return must not steer the server.
         b.say(CommandEvent.CROSS_SCREEN, x=0, y=0)
-        b.say(CommandEvent.FORCE_SCREEN_CHANGE)
-        b.say(CommandEvent.CLIENT_MONITORS_UPDATE)
         a.say(CommandEvent.CROSS_SCREEN, x=0, y=0)
-        assert await wait_until(lambda: len(got) == 2)
+        b.say(CommandEvent.CLIENT_INPUT_CONSENT, client_uid="b", state="granted")
+        assert await wait_until(lambda: ("consent", "b") in seen)
         await asyncio.sleep(0.05)
     finally:
         await handler.stop()
 
-    assert sorted(got) == [
-        ("a", "cross_screen"),
-        ("b", "client_monitors_update"),
-    ]
+    assert sorted(seen) == [("consent", "b"), ("return", "a")]
 
 
-def test_command_policy_lets_other_streams_and_commands_through():
-    from command import verify_client_commands
+async def test_the_server_ignores_what_only_a_server_sends():
+    a = Peer("a", StreamType.COMMAND, "left")
+    bus, handler, seen = await server_commands(a)
+    try:
+        await activate(bus, "a")
+        # Even the driven client can't switch screens or push a topology.
+        a.say(CommandEvent.FORCE_SCREEN_CHANGE, force=True)
+        a.say(CommandEvent.CLIENT_TOPOLOGY, edge_bindings=[], server_bbox=[0, 0, 1, 1])
+        a.say(CommandEvent.CROSS_SCREEN, to="b", x=0, y=0)
+        a.say(CommandEvent.CLIENT_INPUT_CONSENT, client_uid="a", state="granted")
+        assert await wait_until(lambda: ("consent", "a") in seen)
+        await asyncio.sleep(0.05)
+    finally:
+        await handler.stop()
 
-    policy = verify_client_commands(lambda: "a")
-    clip = BUILDER.create_clipboard_message("x")
-    consent = BUILDER.create_command_message(
-        CommandEvent.CLIENT_INPUT_CONSENT, {"client_uid": "b", "state": "granted"}
-    )
-    cross = BUILDER.create_command_message(CommandEvent.CROSS_SCREEN, {})
-
-    assert policy(clip, "b") is clip
-    assert policy(consent, "b") is consent
-    assert policy(cross, "a") is cross
-    assert policy(cross, "b") is None
-    # Nobody driven yet: nobody steers.
-    assert verify_client_commands(lambda: None)(cross, "a") is None
-
-
-def test_command_policy_takes_the_client_identity_from_the_transport():
-    from command import verify_client_commands
-
-    policy = verify_client_commands(lambda: None)
-    for command in (
-        CommandEvent.CLIENT_MONITORS_UPDATE,
-        CommandEvent.CLIENT_INPUT_CONSENT,
-    ):
-        forged = BUILDER.create_command_message(
-            command, {"client_uid": "a", "state": "granted", "monitors": []}
-        )
-        missing = BUILDER.create_command_message(command, {"state": "granted"})
-
-        assert policy(forged, "b").payload["params"]["client_uid"] == "b", command
-        assert policy(missing, "b").payload["params"]["client_uid"] == "b", command
+    assert [
+        name for name, _ in seen if name in ("active", "inactive", "topology")
+    ] == []
 
 
 async def test_a_client_cannot_report_for_another():
-    from command import CommandHandler, verify_client_commands
-
     a, b = Peer("a", StreamType.COMMAND, "left"), Peer("b", StreamType.COMMAND, "right")
-    bus, handler, _ = await command_stream(a, b)
-    CommandHandler(event_bus=bus, stream=handler)
-    handler.set_inbound_filter(
-        verify_client_commands(lambda: handler.active_client_uid)
-    )
-    seen = []
-
-    async def on_monitors(data):
-        seen.append(("monitors", data.client_uid))
-
-    async def on_consent(data):
-        seen.append(("consent", data.client_uid))
-
-    bus.subscribe(BusEventType.CLIENT_MONITORS_UPDATED, on_monitors)
-    bus.subscribe(BusEventType.CLIENT_INPUT_CONSENT_CHANGED, on_consent)
+    bus, handler, seen = await server_commands(a, b)
     monitor = MonitorInfo(
         monitor_id=0, min_x=0, min_y=0, max_x=800, max_y=600
     ).to_dict()
     try:
-        # b claims to be a.
-        b.say(CommandEvent.CLIENT_MONITORS_UPDATE, client_uid="a", monitors=[monitor])
+        # b claims to be a, in the frame and in the payload.
+        b.reader.feed_data(
+            BUILDER.create_command_message(
+                CommandEvent.CLIENT_MONITORS_UPDATE,
+                {"client_uid": "a", "monitors": [monitor]},
+                source="a",
+            ).to_bytes()
+        )
         b.say(CommandEvent.CLIENT_INPUT_CONSENT, client_uid="a", state="granted")
-        assert await wait_until(lambda: len(seen) == 2)
+        a.say(CommandEvent.CLIENT_INPUT_CONSENT, client_uid="a", state="denied")
+        assert await wait_until(lambda: len(seen) == 3)
         await asyncio.sleep(0.05)
     finally:
         await handler.stop()
 
-    assert sorted(seen) == [("consent", "b"), ("monitors", "b")]
+    assert sorted(seen) == [("consent", "a"), ("consent", "b"), ("monitors", "b")]
+
+
+class _Stream:
+    def register_receive_callback(self, callback, message_type):
+        self.callback = callback
+
+
+async def test_the_client_ignores_what_only_a_client_sends():
+    from command import ClientCommandHandler
+
+    bus = AsyncEventBus()
+    stream = _Stream()
+    ClientCommandHandler(event_bus=bus, stream=stream)
+    seen = []
+
+    async def on(data):
+        seen.append(data)
+
+    for event_type in BusEventType:
+        bus.subscribe(event_type, on)
+    for command, params, target in (
+        (CommandEvent.CLIENT_MONITORS_UPDATE, {"monitors": []}, "server"),
+        (CommandEvent.CLIENT_INPUT_CONSENT, {"state": "granted"}, "server"),
+        (CommandEvent.CROSS_SCREEN, {"x": 0, "y": 0}, "server"),
+    ):
+        message = BUILDER.create_command_message(command, params, target=target)
+        message.source = "server"  # as the exchange stamps it
+        await stream.callback(message)
+
+    assert seen == []
+
+
+async def test_the_client_follows_what_the_server_sends():
+    from command import ClientCommandHandler
+
+    bus = AsyncEventBus()
+    stream = _Stream()
+    ClientCommandHandler(event_bus=bus, stream=stream)
+    seen = []
+
+    def record(event_type):
+        async def on(data):
+            seen.append(event_type)
+
+        return on
+
+    for event_type in (
+        BusEventType.CLIENT_ACTIVE,
+        BusEventType.CLIENT_INACTIVE,
+        BusEventType.CLIENT_TOPOLOGY_UPDATED,
+    ):
+        bus.subscribe(event_type, record(event_type))
+    for command, params, target in (
+        (CommandEvent.CROSS_SCREEN, {"x": 0.5, "y": 0.5}, "me"),
+        (CommandEvent.FORCE_SCREEN_CHANGE, {"force": True}, "me"),
+        (CommandEvent.CLIENT_TOPOLOGY, {"edge_bindings": []}, "me"),
+    ):
+        message = BUILDER.create_command_message(command, params, target=target)
+        message.source = "server"
+        await stream.callback(message)
+
+    assert seen == [
+        BusEventType.CLIENT_ACTIVE,
+        BusEventType.CLIENT_INACTIVE,
+        BusEventType.CLIENT_TOPOLOGY_UPDATED,
+    ]
 
 
 async def test_clipboard_keeps_reaching_a_client_after_another_disconnects():

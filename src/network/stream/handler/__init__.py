@@ -29,7 +29,7 @@ from event import (
 )
 from event.bus import EventBus
 from model.client import ClientsManager, ClientObj
-from network.data import MissingTransportError
+from network.data import SERVER_PEER_ID, MissingTransportError
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from utils.logging import get_logger
 from utils.metrics import MetricsCollector
@@ -196,12 +196,15 @@ class StreamHandler:
         """
         raise NotImplementedError
 
+    def _peer_id(self, client: ClientObj) -> str:
+        """Transport id of the peer that ``client`` stands for."""
+        raise NotImplementedError
+
     async def _configure_stream_transport_for_client(
         self,
         client: ClientObj,
         stream_type: int,
         msg_exchange: MessageExchange,
-        transport_id: Optional[str],
     ) -> bool:
         """
         Configures the transport settings for a client stream and manages the
@@ -218,11 +221,11 @@ class StreamHandler:
                 to be checked for the client.
             msg_exchange: The message exchange object responsible for managing
                 communication with the client.
-            transport_id: For multicast configurations, a transport ID must be provided.
 
         Returns:
             bool: True if the transport was successfully configured, False otherwise.
         """
+        transport_id = self._peer_id(client)
         cl_conn = client.get_connection()
         if cl_conn is None:
             self._logger.debug(
@@ -432,15 +435,6 @@ class _ServerStreamHandler(StreamHandler):
         """
         self._outbound_filter = outbound_filter
 
-    def set_inbound_filter(self, inbound_filter) -> None:
-        """Install ``(message, origin) -> message | None`` before every delivery.
-
-        ``origin`` is the uid of the client the message came from, as this
-        side knows it. It may rewrite the message or drop it (``None``).
-        See ``MessageExchange.set_inbound_filter``.
-        """
-        self.msg_exchange.set_inbound_filter(inbound_filter)
-
     @property
     def active_client_uid(self) -> Optional[str]:
         """Uid of the client this stream sends to, or None."""
@@ -472,9 +466,12 @@ class _ServerStreamHandler(StreamHandler):
             stream_type=self.stream_type,
             source=self.source,
             target=client.get_screen_position(),
-            route=client.uid,
+            route=self._peer_id(client),
             **data,
         )
+
+    def _peer_id(self, client: ClientObj) -> str:
+        return client.uid
 
     def _send_clause(self) -> bool:
         """
@@ -684,6 +681,10 @@ class _ClientStreamHandler(StreamHandler):
             target="server",
             **data,
         )
+
+    def _peer_id(self, client: ClientObj) -> str:
+        # The client's own object: its only peer is the server.
+        return SERVER_PEER_ID
 
     def _send_clause(self) -> bool:
         """

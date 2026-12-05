@@ -454,7 +454,9 @@ class ConnectionHandler(BaseConnectionHandler):
             cur_stream = StreamWrapper(reader=reader, writer=writer)
 
             await client_msg_exchange.set_transport(
-                cur_stream.get_writer_call(), cur_stream.get_reader_call()
+                cur_stream.get_writer_call(),
+                cur_stream.get_reader_call(),
+                tr_id=peer_id,
             )
 
             # Invia handshake request
@@ -503,7 +505,7 @@ class ConnectionHandler(BaseConnectionHandler):
                 and response.message_type == MessageType.EXCHANGE
                 and response.payload.get("ack", False)
             ):
-                tmp_host_name = response.source  # a label chosen by the client
+                tmp_host_name = response.payload.get("host_name")  # a label
                 tmp_uid = response.payload.get("client_name") or None
 
                 # --- Identity ---

@@ -61,15 +61,13 @@ def _monitor0_only_dicts():
     ]
 
 
-async def _send_monitors_update(h, monitors, uid=None):
-    """Drive a real CLIENT_MONITORS_UPDATE from the client over the bridge."""
-    uid = uid or h.client_uid
+async def _send_monitors_update(h, monitors):
+    """Drive a real CLIENT_MONITORS_UPDATE from the client over the bridge.
+
+    The server attributes it to the bridge's client, ``h.client_uid``.
+    """
     await h.client.command_handler.stream.send(
-        ClientMonitorsUpdateCommandEvent(
-            source=uid,
-            client_uid=uid,
-            monitors=monitors,
-        )
+        ClientMonitorsUpdateCommandEvent(monitors=monitors)
     )
     await h.settle(30)
 
@@ -113,9 +111,7 @@ async def test_reconcile_forces_return_when_active_client_bindings_empty():
         h.enable_server_reconciler(client_obj)
 
         # Mark the server listener as currently focused on this client.
-        h.server.listener._active_clients = {h.client_uid: True}
-        h.server.listener._active_client_uid = h.client_uid
-        h.server.listener._listening = True
+        h.focus_server_on_client()
 
         events = h.track(h.server_bus, BusEventType.ACTIVE_SCREEN_CHANGED)
 
@@ -146,9 +142,7 @@ async def test_reconcile_repushes_topology_when_bindings_survive():
 
         # Activate the client on the server side so _on_client_layout_updated
         # takes the "keeps bindings -> re-push topology" branch.
-        h.server.listener._active_clients = {h.client_uid: True}
-        h.server.listener._active_client_uid = h.client_uid
-        h.server.listener._listening = True
+        h.focus_server_on_client()
         # And activate the client controller so it accepts the topology.
         from event import ClientActiveEvent
 
@@ -206,9 +200,7 @@ async def test_client_local_monitor_hotplug_stranded_recovery():
 
         # Also mark the server as focused on the client so we can observe
         # the return landing server-side.
-        h.server.listener._active_clients = {h.client_uid: True}
-        h.server.listener._active_client_uid = h.client_uid
-        h.server.listener._listening = True
+        h.focus_server_on_client()
         events = h.track(h.server_bus, BusEventType.ACTIVE_SCREEN_CHANGED)
 
         # Monitor 1 disappears locally on the client.
@@ -356,7 +348,9 @@ async def test_multi_client_reconcile_isolates_other_client():
     stored monitors/placements are reconciled; the untouched client's state
     stays intact.
     """
-    h = await build_bridge(server_bboxes=_SERVER_BBOXES, client_bboxes=_CLIENT_TWO)
+    h = await build_bridge(
+        server_bboxes=_SERVER_BBOXES, client_bboxes=_CLIENT_TWO, client_uid="client_a"
+    )
     try:
         client_a = _client_with_two_monitors(uid="client_a")
         client_a.host_name = "hosta"
@@ -371,7 +365,7 @@ async def test_multi_client_reconcile_isolates_other_client():
 
         # Client A loses its placed monitor 1.
         with h.server_geometry(_SERVER_BBOXES):
-            await _send_monitors_update(h, _monitor0_only_dicts(), uid="client_a")
+            await _send_monitors_update(h, _monitor0_only_dicts())
 
         # A reconciled: placement kept out of routing, monitor list trimmed.
         assert client_a.placements == [Placement(1, 1920, 0, 1920, 1080)]
