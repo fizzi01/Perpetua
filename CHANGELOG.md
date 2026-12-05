@@ -1,5 +1,49 @@
 # Changelog
 
+## [1.7.0](https://github.com/fizzi01/Perpetua/compare/v1.6.0...v1.7.0) (2026-12-05)
+
+
+### Features
+
+* **client:** choose the server at runtime and take its identity from the certificate ([036841b](https://github.com/fizzi01/Perpetua/commit/036841b64ed2cd800b7e37dc0bc8a088e830d120))
+* **gui:** enhance tray with status ([4f6f4f8](https://github.com/fizzi01/Perpetua/commit/4f6f4f894f2ea305cfb0453d911fa3d3c184be40))
+* **gui:** implement logs window with clipboard functionality and refactor log handling ([3a1708e](https://github.com/fizzi01/Perpetua/commit/3a1708ed1f0a97fe66933cb03cb8404d9ea3b69a))
+* **gui:** show device ids, paired servers and minimal security views ([036841b](https://github.com/fizzi01/Perpetua/commit/036841b64ed2cd800b7e37dc0bc8a088e830d120))
+* implement comprehensive network interface handling and enhance server connection ([#95](https://github.com/fizzi01/Perpetua/issues/95)) ([3a1708e](https://github.com/fizzi01/Perpetua/commit/3a1708ed1f0a97fe66933cb03cb8404d9ea3b69a))
+* **layout:** improve monitor layout handling ([#109](https://github.com/fizzi01/Perpetua/issues/109)) ([f5ee6d8](https://github.com/fizzi01/Perpetua/commit/f5ee6d8b2108cf01c252f171563855776c0c1ed9))
+* **network:** one data port with a channel preamble, serving sessions and pairing ([036841b](https://github.com/fizzi01/Perpetua/commit/036841b64ed2cd800b7e37dc0bc8a088e830d120))
+* **security:** per-device identities with pinned certificates and CPace pairing ([#106](https://github.com/fizzi01/Perpetua/issues/106)) ([036841b](https://github.com/fizzi01/Perpetua/commit/036841b64ed2cd800b7e37dc0bc8a088e830d120))
+* **server:** identify and manage clients by device id only ([036841b](https://github.com/fizzi01/Perpetua/commit/036841b64ed2cd800b7e37dc0bc8a088e830d120))
+
+
+### Bug Fixes
+
+* **certificates:** enhance certificate generation with hostname sanitization and clearer errors ([a2dcbc4](https://github.com/fizzi01/Perpetua/commit/a2dcbc459a063da4981fa0d1af2258cdba0d6ede))
+* **client:** improve pairing logic ([4f6f4f8](https://github.com/fizzi01/Perpetua/commit/4f6f4f894f2ea305cfb0453d911fa3d3c184be40))
+* **daemon:** avoid IPC channel errors ([b80e4fe](https://github.com/fizzi01/Perpetua/commit/b80e4feaaaab7443e42c86adb3e02df04d017d10))
+* enhance network configuration and address handling ([#96](https://github.com/fizzi01/Perpetua/issues/96)) ([4f6f4f8](https://github.com/fizzi01/Perpetua/commit/4f6f4f894f2ea305cfb0453d911fa3d3c184be40))
+* **gui, daemon:** improve service choice handling and user-facing error reporting ([a2dcbc4](https://github.com/fizzi01/Perpetua/commit/a2dcbc459a063da4981fa0d1af2258cdba0d6ede))
+* **gui:** enhance scrollbar styling ([3961ad6](https://github.com/fizzi01/Perpetua/commit/3961ad69ce506acb4e0bb7f8dbafca7519d2c5f7))
+* **gui:** improve layout editor ([#89](https://github.com/fizzi01/Perpetua/issues/89)) ([3961ad6](https://github.com/fizzi01/Perpetua/commit/3961ad69ce506acb4e0bb7f8dbafca7519d2c5f7))
+* **gui:** improve lines selection in log view ([3961ad6](https://github.com/fizzi01/Perpetua/commit/3961ad69ce506acb4e0bb7f8dbafca7519d2c5f7))
+* **gui:** improve OTP handling ([#91](https://github.com/fizzi01/Perpetua/issues/91)) ([a2dcbc4](https://github.com/fizzi01/Perpetua/commit/a2dcbc459a063da4981fa0d1af2258cdba0d6ede))
+* **gui:** improve service lifecycle management and notification handling ([4f6f4f8](https://github.com/fizzi01/Perpetua/commit/4f6f4f894f2ea305cfb0453d911fa3d3c184be40))
+* **gui:** update log window handling ([4f6f4f8](https://github.com/fizzi01/Perpetua/commit/4f6f4f894f2ea305cfb0453d911fa3d3c184be40))
+* **input, wayland:** libei input through the XDG portals, consent asked once ([#103](https://github.com/fizzi01/Perpetua/issues/103)) ([625ec51](https://github.com/fizzi01/Perpetua/commit/625ec51dc530df546b613e180e49bd764c8b08f7))
+* **input,macOS:** improve mouse emulation ([#92](https://github.com/fizzi01/Perpetua/issues/92)) ([21a06ff](https://github.com/fizzi01/Perpetua/commit/21a06ff4d7b9c96c6d8c5a3237ea6938b44f573d))
+* **input:** fix cursor clamping and edge routing regressions ([21a06ff](https://github.com/fizzi01/Perpetua/commit/21a06ff4d7b9c96c6d8c5a3237ea6938b44f573d))
+* **input:** improve cursor crossing and input handling ([#88](https://github.com/fizzi01/Perpetua/issues/88)) ([9ea986e](https://github.com/fizzi01/Perpetua/commit/9ea986e5f4624c93466840c9c171c3f1cbe39fd2))
+* **ipc:** put the frame length first so a 0x0A in it can't look like the trailer ([#102](https://github.com/fizzi01/Perpetua/issues/102)) ([e972b42](https://github.com/fizzi01/Perpetua/commit/e972b42d2074968e8406b5af29eb1c051ef324fe))
+* **packaging:** drop liboeffis, only libei is needed ([#104](https://github.com/fizzi01/Perpetua/issues/104)) ([aa54ecc](https://github.com/fizzi01/Perpetua/commit/aa54ecc6302d4c1b00d87707715d6017eb4390bb))
+* **pairing:** re-pair a client removed on the server ([#107](https://github.com/fizzi01/Perpetua/issues/107)) ([b80e4fe](https://github.com/fizzi01/Perpetua/commit/b80e4feaaaab7443e42c86adb3e02df04d017d10))
+* **windows:** don't forward the synthetic LCtrl sent with AltGr ([#98](https://github.com/fizzi01/Perpetua/issues/98)) ([e501e80](https://github.com/fizzi01/Perpetua/commit/e501e80031baabbc5a60e381ad3c7e29f3dae0e6))
+
+
+### Documentation
+
+* describe device identities, pairing and server choice in the README ([036841b](https://github.com/fizzi01/Perpetua/commit/036841b64ed2cd800b7e37dc0bc8a088e830d120))
+* **input:** document macOS mouse emulation fallback ([21a06ff](https://github.com/fizzi01/Perpetua/commit/21a06ff4d7b9c96c6d8c5a3237ea6938b44f573d))
+
 ## [1.6.0](https://github.com/fizzi01/Perpetua/compare/v1.5.0...v1.6.0) (2026-07-23)
 
 
