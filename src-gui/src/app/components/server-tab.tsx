@@ -304,6 +304,8 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         preselectClientUid?: string;
         seed?: EditorPlacement[];
     }>({open: false});
+    // The listeners of the open editor session: one set, or a save would be sent once per open.
+    const editorUnlistenRef = useRef<UnlistenFn[] | null>(null);
 
     const buildLayoutEditorPayload = (
         preselectClientUid?: string,
@@ -420,6 +422,9 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         });
     };
 
+    // What READY sends: the payload of the latest open, since the session's listeners outlive it.
+    const buildPayloadRef = useRef(() => buildLayoutEditorPayload());
+
     // Opens the layout-editor window (declared statically in tauri.conf.json - avoids create-window perms).
     const openLayoutEditorWindow = async (preselectClientUid?: string, seed?: EditorPlacement[]) => {
         const editorWindow = await Window.getByLabel('layout-editor');
@@ -429,36 +434,39 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         }
 
         const buildPayload = () => buildLayoutEditorPayload(preselectClientUid, seed);
+        buildPayloadRef.current = buildPayload;
 
-        // Wire listeners before show() so the editor's READY emit is never lost.
-        const unlistenFns: UnlistenFn[] = [];
         const cleanup = () => {
-            for (const u of unlistenFns) {
+            const fns = editorUnlistenRef.current ?? [];
+            editorUnlistenRef.current = null;
+            for (const u of fns) {
                 try { u(); } catch { /* ignore */ }
             }
             setEditorSession({open: false});
         };
 
-        unlistenFns.push(
-            await listen(LAYOUT_EDITOR_EVENTS.READY, async () => {
-                await emit(LAYOUT_EDITOR_EVENTS.INIT, buildPayload());
-            }),
-        );
-        unlistenFns.push(
-            await listen<LayoutEditorSavePayload>(
-                LAYOUT_EDITOR_EVENTS.SAVE,
-                async (event) => {
-                    const next = event.payload.placements || [];
-                    cleanup();
-                    saveLayout(next);
-                },
-            ),
-        );
-        unlistenFns.push(
-            await listen(LAYOUT_EDITOR_EVENTS.CANCEL, () => {
+        // Wire listeners before show() so the editor's READY emit is never lost. An editor already
+        // open keeps its listeners: READY reads the latest payload, so a reopen only pushes INIT again.
+        // Claimed before the first await so two opens in a row cannot both wire.
+        if (!editorUnlistenRef.current) {
+            const session: UnlistenFn[] = [];
+            editorUnlistenRef.current = session;
+            const keep = (u: UnlistenFn) => {
+                if (editorUnlistenRef.current === session) session.push(u);
+                else u();
+            };
+            keep(await listen(LAYOUT_EDITOR_EVENTS.READY, async () => {
+                await emit(LAYOUT_EDITOR_EVENTS.INIT, buildPayloadRef.current());
+            }));
+            keep(await listen<LayoutEditorSavePayload>(LAYOUT_EDITOR_EVENTS.SAVE, async (event) => {
+                const next = event.payload.placements || [];
                 cleanup();
-            }),
-        );
+                saveLayout(next);
+            }));
+            keep(await listen(LAYOUT_EDITOR_EVENTS.CANCEL, () => {
+                cleanup();
+            }));
+        }
 
         try {
             await editorWindow.show();

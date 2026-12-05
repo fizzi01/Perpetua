@@ -62,11 +62,23 @@ vi.mock('../api/Listener', () => ({
 }));
 
 // The layout editor window: its events and a window that opens.
-const tauriHandlers = new Map<string, (event: {payload: unknown}) => void>();
+// Like Tauri, every listen() adds a handler and an event reaches all of them.
+type TauriHandler = (event: {payload: unknown}) => void;
+const tauriListeners = new Map<string, Set<TauriHandler>>();
+const tauriHandlers = {
+    get(name: string): TauriHandler | undefined {
+        const set = tauriListeners.get(name);
+        if (!set || set.size === 0) return undefined;
+        return (event) => { for (const cb of [...set]) cb(event); };
+    },
+    clear() { tauriListeners.clear(); },
+};
 vi.mock('@tauri-apps/api/event', () => ({
-    listen: vi.fn((name: string, callback: (event: {payload: unknown}) => void) => {
-        tauriHandlers.set(name, callback);
-        return Promise.resolve(() => tauriHandlers.delete(name));
+    listen: vi.fn((name: string, callback: TauriHandler) => {
+        const set = tauriListeners.get(name) ?? new Set<TauriHandler>();
+        set.add(callback);
+        tauriListeners.set(name, set);
+        return Promise.resolve(() => { set.delete(callback); });
     }),
     emit: vi.fn(() => Promise.resolve()),
 }));
@@ -561,6 +573,28 @@ describe('layout in force', () => {
             {data: {command: 'set_layout'}, message: 'Layout saved'}, CommandType.SetLayout,
         ));
         expect(notifications()).toContain('Layout saved');
+    });
+
+    it('opening the editor again before saving still saves once', async () => {
+        await renderServerTab(serverState({authorized_clients: [client(uidA, 'laptop'), client(uidB, 'desk')]}));
+        await openEditor();
+        await openEditor();
+        await act(async () => {
+            tauriHandlers.get('layout-editor:save')?.({payload: {placements: [placed]}});
+        });
+        expect(setLayout).toHaveBeenCalledTimes(1);
+
+        act(() => commandListeners.get(`${EventType.CommandSuccess}:${CommandType.SetLayout}`)?.(
+            {data: {command: 'set_layout'}, message: 'Layout saved'}, CommandType.SetLayout,
+        ));
+        expect(notifications().match(/Layout saved/g)).toHaveLength(1);
+
+        // The next session saves once too: the closed one left nothing behind.
+        await openEditor();
+        await act(async () => {
+            tauriHandlers.get('layout-editor:save')?.({payload: {placements: [placed]}});
+        });
+        expect(setLayout).toHaveBeenCalledTimes(2);
     });
 
     it('a rejected save shows why and reopens the editor with what was there', async () => {
