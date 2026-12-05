@@ -42,7 +42,8 @@ from network.protocol.message import MessageType
 from utils.logging import get_logger
 from utils.screen import Screen
 
-from input.utils import KeyUtilities, ScreenEdge
+from input.utils import KeyUtilities
+from model.geometry import Edge
 from .backend import KeyboardListener, Key, KeyCode, HotKey, KeyboardController, BACKEND
 
 
@@ -176,19 +177,19 @@ class ServerKeyboardListener(object):
         entries = [
             (
                 frozenset({ctrl, shift, p, left}),
-                make_cb(self._hotkey_switch_direction, ScreenEdge.LEFT),
+                make_cb(self._hotkey_switch_direction, Edge.LEFT),
             ),
             (
                 frozenset({ctrl, shift, p, right}),
-                make_cb(self._hotkey_switch_direction, ScreenEdge.RIGHT),
+                make_cb(self._hotkey_switch_direction, Edge.RIGHT),
             ),
             (
                 frozenset({ctrl, shift, p, up}),
-                make_cb(self._hotkey_switch_direction, ScreenEdge.TOP),
+                make_cb(self._hotkey_switch_direction, Edge.TOP),
             ),
             (
                 frozenset({ctrl, shift, p, down}),
-                make_cb(self._hotkey_switch_direction, ScreenEdge.BOTTOM),
+                make_cb(self._hotkey_switch_direction, Edge.BOTTOM),
             ),
             # Cycle through every active client regardless of layout -
             # useful when clients sit in disjoint locations the
@@ -406,7 +407,7 @@ class ServerKeyboardListener(object):
         except Exception as e:
             self._logger.error("Error handling key release", error=str(e))
 
-    async def _hotkey_switch_direction(self, edge: ScreenEdge) -> None:
+    async def _hotkey_switch_direction(self, edge: Edge) -> None:
         """Ctrl+Shift+P+<Arrow>: spatial client switch. The mouse listener resolves the target."""
         try:
             await self.event_bus.dispatch(

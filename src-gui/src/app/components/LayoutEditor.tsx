@@ -23,6 +23,7 @@ import type {
     MonitorPlacement,
 } from "../api/Interface";
 import {
+    asEdited,
     canvasToWorkspace,
     computeViewMetrics,
     monitorAsRect,
@@ -30,7 +31,8 @@ import {
     workspaceBounds,
     workspaceToCanvas,
 } from "../commons/layout";
-import type {Rect} from "../commons/layout";
+import type {EditorPlacement, Rect} from "../commons/layout";
+import {ALERT_COLOR, alertOfState} from "./ui/alert-dot";
 
 import { AlertTriangle, GripVertical, Monitor, X } from "lucide-react";
 
@@ -44,11 +46,13 @@ export interface LayoutEditorClient {
 export interface LayoutEditorProps {
     serverMonitors: MonitorInfo[];
     clients: LayoutEditorClient[];
-    placements: MonitorPlacement[];
+    placements: EditorPlacement[];
+    // Ghosts (placements held out of routing) are drawn only when asked.
+    showInactive?: boolean;
     // Spotlight a client's monitors in the sidebar on mount (approve/add auto-open flow).
     preselectClientUid?: string;
     waitingForClientMonitors?: boolean;
-    onChange: (placements: MonitorPlacement[]) => void;
+    onChange: (placements: EditorPlacement[]) => void;
     onValidityChange?: (ok: boolean, errors: string[]) => void;
     height?: number;
 }
@@ -107,6 +111,7 @@ export function LayoutEditor({
     placements,
     preselectClientUid,
     waitingForClientMonitors = false,
+    showInactive = false,
     onChange,
     onValidityChange,
     height = 360,
@@ -135,9 +140,14 @@ export function LayoutEditor({
         return () => ro.disconnect();
     }, []);
 
+    const isGhost = (p: EditorPlacement) => p.state === "inactive";
+
     const bounds = useMemo(
-        () => workspaceBounds(serverMonitors, placements),
-        [serverMonitors, placements],
+        () => workspaceBounds(
+            serverMonitors,
+            placements.filter((p) => showInactive || !isGhost(p)),
+        ),
+        [serverMonitors, placements, showInactive],
     );
 
     const metrics = useMemo(
@@ -145,10 +155,17 @@ export function LayoutEditor({
         [bounds, canvasSize.width, canvasSize.height],
     );
 
-    const validation = useMemo(
-        () => validatePlacements(serverMonitors, placements),
-        [serverMonitors, placements],
-    );
+    // Ghosts are saved as they are: the daemon accepts them, so they are not validated.
+    const validation = useMemo(() => {
+        const activeIdx = placements.flatMap((p, i) => (isGhost(p) ? [] : [i]));
+        const v = validatePlacements(serverMonitors, activeIdx.map((i) => placements[i]));
+        const remap = (set: Set<number>) => new Set([...set].map((j) => activeIdx[j]));
+        return {
+            ...v,
+            overlappingIndices: remap(v.overlappingIndices),
+            notAdjacentToServerIndices: remap(v.notAdjacentToServerIndices),
+        };
+    }, [serverMonitors, placements]);
 
     const validationSummary = useMemo(() => {
         const overlapCount = validation.overlappingIndices.size;
@@ -316,7 +333,7 @@ export function LayoutEditor({
     const movementObstacles = useCallback((skipPlacementIdx?: number): Rect[] => [
         ...serverMonitors.map(monitorAsRect),
         ...placements
-            .filter((_, i) => i !== skipPlacementIdx)
+            .filter((p, i) => i !== skipPlacementIdx && !isGhost(p))
             .map((p) => ({
                 x: p.workspace_x,
                 y: p.workspace_y,
@@ -423,7 +440,7 @@ export function LayoutEditor({
     function onPlacementPointerDown(e: React.PointerEvent, idx: number) {
         e.preventDefault();
         e.stopPropagation();
-        if (!canvasRef.current) return;
+        if (!canvasRef.current || isGhost(placements[idx])) return;
         setSelectedPlacementIdx(idx);
         const rect = canvasRef.current.getBoundingClientRect();
         const ws = canvasToWorkspace(
@@ -563,7 +580,7 @@ export function LayoutEditor({
 
         const next = placements.slice();
         next[drag.placementIdx] = {
-            ...target,
+            ...asEdited(target),
             workspace_x: Math.round(nextRect.x),
             workspace_y: Math.round(nextRect.y),
         };
@@ -730,7 +747,7 @@ export function LayoutEditor({
         e.preventDefault();
         setSelectedPlacementIdx(idx);
         const target = placements[idx];
-        if (!target) return;
+        if (!target || isGhost(target)) return;
         const previousRect = {
             x: target.workspace_x,
             y: target.workspace_y,
@@ -748,7 +765,7 @@ export function LayoutEditor({
         );
         const next = placements.slice();
         next[idx] = {
-            ...target,
+            ...asEdited(target),
             workspace_x: Math.round(resolved.x),
             workspace_y: Math.round(resolved.y),
         };
@@ -793,7 +810,35 @@ export function LayoutEditor({
         );
     }
 
-    function renderPlacement(p: MonitorPlacement, idx: number) {
+    // Where an error keeps asking to be: the stored position, drawn as a phantom.
+    function renderIntentPhantom(p: EditorPlacement, idx: number) {
+        if (!p.intent) return null;
+        const q = p.intent;
+        const tl = workspaceToCanvas(q.workspace_x, q.workspace_y, metrics);
+        const br = workspaceToCanvas(q.workspace_x + q.width, q.workspace_y + q.height, metrics);
+        return (
+            <div
+                key={`intent-${p.client_uid}-${p.client_monitor_id}-${idx}`}
+                data-testid="intent-phantom"
+                style={{
+                    position: "absolute",
+                    left: tl.x,
+                    top: tl.y,
+                    width: br.x - tl.x,
+                    height: br.y - tl.y,
+                    borderRadius: 8,
+                    border: `2px dashed ${ALERT_COLOR.error}`,
+                    pointerEvents: "none",
+                    zIndex: 0,
+                }}
+                title={`${clientByUid[p.client_uid]?.name || p.client_uid} · monitor #${p.client_monitor_id} · requested position`}
+            />
+        );
+    }
+
+    function renderPlacement(p: EditorPlacement, idx: number) {
+        const ghost = isGhost(p);
+        if (ghost && !showInactive) return null;
         const tl = workspaceToCanvas(p.workspace_x, p.workspace_y, metrics);
         const br = workspaceToCanvas(p.workspace_x + p.width, p.workspace_y + p.height, metrics);
         const w = br.x - tl.x;
@@ -807,6 +852,16 @@ export function LayoutEditor({
         const badTitle = isOverlap
             ? `overlaps with another monitor - drag to a free area`
             : `monitor detached - drag against a server edge`;
+        const alert = alertOfState(p.state);
+        const borderColor = isBad ? ALERT_COLOR.error : alert ? ALERT_COLOR[alert] : color;
+        const stateTitle = ghost
+            ? "inactive - kept until you forget it"
+            : p.state === "adjusted"
+                ? "moved automatically"
+                : p.state === "error"
+                    ? "in error - routing keeps its last valid position"
+                    : `${p.width}×${p.height}`;
+        const name = client?.name || p.client_uid;
         return (
             <div
                 key={`p-${p.client_uid}-${p.client_monitor_id}-${idx}`}
@@ -824,10 +879,9 @@ export function LayoutEditor({
                     width: w,
                     height: h,
                     borderRadius: 8,
-                    border: isBad
-                        ? "2px solid #ef4444"
-                        : `2px solid ${color}`,
+                    border: `2px ${ghost ? "dashed" : "solid"} ${borderColor}`,
                     background: `${color}33`,
+                    opacity: ghost ? 0.4 : 1,
                     color,
                     display: "flex",
                     alignItems: "center",
@@ -835,7 +889,7 @@ export function LayoutEditor({
                     fontSize: 12,
                     fontWeight: 600,
                     userSelect: "none",
-                    cursor: isDragging ? "grabbing" : "grab",
+                    cursor: ghost ? "default" : isDragging ? "grabbing" : "grab",
                     outline: "none",
                     boxShadow: isDragging
                         ? "0 4px 12px rgba(0,0,0,0.25)"
@@ -843,11 +897,7 @@ export function LayoutEditor({
                     zIndex: isDragging ? 10 : 1,
                     touchAction: "none",
                 }}
-                title={
-                    isBad
-                        ? `${client?.name || p.client_uid} · monitor #${p.client_monitor_id} · ${badTitle}`
-                        : `${client?.name || p.client_uid} · monitor #${p.client_monitor_id} · ${p.width}×${p.height}`
-                }
+                title={`${name} · monitor #${p.client_monitor_id} · ${isBad ? badTitle : stateTitle}`}
             >
                 <div style={{textAlign: "center", pointerEvents: "none", lineHeight: 1.2}}>
                     <div style={{fontSize: 10, opacity: 0.85, fontWeight: 500}}>
@@ -878,7 +928,7 @@ export function LayoutEditor({
                 )}
                 <button
                     type="button"
-                    aria-label={`Remove ${client?.name || p.client_uid} monitor ${p.client_monitor_id}`}
+                    aria-label={`${ghost ? "Forget" : "Remove"} ${name} monitor ${p.client_monitor_id}`}
                     onPointerDown={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
@@ -887,7 +937,7 @@ export function LayoutEditor({
                         e.stopPropagation();
                         removePlacement(idx);
                     }}
-                    title="Remove from workspace"
+                    title={ghost ? "Forget this inactive monitor" : "Remove from workspace"}
                     className="transition-all duration-150 hover:scale-105 active:scale-95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
                     style={{
                         position: "absolute",
@@ -989,6 +1039,7 @@ export function LayoutEditor({
                     </div>
                 )}
                 {serverMonitors.map(renderServerMonitor)}
+                {placements.map(renderIntentPhantom)}
                 {placements.map(renderPlacement)}
                 {!validation.ok && (
                     <div

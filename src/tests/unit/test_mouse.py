@@ -44,9 +44,9 @@ from network.stream import StreamType
 
 _MOCK_PYNPUT()
 
+from model.geometry import Edge  # noqa: E402
 from input.mouse._base import (  # noqa: E402
     EdgeDetector,
-    ScreenEdge,
     ServerMouseListener,
     ServerMouseController,
     ClientMouseController,
@@ -156,7 +156,7 @@ class TestEdgeDetector:
             (0, 500),
         ]
         edge = EdgeDetector.is_at_edge(movement_history, 0, 500, screen_size, False)
-        assert edge == ScreenEdge.LEFT
+        assert edge == Edge.LEFT
 
     def test_is_at_edge_right_moving_right(self, screen_size):
         """Test detection of right edge when moving right."""
@@ -169,7 +169,7 @@ class TestEdgeDetector:
             (1919, 500),
         ]
         edge = EdgeDetector.is_at_edge(movement_history, 1919, 500, screen_size, False)
-        assert edge == ScreenEdge.RIGHT
+        assert edge == Edge.RIGHT
 
     def test_is_at_edge_top_moving_top(self, screen_size):
         """Test detection of top edge when moving up."""
@@ -182,7 +182,7 @@ class TestEdgeDetector:
             (500, 0),
         ]
         edge = EdgeDetector.is_at_edge(movement_history, 500, 0, screen_size, False)
-        assert edge == ScreenEdge.TOP
+        assert edge == Edge.TOP
 
     def test_is_at_edge_bottom_moving_bottom(self, screen_size):
         """Test detection of bottom edge when moving down."""
@@ -195,7 +195,7 @@ class TestEdgeDetector:
             (500, 1079),
         ]
         edge = EdgeDetector.is_at_edge(movement_history, 500, 1079, screen_size, False)
-        assert edge == ScreenEdge.BOTTOM
+        assert edge == Edge.BOTTOM
 
     def test_is_at_edge_at_left_but_moving_right(self, screen_size):
         """Test no detection when at left edge but moving right."""
@@ -260,7 +260,7 @@ class TestEdgeDetector:
             (0, 500),
         ]
         callback_mock = MagicMock()
-        callbacks = {ScreenEdge.LEFT: callback_mock}
+        callbacks = {Edge.LEFT: callback_mock}
 
         edge_detector.detect_edge(
             movement_history, 0, 500, screen_size, False, callbacks
@@ -279,7 +279,7 @@ class TestEdgeDetector:
             (100, 500),
         ]
         callback_mock = MagicMock()
-        callbacks = {ScreenEdge.LEFT: callback_mock}
+        callbacks = {Edge.LEFT: callback_mock}
 
         edge_detector.detect_edge(
             movement_history, 100, 500, screen_size, False, callbacks
@@ -567,19 +567,19 @@ class TestServerMouseListener:
                     position=(1913 / 1920, 500 / 1080),
                 )
                 await listener._on_active_screen_changed(event)
-                assert listener._recross_locked_edge == ScreenEdge.RIGHT
+                assert listener._recross_locked_edge == Edge.RIGHT
 
                 # Still near the edge -> a RIGHT crossing is suppressed, while a
                 # crossing through a different edge is not (and leaves the lock).
                 listener._release_recross_lock(1913, 500)
-                assert listener._recross_lock_blocks(ScreenEdge.RIGHT)
-                assert not listener._recross_lock_blocks(ScreenEdge.LEFT)
-                assert listener._recross_locked_edge == ScreenEdge.RIGHT
+                assert listener._recross_lock_blocks(Edge.RIGHT)
+                assert not listener._recross_lock_blocks(Edge.LEFT)
+                assert listener._recross_locked_edge == Edge.RIGHT
 
                 # Cursor moves inward past the margin -> lock clears, RIGHT
                 # crossings are allowed again.
                 listener._release_recross_lock(1900, 500)
-                assert not listener._recross_lock_blocks(ScreenEdge.RIGHT)
+                assert not listener._recross_lock_blocks(Edge.RIGHT)
                 assert listener._recross_locked_edge is None
 
     async def _returned_through_the_top_edge(
@@ -600,7 +600,7 @@ class TestServerMouseListener:
                 active_screen=None, source="server", position=(0.5, 6 / 1080)
             )
         )
-        assert listener._recross_locked_edge == ScreenEdge.TOP
+        assert listener._recross_locked_edge == Edge.TOP
         return listener
 
     @pytest.mark.anyio
@@ -623,7 +623,7 @@ class TestServerMouseListener:
             listener.on_move(960, 540)
 
         assert listener._recross_locked_edge is None
-        assert not listener._recross_lock_blocks(ScreenEdge.TOP)
+        assert not listener._recross_lock_blocks(Edge.TOP)
 
     @pytest.mark.anyio
     async def test_the_recross_gate_logs_arm_and_release(
@@ -644,7 +644,7 @@ class TestServerMouseListener:
 
         lines = [str(c) for c in listener._logger.debug.call_args_list]
         assert any("[RECROSS_GATE] RELEASED" in line for line in lines), lines
-        assert any("locked=ScreenEdge.TOP" in line for line in lines), lines
+        assert any("locked=top" in line for line in lines), lines
 
     @pytest.mark.anyio
     async def test_a_move_still_at_the_edge_keeps_the_recross_lock(
@@ -661,8 +661,8 @@ class TestServerMouseListener:
         with _ScreenGeometry(1920, 1080):
             listener.on_move(960, 3)
 
-        assert listener._recross_locked_edge == ScreenEdge.TOP
-        assert listener._recross_lock_blocks(ScreenEdge.TOP)
+        assert listener._recross_locked_edge == Edge.TOP
+        assert listener._recross_lock_blocks(Edge.TOP)
 
     @pytest.mark.anyio
     async def test_the_return_landing_updates_the_cursor_anchor(
@@ -972,7 +972,7 @@ class TestClientMouseController:
             )
             await controller._on_client_active(event)
 
-            assert controller._return_locked_edge == ScreenEdge.LEFT
+            assert controller._return_locked_edge == Edge.LEFT
             assert controller._outward_push == 0
 
             await controller.stop()
@@ -995,7 +995,7 @@ class TestClientMouseController:
             )
             controller._is_active = True
             controller._movement_history.append((100, 200))
-            controller._return_locked_edge = ScreenEdge.LEFT
+            controller._return_locked_edge = Edge.LEFT
             controller._outward_push = 5
 
             event = ClientActiveEvent(client_uid="server")
@@ -1027,7 +1027,7 @@ class TestClientMouseController:
         which is exactly what this asserts, by making that answer absurd.
         """
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = ScreenEdge.LEFT
+        c._return_locked_edge = Edge.LEFT
 
         for reported in ((0, 0), (-40, 0), (9999, 9999), None):
             c._outward_push = 0
@@ -1044,7 +1044,7 @@ class TestClientMouseController:
     ):
         """Perpendicular and outward, or it does not count."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = ScreenEdge.LEFT
+        c._return_locked_edge = Edge.LEFT
 
         # Pure motion along the edge asks for nothing either way.
         c._accumulate_outward_push(0, 999)
@@ -1060,7 +1060,7 @@ class TestClientMouseController:
     ):
         """Changing your mind resets it - there is no decay to wait out."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = ScreenEdge.RIGHT  # outward is +X
+        c._return_locked_edge = Edge.RIGHT  # outward is +X
 
         c._accumulate_outward_push(8, 0)
         assert c._outward_push == 8
@@ -1072,7 +1072,7 @@ class TestClientMouseController:
     ):
         """A gesture detector, not an odometer."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = ScreenEdge.TOP  # outward is -Y
+        c._return_locked_edge = Edge.TOP  # outward is -Y
 
         c._accumulate_outward_push(0, -999999)
         assert c._outward_push == ClientMouseController.RETURN_PUSH_MARGIN
@@ -1160,17 +1160,17 @@ class TestClientMouseController:
         """Explicit server-supplied edge wins over landing inference."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
         # Coords would infer LEFT, but the server said BOTTOM -> trust it.
-        assert c._resolve_entry_edge("bottom", 0.0, 0.5) == ScreenEdge.BOTTOM
+        assert c._resolve_entry_edge("bottom", 0.0, 0.5) == Edge.BOTTOM
 
     def test_resolve_entry_edge_infers_from_landing(
         self, event_bus, mock_stream_handler, mock_mouse_controller
     ):
         """Old servers: infer the edge from the pinned landing axis."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        assert c._resolve_entry_edge(None, 0.0, 0.5) == ScreenEdge.LEFT
-        assert c._resolve_entry_edge(None, 1.0, 0.5) == ScreenEdge.RIGHT
-        assert c._resolve_entry_edge(None, 0.5, 0.0) == ScreenEdge.TOP
-        assert c._resolve_entry_edge(None, 0.5, 1.0) == ScreenEdge.BOTTOM
+        assert c._resolve_entry_edge(None, 0.0, 0.5) == Edge.LEFT
+        assert c._resolve_entry_edge(None, 1.0, 0.5) == Edge.RIGHT
+        assert c._resolve_entry_edge(None, 0.5, 0.0) == Edge.TOP
+        assert c._resolve_entry_edge(None, 0.5, 1.0) == Edge.BOTTOM
         # No explicit landing (hotkey path) -> nothing to lock.
         assert c._resolve_entry_edge(None, -1, -1) is None
 
@@ -1195,7 +1195,7 @@ class TestClientMouseController:
         c._active_target_bbox = (0, 0, 1920, 1080)
         c._edge_bindings = [self._RETURN_BINDING]
         c._server_bbox = (0, 0, 1920, 1080)
-        c._return_locked_edge = ScreenEdge.LEFT
+        c._return_locked_edge = Edge.LEFT
         c._outward_push = 0
 
     @pytest.mark.anyio
@@ -1417,8 +1417,8 @@ class TestClientMouseController:
         c._outward_push = 99
         c._resolve_intra_client_warp = lambda *a, **k: (1, 300, 400, "left")
         c._monitor_layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080)])
-        assert c._try_intra_client_warp_sync(ScreenEdge.RIGHT, 1919, 400, None)
-        assert c._return_locked_edge == ScreenEdge.LEFT
+        assert c._try_intra_client_warp_sync(Edge.RIGHT, 1919, 400, None)
+        assert c._return_locked_edge == Edge.LEFT
         assert c._outward_push == 0
 
     def test_intra_warp_keeps_the_lock_on_an_unmapped_edge(
@@ -1432,13 +1432,13 @@ class TestClientMouseController:
         "walk to the unbound edge and back" workaround was riding on.
         """
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = ScreenEdge.TOP
+        c._return_locked_edge = Edge.TOP
         c._resolve_intra_client_warp = lambda *a, **k: (1, 300, 400, "diagonal")
         c._monitor_layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080)])
 
-        assert c._try_intra_client_warp_sync(ScreenEdge.RIGHT, 1919, 400, None)
+        assert c._try_intra_client_warp_sync(Edge.RIGHT, 1919, 400, None)
 
-        assert c._return_locked_edge == ScreenEdge.TOP
+        assert c._return_locked_edge == Edge.TOP
         assert c._outward_push == 0
 
     @pytest.mark.anyio
@@ -1468,7 +1468,7 @@ class TestClientMouseController:
                 await c._check_edge()
 
             clamp.assert_not_called()
-            assert c._pushing_out_at_edge(ScreenEdge.LEFT) is True
+            assert c._pushing_out_at_edge(Edge.LEFT) is True
 
     @pytest.mark.anyio
     async def test_clamp_still_runs_when_not_pushing_out(
@@ -1479,7 +1479,7 @@ class TestClientMouseController:
             c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
             self._activate_left_entry(c)
             c._edge_bindings = []
-            c._return_locked_edge = ScreenEdge.LEFT
+            c._return_locked_edge = Edge.LEFT
             c._outward_push = 0  # nothing pushed at the locked edge
 
             c._controller.position = (1919, 500)
@@ -1496,12 +1496,12 @@ class TestClientMouseController:
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
         with patch.object(c, "_logger") as log:
             c._return_locked_edge = None
-            c._log_return_gate(ScreenEdge.LEFT, 0, 500, True)
+            c._log_return_gate(Edge.LEFT, 0, 500, True)
             log.debug.assert_not_called()
 
-            c._return_locked_edge = ScreenEdge.LEFT
+            c._return_locked_edge = Edge.LEFT
             for _ in range(50):
-                c._log_return_gate(ScreenEdge.LEFT, 0, 500, True)
+                c._log_return_gate(Edge.LEFT, 0, 500, True)
             assert log.debug.call_count == 1
             assert "[RETURN_GATE]" in str(log.debug.call_args)
 
@@ -3107,7 +3107,7 @@ class TestDirectionalHotkeyAnchor:
 
         with patch("input.mouse.backend.MouseController") as controller_cls:
             await listener._on_hotkey_directional(
-                ScreenSwitchDirectionalRequestEvent(edge=ScreenEdge.RIGHT)
+                ScreenSwitchDirectionalRequestEvent(edge=Edge.RIGHT)
             )
 
         controller_cls.assert_not_called()
@@ -3122,7 +3122,7 @@ class TestDirectionalHotkeyAnchor:
         listener._note_server_cursor(1919, 540)
 
         await listener._on_hotkey_directional(
-            ScreenSwitchDirectionalRequestEvent(edge=ScreenEdge.RIGHT)
+            ScreenSwitchDirectionalRequestEvent(edge=Edge.RIGHT)
         )
 
         sent = [c.args[0] for c in mock_stream_handler.send.call_args_list]
@@ -3138,7 +3138,7 @@ class TestDirectionalHotkeyAnchor:
         listener = self._listener(event_bus, mock_stream_handler, mock_mouse_listener)
 
         assert listener._last_server_cursor_pos == (960.0, 540.0)
-        assert listener.resolve_neighbour(ScreenEdge.RIGHT, 960.0, 540.0) == "c1"
+        assert listener.resolve_neighbour(Edge.RIGHT, 960.0, 540.0) == "c1"
 
 
 class TestClientWithoutCursorFeedback:

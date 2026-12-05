@@ -24,6 +24,7 @@ from event import (
 )
 from model.client import ClientObj
 from model.monitor import MonitorInfo
+from model.placement import Placement
 
 from tests.integration.harness import build_bridge
 
@@ -43,15 +44,7 @@ def _client_with_two_monitors(uid="client1"):
     ]
     # Monitor 1 placed to the RIGHT of the server monitor (abuts its right
     # edge at workspace_x=1920); monitor 0 unplaced.
-    placements = [
-        {
-            "client_monitor_id": 1,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
-    ]
+    placements = [Placement(1, 1920, 0, 1920, 1080)]
     return ClientObj(
         uid=uid,
         hostname="clienthost",
@@ -83,7 +76,7 @@ async def _send_monitors_update(h, monitors, uid=None):
 
 @pytest.mark.anyio
 async def test_client_reports_monitor_change_triggers_server_reconcile():
-    """Removing a placed monitor orphans its placement server-side."""
+    """Removing a placed monitor holds its placement out of routing, kept."""
     h = await build_bridge(server_bboxes=_SERVER_BBOXES, client_bboxes=_CLIENT_TWO)
     try:
         client_obj = _client_with_two_monitors(h.client_uid)
@@ -97,8 +90,11 @@ async def test_client_reports_monitor_change_triggers_server_reconcile():
         with h.server_geometry(_SERVER_BBOXES):
             await _send_monitors_update(h, _monitor0_only_dicts())
 
-        # The placement pointing at the now-gone monitor 1 was dropped.
-        assert client_obj.placements == []
+        # The placement of the now-gone monitor 1 is kept, out of routing.
+        assert client_obj.placements == [Placement(1, 1920, 0, 1920, 1080)]
+        res = h.reconciler._layout_resolution
+        assert res.effective[h.client_uid] == []
+        assert res.inactive[h.client_uid] == {1}
         assert [m.monitor_id for m in client_obj.monitors] == [0]
         # Both bus events fired on the server.
         seen = {et for et, _ in events}
@@ -185,7 +181,7 @@ async def test_reconcile_repushes_topology_when_bindings_survive():
             if et == BusEventType.ACTIVE_SCREEN_CHANGED and d.active_screen is None
         ]
         # The placement survived.
-        assert any(p["client_monitor_id"] == 1 for p in client_obj.placements)
+        assert any(p.client_monitor_id == 1 for p in client_obj.placements)
         # Client received the refreshed topology over the command stream.
         assert h.client.mouse._edge_bindings, "topology should have been re-pushed"
         assert h.client.mouse._server_bbox == (0, 0, 1920, 1080)
@@ -348,15 +344,7 @@ def _single_monitor_client(uid, hostname):
                 monitor_id=0, min_x=0, min_y=0, max_x=1920, max_y=1080, is_primary=True
             )
         ],
-        placements=[
-            {
-                "client_monitor_id": 0,
-                "workspace_x": -1920,
-                "workspace_y": 0,
-                "width": 1920,
-                "height": 1080,
-            }
-        ],
+        placements=[Placement(0, -1920, 0, 1920, 1080)],
     )
 
 
@@ -385,12 +373,15 @@ async def test_multi_client_reconcile_isolates_other_client():
         with h.server_geometry(_SERVER_BBOXES):
             await _send_monitors_update(h, _monitor0_only_dicts(), uid="client_a")
 
-        # A reconciled: placement dropped, monitor list trimmed.
-        assert client_a.placements == []
+        # A reconciled: placement kept out of routing, monitor list trimmed.
+        assert client_a.placements == [Placement(1, 1920, 0, 1920, 1080)]
+        res = h.reconciler._layout_resolution
+        assert res.effective["client_a"] == []
+        assert res.inactive["client_a"] == {1}
         assert [m.monitor_id for m in client_a.monitors] == [0]
         # B untouched: same placement, same monitors.
         assert len(client_b.placements) == 1
-        assert client_b.placements[0]["client_monitor_id"] == 0
+        assert client_b.placements[0].client_monitor_id == 0
         assert [m.monitor_id for m in client_b.monitors] == [0]
 
         seen = {et for et, _ in events}

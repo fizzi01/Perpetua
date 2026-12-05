@@ -24,6 +24,7 @@ from typing import Optional
 
 from model.connection import ClientConnection
 from model.monitor import MonitorInfo
+from model.placement import Placement
 
 # The client name is a label shown to the user, not a DNS name. The cap only
 # guards against a peer sending huge strings; it matches the old hostname limit.
@@ -78,7 +79,7 @@ class ClientObj:
         conn_socket: Optional[ClientConnection] = None,
         additional_params: Optional[dict] = None,
         monitors: Optional[list[dict | MonitorInfo]] = None,
-        placements: Optional[list[dict]] = None,
+        placements: Optional[list[dict | Placement]] = None,
     ):
         # Accept raw dicts so legacy config files and the network
         # ingress path round-trip without forcing call sites to convert.
@@ -97,6 +98,17 @@ class ClientObj:
                         out.append(MonitorInfo.from_dict(m))
                     except (KeyError, TypeError, ValueError):
                         continue
+            return out
+
+        def _coerce_placements(
+            raw: Optional[list[dict | Placement]],
+        ) -> list[Placement]:
+            out: list[Placement] = []
+            for p in raw or ():
+                try:
+                    out.append(Placement.coerce(p))
+                except ValueError:
+                    continue
             return out
 
         self.uid = uid
@@ -132,12 +144,10 @@ class ClientObj:
         # Empty = legacy client that didn't advertise its layout;
         # fallback is ``screen_resolution``.
         self.monitors: list[MonitorInfo] = _coerce_monitors(monitors)
-        # Per-monitor placements in the SERVER's virtual workspace, each
-        # dict of shape
-        # ``{client_monitor_id, workspace_x, workspace_y, width, height}``.
+        # Per-monitor placements in the SERVER's virtual workspace.
         # Runtime adjacency is derived on demand via
         # :meth:`get_edge_bindings` so the source of truth stays simple.
-        self.placements: list[dict] = list(placements) if placements else []
+        self.placements: list[Placement] = _coerce_placements(placements)
         self.ssl = ssl
         self.conn_socket = conn_socket
         self.is_connected = is_connected
@@ -226,13 +236,20 @@ class ClientObj:
         """Readable name for logs: the client name, else the active IP. Not an identity."""
         return self.host_name if self.host_name is not None else self.ip_address
 
-    def get_effective_placements(self, server_monitors) -> list[dict]:
+    @property
+    def monitor_ids(self) -> Optional[frozenset[int]]:
+        """Ids of the monitors the client reported, or None if it never reported them."""
+        if not self.monitors:
+            return None
+        return frozenset(m.monitor_id for m in self.monitors)
+
+    def get_effective_placements(self, server_monitors) -> list[Placement]:
         """Placements driving cross-screen routing; legacy fallback when empty."""
         if self.placements:
             return list(self.placements)
         return self._synthesize_legacy_placement(server_monitors)
 
-    def _synthesize_legacy_placement(self, server_monitors) -> list[dict]:
+    def _synthesize_legacy_placement(self, server_monitors) -> list[Placement]:
         """Single placement synthesised from ``screen_position`` for legacy clients."""
         if not server_monitors:
             return []
@@ -266,21 +283,19 @@ class ClientObj:
             wx, wy = primary.min_x, primary.max_y
         else:
             return []
-        return [
-            {
-                "client_monitor_id": cm_id,
-                "workspace_x": wx,
-                "workspace_y": wy,
-                "width": cw,
-                "height": ch,
-            }
-        ]
+        return [Placement(cm_id, wx, wy, cw, ch)]
 
-    def get_edge_bindings(self, server_monitors) -> list:
-        """Per-placement EdgeBinding list driving cross-screen routing."""
+    def get_edge_bindings(
+        self, server_monitors, placements: Optional[list[Placement]] = None
+    ) -> list:
+        """Per-placement EdgeBinding list driving cross-screen routing.
+
+        ``placements`` is the layout in force; None falls back to the intent.
+        """
         # Local import to keep ``utils.screen`` out of the model layer's
         # import graph.
-        placements = self.get_effective_placements(server_monitors)
+        if placements is None:
+            placements = self.get_effective_placements(server_monitors)
         if not placements:
             return []
         from utils.screen import compute_edge_bindings
@@ -290,13 +305,16 @@ class ClientObj:
             out.extend(compute_edge_bindings(p, server_monitors))
         return out
 
-    def get_intra_client_bindings(self, server_monitors) -> list[dict]:
+    def get_intra_client_bindings(
+        self, server_monitors, placements: Optional[list[Placement]] = None
+    ) -> list[dict]:
         """Intra-client warp bindings between abutting placements.
 
         The client uses these to override OS-level monitor adjacency;
         transitions without a binding get clamped to the source edge.
         """
-        placements = self.get_effective_placements(server_monitors)
+        if placements is None:
+            placements = self.get_effective_placements(server_monitors)
         if not placements or len(placements) < 2:
             return []
         from utils.screen import compute_intra_client_bindings
@@ -349,7 +367,7 @@ class ClientObj:
             # MonitorInfo is a frozen dataclass; JSON/msgpack can't
             # serialise it directly. ``__init__`` re-parses on load.
             "monitors": [m.to_dict() for m in self.monitors],
-            "placements": list(self.placements),
+            "placements": [p.to_dict() for p in self.placements],
         }
 
     def __repr__(self):

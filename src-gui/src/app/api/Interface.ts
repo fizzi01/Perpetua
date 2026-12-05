@@ -103,6 +103,8 @@ export enum EventType {
     ScreenTransitionStarted,
     ScreenTransitionCompleted,
     MonitorTopologyChanged,
+    // Issues of the layout in force changed (payload: the STATUS layout fields)
+    LayoutStatusChanged,
 
     // Transfer events
     FileTransferStarted,
@@ -174,6 +176,8 @@ export enum CommandType {
     DenyClient,
     ListPendingApprovals,
     SetClientLayout,
+    SetLayout,
+    AckLayoutUpdate,
 
     // SSL/Certificate management
     EnableSsl,
@@ -280,21 +284,6 @@ export interface MonitorInfo {
 
 export type Edge = "left" | "right" | "top" | "bottom";
 
-export interface LayoutSlot {
-    monitor_id: number;
-    edge: Edge;
-    // Half-open [start, end) along the edge's secondary axis (Y for LEFT/RIGHT, X for TOP/BOTTOM).
-    segment_start: number;
-    segment_end: number;
-}
-
-export interface LayoutBinding {
-    slot: LayoutSlot;
-    client_uid: string;
-    // null = client picks.
-    client_monitor_id: number | null;
-}
-
 // Workspace model: places one client monitor in the server's virtual workspace; server monitors anchor it.
 export interface MonitorPlacement {
     client_uid: string;
@@ -303,6 +292,36 @@ export interface MonitorPlacement {
     workspace_y: number;
     width: number;
     height: number;
+}
+
+// Mirrors utils.screen._layout_check (LayoutAlert, IssueKind, IssueState, LayoutResolution.status()).
+export type AlertLevel = 'error' | 'update';
+export type IssueState = 'adjusted' | 'error' | 'inactive';
+
+export interface LayoutIssue {
+    client_uid: string;
+    client_monitor_id: number;
+    kind: 'overlap_server' | 'overlap_client' | 'overlap_self' | 'detached' | 'unknown_monitor';
+    state: IssueState;
+    other: {server_monitor_id?: number; client_uid?: string; client_monitor_id?: number} | null;
+    delta: [number, number] | null;
+    /** describe_issue(): shown as is. */
+    message: string;
+}
+
+/** A stored placement without its client uid, as the daemon sends it per client. */
+export type ClientPlacement = Omit<MonitorPlacement, 'client_uid'>;
+
+export interface LayoutStatus {
+    layout_issues: LayoutIssue[];
+    layout_alert: AlertLevel | null;
+    /** LayoutResolution.summary(): shown as is. */
+    layout_summary: string | null;
+    layout_resolution_id: string;
+    /** Where each placement routes now, per client uid. */
+    layout_in_force: Record<string, ClientPlacement[]>;
+    /** Monitor ids held out of routing (ghosts), per client uid. */
+    layout_inactive: Record<string, number[]>;
 }
 
 export interface WorkspaceLayout {
@@ -331,7 +350,7 @@ export interface ClientEditObj {
     screen_position?: string;
 }
 
-export interface ServerStatus {
+export interface ServerStatus extends Partial<LayoutStatus> {
     start_time?: string;
     running: boolean;
     uid: string;

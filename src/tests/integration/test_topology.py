@@ -32,8 +32,9 @@ from event import (
     ClientLayoutUpdatedEvent,
     ClientTopologyCommandEvent,
 )
-from input.utils import ScreenEdge
+from model.geometry import Edge
 from model.monitor import MonitorInfo
+from model.placement import Placement
 from network.stream import StreamType
 from utils.screen import compute_edge_bindings
 
@@ -147,20 +148,8 @@ async def test_two_clients_on_opposite_edges_route_independently():
     h = await build_bridge()
     try:
         server = _server_monitors([_1080P])
-        left = {
-            "client_monitor_id": 0,
-            "workspace_x": -1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
-        right = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
+        left = Placement(0, -1920, 0, 1920, 1080)
+        right = Placement(0, 1920, 0, 1920, 1080)
         await _connect(h, "client_left", _bindings_for(left, server))
         await _connect(h, "client_right", _bindings_for(right, server))
 
@@ -188,20 +177,8 @@ async def test_right_edge_split_into_two_bands():
     h = await build_bridge()
     try:
         server = _server_monitors([_1080P])
-        top = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 540,
-        }
-        bot = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 540,
-            "width": 1920,
-            "height": 540,
-        }
+        top = Placement(0, 1920, 0, 1920, 540)
+        bot = Placement(0, 1920, 540, 1920, 540)
         top_b = _bindings_for(top, server)
         bot_b = _bindings_for(bot, server)
         assert top_b[0]["server_axis_end"] == pytest.approx(0.5)
@@ -228,13 +205,7 @@ async def test_band_gap_edge_does_not_cross():
     try:
         server = _server_monitors([_1080P])
         # Only the top third of the RIGHT edge is bound.
-        top = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 360,
-        }
+        top = Placement(0, 1920, 0, 1920, 360)
         await _connect(h, "client_top", _bindings_for(top, server))
 
         # Cross well below the bound band (axis 0.83, band is [0, 0.33)).
@@ -262,13 +233,7 @@ async def test_secondary_server_monitor_outer_edge():
     h = await build_bridge(server_bboxes=tuple(server_bboxes))
     try:
         server = _server_monitors(server_bboxes)
-        placement = {
-            "client_monitor_id": 0,
-            "workspace_x": 3840,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
+        placement = Placement(0, 3840, 0, 1920, 1080)
         bindings = _bindings_for(placement, server)
         assert bindings and bindings[0]["server_monitor_id"] == 1
         await _connect(h, "client_far", bindings)
@@ -298,13 +263,7 @@ async def test_corner_placement_spans_two_server_edges():
     h = await build_bridge(server_bboxes=tuple(server_bboxes))
     try:
         server = _server_monitors(server_bboxes)
-        placement = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
+        placement = Placement(0, 1920, 0, 1920, 1080)
         bindings = _bindings_for(placement, server)
         server_edges = sorted(b["server_edge"] for b in bindings)
         assert server_edges == ["right", "top"], server_edges
@@ -336,13 +295,7 @@ async def test_top_edge_crossing_activates_and_lands_client():
     h = await build_bridge()
     try:
         server = _server_monitors([_1080P])
-        placement = {
-            "client_monitor_id": 0,
-            "workspace_x": 0,
-            "workspace_y": -1080,
-            "width": 1920,
-            "height": 1080,
-        }
+        placement = Placement(0, 0, -1080, 1920, 1080)
         bindings = _bindings_for(placement, server)
         assert bindings[0]["server_edge"] == "top"
         await _connect(h, h.client_uid, bindings)
@@ -457,13 +410,7 @@ async def test_return_to_server_from_placed_secondary_client_monitor():
     h = await build_bridge(client_bboxes=client_bboxes)
     try:
         server = _server_monitors([_1080P])
-        placement = {
-            "client_monitor_id": 1,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
+        placement = Placement(1, 1920, 0, 1920, 1080)
         bindings = _bindings_for(placement, server)
         assert bindings[0]["client_monitor_id"] == 1
         await _connect(h, h.client_uid, bindings)
@@ -483,7 +430,7 @@ async def test_return_to_server_from_placed_secondary_client_monitor():
         # The crossing entered monitor 1 through its LEFT edge, so return is
         # locked against that edge until the user pushes back out through it
         # (inward is +X, so an outward push is -X).
-        assert ctrl._return_locked_edge == ScreenEdge.LEFT
+        assert ctrl._return_locked_edge == Edge.LEFT
         ctrl._accumulate_outward_push(-ctrl.RETURN_PUSH_MARGIN, 0)
 
         # Push toward monitor 1's LEFT edge (bound back to the server RIGHT).
@@ -519,20 +466,8 @@ async def test_multi_client_coexistence_crossing_and_topology_sync():
     h = await build_bridge(client_uid="client_right")
     try:
         server = _server_monitors([_1080P])
-        left = {
-            "client_monitor_id": 0,
-            "workspace_x": -1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
-        right = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
+        left = Placement(0, -1920, 0, 1920, 1080)
+        right = Placement(0, 1920, 0, 1920, 1080)
         right_bindings = _bindings_for(right, server)
         await _connect(h, "client_left", _bindings_for(left, server))
         await _connect(h, "client_right", right_bindings)
@@ -554,13 +489,7 @@ async def test_multi_client_coexistence_crossing_and_topology_sync():
         # Admin re-places client_right so only the top half of the server's
         # RIGHT edge maps to it. Server hot-reloads its cache and, because
         # the client is active, re-pushes the fresh topology over the bridge.
-        new_right = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 540,
-        }
+        new_right = Placement(0, 1920, 0, 1920, 540)
         new_bindings = _bindings_for(new_right, server)
         assert new_bindings[0]["server_axis_end"] == pytest.approx(0.5)
         await h.server_bus.dispatch(
@@ -606,20 +535,8 @@ _CLIENT_TWO_OS = ((0, 0, 1920, 1080), (1920, 0, 3840, 1080))
 
 def _two_edge_client_bindings(server):
     """Bindings for a client whose m0 -> server LEFT, m1 -> server RIGHT."""
-    m0_left = {
-        "client_monitor_id": 0,
-        "workspace_x": -1920,
-        "workspace_y": 0,
-        "width": 1920,
-        "height": 1080,
-    }
-    m1_right = {
-        "client_monitor_id": 1,
-        "workspace_x": 1920,
-        "workspace_y": 0,
-        "width": 1920,
-        "height": 1080,
-    }
+    m0_left = Placement(0, -1920, 0, 1920, 1080)
+    m1_right = Placement(1, 1920, 0, 1920, 1080)
     return _bindings_for(m0_left, server) + _bindings_for(m1_right, server)
 
 
@@ -674,13 +591,7 @@ async def test_two_edge_client_plus_second_client():
         await _connect(h, h.client_uid, _two_edge_client_bindings(server))
 
         # Second client sits directly ABOVE the server monitor.
-        above = {
-            "client_monitor_id": 0,
-            "workspace_x": 0,
-            "workspace_y": -1080,
-            "width": 1920,
-            "height": 1080,
-        }
+        above = Placement(0, 0, -1080, 1920, 1080)
         await _connect(h, "client_above", _bindings_for(above, server))
 
         listener = h.server.listener
@@ -826,13 +737,7 @@ async def test_asymmetric_axis_band_landing():
         server = _server_monitors([_1080P])
         # Placed off the server RIGHT edge, vertically centred (covers server
         # y in [270, 810] -> server axis [0.25, 0.75]).
-        placement = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 270,
-            "width": 1920,
-            "height": 540,
-        }
+        placement = Placement(0, 1920, 270, 1920, 540)
         bindings = _bindings_for(placement, server)
         assert bindings[0]["server_axis_start"] == pytest.approx(0.25)
         assert bindings[0]["server_axis_end"] == pytest.approx(0.75)
@@ -859,13 +764,7 @@ async def test_overlapping_bindings_first_match_wins():
     h = await build_bridge()
     try:
         server = _server_monitors([_1080P])
-        full_right = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        }
+        full_right = Placement(0, 1920, 0, 1920, 1080)
         # Both clients claim the entire RIGHT edge (ambiguous layout).
         await _connect(h, "client_first", _bindings_for(full_right, server))
         await _connect(h, "client_second", _bindings_for(full_right, server))

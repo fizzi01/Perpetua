@@ -23,7 +23,7 @@ from event import (
     MouseEvent,
     ClientConnectedEvent,
 )
-from input.utils import ScreenEdge
+from model.geometry import Edge
 from network.stream import StreamType
 
 from tests.integration.harness import build_bridge
@@ -154,7 +154,7 @@ async def test_client_return_to_server():
         # Server-coordinated entry edge: the crossing came in through the
         # client's LEFT edge, so return-to-server through it is locked until
         # the cursor travels inward.
-        assert ctrl._return_locked_edge == ScreenEdge.LEFT
+        assert ctrl._return_locked_edge == Edge.LEFT
         # A push straight back to the LEFT edge while still locked must NOT
         # hand control back (this is the false cross-back the fix prevents).
         for x in range(10, 0, -2):

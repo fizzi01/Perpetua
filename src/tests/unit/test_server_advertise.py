@@ -25,7 +25,9 @@ two cannot disagree because one is derived from the other.
 
 import pytest
 
+from model.monitor import MonitorInfo
 from service.server import Server, ServerStartError
+from utils.screen import Screen
 from utils.net._base import LocalInterface
 
 
@@ -266,6 +268,20 @@ class TestStartWiring:
         assert kwargs["interface_addresses"] == ["192.168.1.20", "10.0.0.1"]
         assert kwargs["extra_props"]["addresses"] == "192.168.1.20,10.0.0.1"
 
+    @pytest.mark.anyio
+    async def test_the_layout_in_force_is_resolved_at_start(
+        self, app_config, server_config, monkeypatch
+    ):
+        monitors = [MonitorInfo(0, 0, 0, 1920, 1080, is_primary=True)]
+        monkeypatch.setattr(Screen, "get_monitors", classmethod(lambda cls: monitors))
+        captured = _stub_start(monkeypatch, handler_starts=True)
+        server = _make_server(app_config, server_config)
+
+        assert await server.start() is True
+        await server.stop(True)
+
+        assert captured["layout"][0][0][1:] == ("start", monitors)
+
 
 class TestRefreshAdvertisement:
     @pytest.mark.anyio
@@ -396,8 +412,9 @@ def _stub_start(monkeypatch, handler_starts: bool = False, bind_result=None) -> 
     )
     monkeypatch.setattr(Server, "_initialize_streams", _async_returning(None))
     monkeypatch.setattr(Server, "_initialize_components", _async_returning(None))
+    captured["layout"] = []
     monkeypatch.setattr(
-        Server, "_reconcile_layouts_with_monitors", _async_returning([])
+        Server, "_resolve_and_publish_layout", _async_recording(captured["layout"])
     )
 
     async def _pairing(self):

@@ -32,7 +32,7 @@ from input._platform import (
     is_wayland,
     remote_desktop_available,
 )
-from input.utils import ScreenEdge
+from model.geometry import Edge
 from . import _base
 
 from event import (
@@ -50,16 +50,6 @@ class ServerMouseListener(_base.ServerMouseListener):
 
     MOVEMENT_HISTORY_N_THRESHOLD = 4
     MOVEMENT_HISTORY_LEN = 5
-
-    # Barrier edge names as reported by the InputCapture portal, mapped to
-    # the shared ``ScreenEdge`` enum so the Wayland path can reuse the
-    # base spatial resolver.
-    _STRING_TO_SCREEN_EDGE: dict[str, ScreenEdge] = {
-        "left": ScreenEdge.LEFT,
-        "right": ScreenEdge.RIGHT,
-        "top": ScreenEdge.TOP,
-        "bottom": ScreenEdge.BOTTOM,
-    }
 
     def __init__(self, *args, **kwargs):
         self._barrier_mode = is_wayland() and input_capture_available()
@@ -92,8 +82,8 @@ class ServerMouseListener(_base.ServerMouseListener):
 
         for bindings in self._edge_bindings_by_client.values():
             for binding in bindings:
-                edge = str(binding.get("server_edge") or "")
-                if edge not in self._STRING_TO_SCREEN_EDGE:
+                edge = Edge.parse(binding.get("server_edge"))
+                if edge is None:
                     continue
                 if binding.get("server_monitor_id") not in by_id:
                     continue
@@ -101,7 +91,7 @@ class ServerMouseListener(_base.ServerMouseListener):
                 end = max(0.0, min(1.0, float(binding.get("server_axis_end", 1.0))))
                 if end <= start:
                     continue
-                edges.add(edge)
+                edges.add(edge.value)
 
         return edges
 
@@ -358,7 +348,8 @@ class ServerMouseListener(_base.ServerMouseListener):
         if self._active_client_barrier is not None:
             return
 
-        screen_edge = self._STRING_TO_SCREEN_EDGE.get(edge)
+        # Barrier edge names from the InputCapture portal are Edge values.
+        screen_edge = Edge.parse(edge)
         if screen_edge is None:
             return
 

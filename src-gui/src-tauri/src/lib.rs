@@ -42,6 +42,7 @@ use std::{panic, sync::Mutex, time::Duration};
 pub mod commands;
 pub mod handler;
 pub mod process;
+pub mod tray_badge;
 
 pub use process::{DaemonConfig, DaemonProcess};
 
@@ -303,6 +304,8 @@ where
         .build()?;
     // A disabled header reports the last confirmed service state.
     let role_info = MenuItem::with_id(app, "role_info", "Loading status…", false, None::<&str>)?;
+    // Inserted at the top while the layout has an alert (tray_badge::set_layout_status).
+    let layout_alert = MenuItem::with_id(app, tray_badge::LAYOUT_ALERT_ID, "", true, None::<&str>)?;
     let mut menu = MenuBuilder::new(app);
 
     menu = menu.item(&role_info).separator().item(&show);
@@ -320,6 +323,11 @@ where
         .separator()
         .item(&quit_i)
         .build()?;
+    app.manage(Mutex::new(tray_badge::TrayAlertMenu {
+        menu: menu.clone(),
+        item: layout_alert,
+        shown: false,
+    }));
 
     // Clones for the menu-event handler (user clicks) and the notification
     // listener (daemon echoes the authoritative state).
@@ -371,6 +379,7 @@ where
     // Reuse authoritative replies already received by the GUI, including its
     // periodic STATUS snapshots. Never infer a role from an unconfirmed click.
     let confirmed_role = Mutex::new(None::<&'static str>);
+    let status_handle = app.clone();
     app.listen("command_success", move |evt| {
         let Ok(payload) = serde_json::from_str::<serde_json::Value>(evt.payload()) else {
             return;
@@ -385,6 +394,8 @@ where
             },
             Some("status") => {
                 let result = &data["result"];
+                // No server_info (client mode) means no layout alert.
+                tray_badge::set_layout_status(&status_handle, &result["server_info"]);
                 let server = result["server_info"].is_object();
                 let client = result["client_info"].is_object();
                 if result["server_info"]["running"].as_bool() == Some(true) {
@@ -409,10 +420,19 @@ where
         }
     });
 
+    // The notification arrives without waiting for the next STATUS poll,
+    // which a hidden webview may slow down. Same payload as STATUS.
+    let layout_handle = app.clone();
+    app.listen("layout_status_changed", move |evt| {
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(evt.payload()) {
+            tray_badge::set_layout_status(&layout_handle, &payload["data"]);
+        }
+    });
+
     let tray = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
-            "show_window" => {
+            "show_window" | tray_badge::LAYOUT_ALERT_ID => {
                 show_window(app, "main");
             }
             "show_log" => {
@@ -581,6 +601,7 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
             connected: false,
             start_minimized,
         }))
+        .manage(Mutex::new(tray_badge::TrayVisual::default()))
         .invoke_handler(tauri::generate_handler![
             // -- Server Commands --
             commands::start_server,
@@ -591,6 +612,8 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
             commands::remove_client,
             commands::set_server_config,
             commands::set_client_layout,
+            commands::set_layout,
+            commands::ack_layout_update,
             // -- Client Commands --
             commands::start_client,
             commands::stop_client,
@@ -673,6 +696,10 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
                             .unwrap_or(());
                     }
                 }
+            }
+            // The tinted glyph under the dot follows the menu bar's theme.
+            tauri::WindowEvent::ThemeChanged(_) if window.label() == "main" => {
+                tray_badge::apply_tray_icon(window.app_handle());
             }
             _ => {}
         });

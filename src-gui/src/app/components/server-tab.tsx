@@ -17,7 +17,7 @@
  *
  */
 
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 
 import {Switch} from "./ui/switch";
 
@@ -33,12 +33,13 @@ import {PendingApprovalCard} from './ui/pending-approval-card';
 import {useEventListeners} from '../hooks/useEventListeners';
 import {useClientManagement} from '../hooks/useClientManagement';
 import {
+    ackLayoutUpdate,
     approveClient as approveClientCommand,
     denyClient as denyClientCommand,
     listNetworkInterfaces,
     removeClient as removeClientCommand,
     saveServerConfig,
-    setClientLayout,
+    setLayout,
     shareCertificate,
     startServer,
     stopServer,
@@ -54,6 +55,7 @@ import {
     CommandType,
     EventType,
     InputConsent,
+    LayoutStatus,
     NetworkInterfaceInfo,
     NetworkInterfacesResult,
     OtpInfo,
@@ -70,6 +72,7 @@ import {NetworkAddressesPopover} from './ui/network-addresses-popover';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from './ui/select';
 import {ActionButton} from './ui/action-button';
 import type {MonitorInfo, MonitorPlacement} from '../api/Interface';
+import {asEdited, placementsForEditor, type EditorPlacement} from '../commons/layout';
 import {
     LAYOUT_EDITOR_EVENTS,
     type LayoutEditorInitPayload,
@@ -80,6 +83,9 @@ import {Window} from '@tauri-apps/api/window';
 
 export function ServerTab({onStatusChange, state}: ServerTabProps) {
     let previousState = useRef<ServerStatus | null>(null);
+    // Latest STATUS for callbacks registered earlier (editor listeners).
+    const stateRef = useRef(state);
+    stateRef.current = state;
 
     const [runningPending, setRunningPending] = useState(false);
     const [lifecycleReady, setLifecycleReady] = useState(false);
@@ -292,13 +298,18 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
     };
 
     // Tracks the open editor session so upstream changes (new client, monitor list grew) can be pushed live.
+    // ``seed`` reopens the editor on a rejected save with what the admin had.
     const [editorSession, setEditorSession] = useState<{
         open: boolean;
         preselectClientUid?: string;
+        seed?: EditorPlacement[];
     }>({open: false});
+    // The listeners of the open editor session: one set, or a save would be sent once per open.
+    const editorUnlistenRef = useRef<UnlistenFn[] | null>(null);
 
     const buildLayoutEditorPayload = (
         preselectClientUid?: string,
+        seed?: EditorPlacement[],
     ): LayoutEditorInitPayload => {
         const rawServer = serverMonitors.length > 0
             ? serverMonitors
@@ -323,7 +334,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             scaling_factor: m.scaling_factor ?? 1,
         });
 
-        const stripPlacement = (p: any) => ({
+        const stripBox = (p: any): MonitorPlacement => ({
             client_uid: p.client_uid ?? '',
             client_monitor_id: p.client_monitor_id ?? 0,
             workspace_x: p.workspace_x ?? 0,
@@ -331,6 +342,12 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             width: p.width ?? 0,
             height: p.height ?? 0,
         });
+        const stripPlacement = (p: EditorPlacement): EditorPlacement => ({
+            ...stripBox(p),
+            ...(p.state ? {state: p.state} : {}),
+            ...(p.intent ? {intent: stripBox(p.intent)} : {}),
+        });
+        const status = stateRef.current;
 
         return {
             serverMonitors: rawServer.map(stripMonitor),
@@ -339,7 +356,8 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                 name: c.name || (c.ips ? c.ips.join(', ') : '') || c.id || '',
                 monitors: c.monitors ? c.monitors.map(stripMonitor) : [],
             })),
-            placements: layoutPlacements.map(stripPlacement),
+            placements: (seed ?? placementsForEditor(layoutPlacements, status)).map(stripPlacement),
+            issues: (status.layout_issues ?? []).map((i) => ({...i})),
             preselectClientUid:
                 typeof preselectClientUid === 'string'
                     ? preselectClientUid
@@ -352,7 +370,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         if (!editorSession.open) return;
         emit(
             LAYOUT_EDITOR_EVENTS.INIT,
-            buildLayoutEditorPayload(editorSession.preselectClientUid),
+            buildLayoutEditorPayload(editorSession.preselectClientUid, editorSession.seed),
         ).catch((err) => {
             console.error('Failed to refresh layout editor payload', err);
         });
@@ -363,115 +381,92 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         clientManager.clients,
         serverMonitors,
         layoutPlacements,
+        state.layout_resolution_id,
     ]);
 
+    // One SetLayout for every known client (an empty list clears a stored layout), validated as one picture.
+    // The toast waits for the daemon's answer; a rejection reopens the editor with what the admin had.
+    const saveLayout = (next: EditorPlacement[]) => {
+        const layout: Record<string, MonitorPlacement[]> = {};
+        for (const c of clientsRef.current) {
+            if (c.uid) layout[c.uid] = [];
+        }
+        for (const p of next) {
+            if (!(p.client_uid in layout)) {
+                addNotification('error', 'Layout not saved', `Unknown client ${p.client_uid || '(no device id)'}`);
+                return;
+            }
+            layout[p.client_uid].push(asEdited(p));
+        }
+        const done = () => {
+            listeners.removeListener('set-layout');
+            listeners.removeListener('set-layout-error');
+        };
+        listenCommand(EventType.CommandSuccess, CommandType.SetLayout, () => {
+            done();
+            setLayoutPlacements(Object.values(layout).flat());
+            addNotification('info', 'Layout saved');
+        }).then((unlisten) => listeners.addListener('set-layout', unlisten));
+        listenCommand(EventType.CommandError, CommandType.SetLayout, (event) => {
+            done();
+            addNotification('error', 'Layout not saved', event.data?.error || '');
+            openLayoutEditorWindow(undefined, next).catch((err) => {
+                console.error('Failed to reopen the layout editor', err);
+            });
+        }).then((unlisten) => listeners.addListener('set-layout-error', unlisten));
+        setLayout(layout).catch((err) => {
+            console.error('Error invoking setLayout:', err);
+            addNotification('error', 'Layout not saved', String(err));
+            listeners.forceRemoveListener('set-layout');
+            listeners.forceRemoveListener('set-layout-error');
+        });
+    };
+
+    // What READY sends: the payload of the latest open, since the session's listeners outlive it.
+    const buildPayloadRef = useRef(() => buildLayoutEditorPayload());
+
     // Opens the layout-editor window (declared statically in tauri.conf.json - avoids create-window perms).
-    const openLayoutEditorWindow = async (preselectClientUid?: string) => {
+    const openLayoutEditorWindow = async (preselectClientUid?: string, seed?: EditorPlacement[]) => {
         const editorWindow = await Window.getByLabel('layout-editor');
         if (!editorWindow) {
             addNotification('error', 'Layout editor window not available');
             return;
         }
 
-        const buildPayload = () => buildLayoutEditorPayload(preselectClientUid);
+        const buildPayload = () => buildLayoutEditorPayload(preselectClientUid, seed);
+        buildPayloadRef.current = buildPayload;
 
-        // Wire listeners before show() so the editor's READY emit is never lost.
-        const unlistenFns: UnlistenFn[] = [];
         const cleanup = () => {
-            for (const u of unlistenFns) {
+            const fns = editorUnlistenRef.current ?? [];
+            editorUnlistenRef.current = null;
+            for (const u of fns) {
                 try { u(); } catch { /* ignore */ }
             }
             setEditorSession({open: false});
         };
 
-        unlistenFns.push(
-            await listen(LAYOUT_EDITOR_EVENTS.READY, async () => {
-                await emit(LAYOUT_EDITOR_EVENTS.INIT, buildPayload());
-            }),
-        );
-        unlistenFns.push(
-            await listen<LayoutEditorSavePayload>(
-                LAYOUT_EDITOR_EVENTS.SAVE,
-                async (event) => {
-                    const next = event.payload.placements || [];
-                    setLayoutPlacements(next);
-
-                    // Dispatch one SetClientLayout per known client (empty list clears a stored layout).
-                    const currentClients = clientsRef.current;
-                    const groupKey = (c: typeof currentClients[number]) =>
-                        c.uid || c.id;
-                    const grouped = new Map<string, MonitorPlacement[]>();
-                    for (const c of currentClients) {
-                        grouped.set(groupKey(c), []);
-                    }
-                    for (const p of next) {
-                        const key = p.client_uid || '';
-                        const existing = grouped.get(key) ?? [];
-                        existing.push(p);
-                        grouped.set(key, existing);
-                    }
-
-                    const entries = Array.from(grouped).filter(
-                        ([clientKey, placements]) => {
-                            const client = currentClients.find(
-                                (c) => groupKey(c) === clientKey,
-                            );
-                            return Boolean(client) || placements.length > 0;
-                        },
-                    );
-                    const results = await Promise.allSettled(
-                        entries.map(([clientKey, placements]) => {
-                            const client = currentClients.find(
-                                (c) => groupKey(c) === clientKey,
-                            );
-                            if (!client?.uid) {
-                                return Promise.reject(new Error('client without a device id'));
-                            }
-                            return setClientLayout(client.uid, placements);
-                        }),
-                    );
-
-                    let saved = 0;
-                    let failed = 0;
-                    results.forEach((res, i) => {
-                        if (res.status === 'fulfilled') {
-                            saved += 1;
-                            return;
-                        }
-                        failed += 1;
-                        const [clientKey] = entries[i];
-                        const client = currentClients.find(
-                            (c) => groupKey(c) === clientKey,
-                        );
-                        console.error(
-                            'SetClientLayout failed for',
-                            clientKey,
-                            res.reason,
-                        );
-                        addNotification(
-                            'error',
-                            `Layout rejected for ${client?.name ?? clientKey}`,
-                            String(res.reason),
-                        );
-                    });
-
-                    if (failed === 0) {
-                        addNotification(
-                            'info',
-                            saved === 1
-                                ? 'Layout saved'
-                                : `Layout saved (${saved} clients)`,
-                        );
-                    }
-                    cleanup();
-                },
-            ),
-        );
-        unlistenFns.push(
-            await listen(LAYOUT_EDITOR_EVENTS.CANCEL, () => {
+        // Wire listeners before show() so the editor's READY emit is never lost. An editor already
+        // open keeps its listeners: READY reads the latest payload, so a reopen only pushes INIT again.
+        // Claimed before the first await so two opens in a row cannot both wire.
+        if (!editorUnlistenRef.current) {
+            const session: UnlistenFn[] = [];
+            editorUnlistenRef.current = session;
+            const keep = (u: UnlistenFn) => {
+                if (editorUnlistenRef.current === session) session.push(u);
+                else u();
+            };
+            keep(await listen(LAYOUT_EDITOR_EVENTS.READY, async () => {
+                await emit(LAYOUT_EDITOR_EVENTS.INIT, buildPayloadRef.current());
+            }));
+            keep(await listen<LayoutEditorSavePayload>(LAYOUT_EDITOR_EVENTS.SAVE, async (event) => {
+                const next = event.payload.placements || [];
                 cleanup();
-            }),
-        );
+                saveLayout(next);
+            }));
+            keep(await listen(LAYOUT_EDITOR_EVENTS.CANCEL, () => {
+                cleanup();
+            }));
+        }
 
         try {
             await editorWindow.show();
@@ -479,13 +474,25 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             // The window is created at boot (visible:false) so its READY emit fires once and is long lost
             // by the time the user opens it - push INIT directly. The READY listener handles re-mount (HMR).
             await emit(LAYOUT_EDITOR_EVENTS.INIT, buildPayload());
-            setEditorSession({open: true, preselectClientUid});
+            setEditorSession({open: true, preselectClientUid, seed});
+            // Opening the editor is seeing the automatic changes: drop the blue dot.
+            const status = stateRef.current;
+            if (status.layout_alert === 'update' && status.layout_resolution_id) {
+                ackLayoutUpdate(status.layout_resolution_id).catch((err) => {
+                    console.error('Failed to acknowledge the layout update', err);
+                });
+            }
         } catch (err) {
             console.error('Failed to show layout editor window', err);
             addNotification('error', 'Failed to open layout editor');
             cleanup();
         }
     };
+
+    const layoutAlert = useMemo(
+        () => (state.layout_alert ? {level: state.layout_alert, title: state.layout_summary ?? ''} : undefined),
+        [state.layout_alert, state.layout_summary],
+    );
 
     const handleToggleClients = () => {
         setShowClients(!showClients);
@@ -702,27 +709,20 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                 }
             });
 
-            // Server monitor hot-plug/topology change. The daemon already
-            // auto-prunes placements that no longer touch any server monitor;
-            // surface the orphans (if any) so the admin can re-place them.
-            subscribe(EventType.MonitorTopologyChanged, true, (event: any) => {
-                const data = event?.data || {};
-                const orphans = Array.isArray(data.orphans) ? data.orphans : [];
-                if (orphans.length > 0) {
-                    const affected = new Set<string>();
-                    for (const o of orphans) {
-                        const who = o?.client_net_id || o?.client_uid;
-                        if (who) affected.add(String(who));
-                    }
-                    const list = Array.from(affected).join(', ');
-                    addNotification(
-                        'warning',
-                        'Monitor layout changed',
-                        `${orphans.length} placement(s) dropped${list ? ` for ${list}` : ''} - re-position via Layout Editor`,
-                    );
-                } else {
-                    addNotification('info', 'Monitor layout changed');
-                }
+            // Server monitor hot-plug/topology change. Nothing is dropped:
+            // what the layout in force did arrives as LayoutStatusChanged.
+            subscribe(EventType.MonitorTopologyChanged, true, () => {
+                addNotification('info', 'Monitor layout changed');
+            });
+
+            // The issues of the layout in force changed: same payload as STATUS.
+            subscribe(EventType.LayoutStatusChanged, true, (event: any) => {
+                const status = (event?.data || {}) as Partial<LayoutStatus>;
+                if (!status.layout_summary) return;
+                addNotification(
+                    status.layout_alert === 'error' ? 'warning' : 'info',
+                    status.layout_summary,
+                );
             });
 
             return () => {
@@ -1248,7 +1248,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                     <span className="text-xs">Clients</span>
                 </ActionButton>
 
-                <ActionButton onClick={openLayoutEditorWindow} clicked={false}>
+                <ActionButton onClick={() => openLayoutEditorWindow()} clicked={false} alert={layoutAlert}>
                     <LayoutIcon size={20}/>
                     <span className="text-xs">Layout</span>
                 </ActionButton>

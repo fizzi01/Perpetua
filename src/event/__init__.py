@@ -23,9 +23,7 @@ from typing import Optional, Self, TYPE_CHECKING
 from network.protocol.message import ProtocolMessage, MessageType
 
 if TYPE_CHECKING:
-    # Keep ``ScreenEdge`` out of the runtime import graph to preserve
-    # the event-layer / input-layer separation.
-    from input.utils import ScreenEdge
+    from model.geometry import Edge
 
 
 class BusEventType(IntEnum):
@@ -130,7 +128,7 @@ class ActiveScreenChangedEvent(BusEvent):
 class ScreenSwitchDirectionalRequestEvent(BusEvent):
     """Dispatched when the user presses a directional spatial hotkey."""
 
-    def __init__(self, edge: "ScreenEdge"):
+    def __init__(self, edge: "Edge"):
         super().__init__()
         self.edge = edge
 

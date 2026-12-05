@@ -120,6 +120,8 @@ class DaemonCommand(StrEnum):
     LIST_PENDING_APPROVALS = "list_pending_approvals"
     # Multi-monitor layout (server only)
     SET_CLIENT_LAYOUT = "set_client_layout"
+    SET_LAYOUT = "set_layout"
+    ACK_LAYOUT_UPDATE = "ack_layout_update"
 
     # SSL/Certificate management
     ENABLE_SSL = "enable_ssl"
@@ -1643,6 +1645,7 @@ class Daemon:
                 "monitors": server_monitors,
                 "pending_approvals": pending_approvals,
                 "security_info": self._server.get_security_info(),
+                **self._server.get_layout_status(),
             }  # ty:ignore[invalid-assignment]
 
         if self._client_config and self._client:
@@ -2399,11 +2402,62 @@ class Daemon:
                 result_data={
                     "client_uid": updated.uid,
                     "net_id": updated.get_net_id(),
-                    "placements": list(updated.placements),
+                    "placements": [p.to_dict() for p in updated.placements],
                 },
             )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
+
+    @CommandHandler.register(DaemonCommand.SET_LAYOUT)
+    async def _handle_set_layout(self, params: Dict[str, Any]) -> None:
+        """Replace the layout of several clients at once: validated as the final picture.
+
+        Params: ``layout``, a map from client device id to its placements
+        (same shape as SET_CLIENT_LAYOUT). Nothing is saved if one is rejected.
+        """
+        command = DaemonCommand.SET_LAYOUT.value
+        if not self._server:
+            await self._notification_manager.notify_command_error(
+                command, "Server is not enabled"
+            )
+            return
+        raw = params.get("layout")
+        if not isinstance(raw, dict):
+            await self._notification_manager.notify_command_error(
+                command, "Must provide layout"
+            )
+            return
+        try:
+            layout = {str(uid): list(p or []) for uid, p in raw.items()}
+            updated = await self._server.set_layout(layout)
+            await self._notification_manager.notify_command_success(
+                command,
+                "Layout saved",
+                result_data={
+                    "clients": {
+                        c.uid: [p.to_dict() for p in c.placements] for c in updated
+                    }
+                },
+            )
+        except Exception as e:
+            await self._notification_manager.notify_command_error(command, f"{str(e)}")
+
+    @CommandHandler.register(DaemonCommand.ACK_LAYOUT_UPDATE)
+    async def _handle_ack_layout_update(self, params: Dict[str, Any]) -> None:
+        """The admin saw the automatic layout changes: drop the blue dot.
+
+        Params: ``resolution_id``, the ``layout_resolution_id`` the GUI showed.
+        """
+        command = DaemonCommand.ACK_LAYOUT_UPDATE.value
+        if not self._server:
+            await self._notification_manager.notify_command_error(
+                command, "Server is not enabled"
+            )
+            return
+        await self._server.ack_layout_update(str(params.get("resolution_id") or ""))
+        await self._notification_manager.notify_command_success(
+            command, "Layout update acknowledged"
+        )
 
     @CommandHandler.register(DaemonCommand.LIST_CLIENTS)
     async def _handle_list_clients(self, params: Dict[str, Any]) -> None:

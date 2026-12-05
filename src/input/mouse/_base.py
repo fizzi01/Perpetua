@@ -44,7 +44,8 @@ from network.stream.handler import StreamHandler
 
 from utils.logging import Logger, get_logger
 from utils.screen import Screen
-from input.utils import ScreenEdge, EdgeDetector, ButtonMapping
+from input.utils import EdgeDetector, ButtonMapping
+from model.geometry import Edge
 
 from .backend import MouseListener, MouseController, Button, BACKEND
 from ._routing import (
@@ -176,7 +177,7 @@ class ServerMouseListener(object):
         # ``on_move`` / ``_on_active_screen_changed``). ``None`` = no lock.
         # ``_recross_locked_monitor`` pins the monitor whose edge is locked so
         # the inward check uses the right bbox on multi-monitor servers.
-        self._recross_locked_edge: Optional[ScreenEdge] = None
+        self._recross_locked_edge: Optional[Edge] = None
         self._recross_locked_monitor = None
         # Rate limit for the recurring ``[RECROSS_GATE]`` diagnostic.
         self._last_recross_gate_log: float = 0.0
@@ -610,13 +611,13 @@ class ServerMouseListener(object):
         m = self.RECROSS_UNLOCK_MARGIN
         edge = None
         if x <= monitor.min_x + m:
-            edge = ScreenEdge.LEFT
+            edge = Edge.LEFT
         elif x >= monitor.max_x - 1 - m:
-            edge = ScreenEdge.RIGHT
+            edge = Edge.RIGHT
         elif y <= monitor.min_y + m:
-            edge = ScreenEdge.TOP
+            edge = Edge.TOP
         elif y >= monitor.max_y - 1 - m:
-            edge = ScreenEdge.BOTTOM
+            edge = Edge.BOTTOM
         self._recross_locked_edge = edge
         self._recross_locked_monitor = monitor if edge is not None else None
         self._log_recross_gate("ARMED" if edge else "not armed", x, y, throttle=False)
@@ -671,11 +672,11 @@ class ServerMouseListener(object):
         m = self.RECROSS_UNLOCK_MARGIN
         if monitor is None:
             moved_inward = True
-        elif locked == ScreenEdge.LEFT:
+        elif locked == Edge.LEFT:
             moved_inward = x > monitor.min_x + m
-        elif locked == ScreenEdge.RIGHT:
+        elif locked == Edge.RIGHT:
             moved_inward = x < monitor.max_x - 1 - m
-        elif locked == ScreenEdge.TOP:
+        elif locked == Edge.TOP:
             moved_inward = y > monitor.min_y + m
         else:  # BOTTOM
             moved_inward = y < monitor.max_y - 1 - m
@@ -687,7 +688,7 @@ class ServerMouseListener(object):
         self._recross_locked_edge = None
         self._recross_locked_monitor = None
 
-    def _recross_lock_blocks(self, edge: ScreenEdge) -> bool:
+    def _recross_lock_blocks(self, edge: Edge) -> bool:
         """Whether a crossing through ``edge`` is currently suppressed."""
         return edge is not None and edge == self._recross_locked_edge
 
@@ -699,16 +700,9 @@ class ServerMouseListener(object):
         min_x, min_y, max_x, max_y = self._screen_bbox
         return min_x, min_y, max_x, max_y, max(1, max_x - min_x), max(1, max_y - min_y)
 
-    _EDGE_TO_STRING: dict = {
-        ScreenEdge.LEFT: "left",
-        ScreenEdge.RIGHT: "right",
-        ScreenEdge.TOP: "top",
-        ScreenEdge.BOTTOM: "bottom",
-    }
-
     def _resolve_cross_screen_target(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         cursor_x: float,
         cursor_y: float,
     ) -> Optional[tuple[str, dict, float]]:
@@ -722,7 +716,7 @@ class ServerMouseListener(object):
         active_snapshot = self._active_clients_snapshot
         if not edge_snapshot:
             return None
-        edge_str = self._EDGE_TO_STRING.get(edge)
+        edge_str = Edge.parse(edge)
         if not edge_str:
             return None
 
@@ -732,7 +726,7 @@ class ServerMouseListener(object):
 
         m_w = max(1, monitor.max_x - monitor.min_x)
         m_h = max(1, monitor.max_y - monitor.min_y)
-        if edge == ScreenEdge.LEFT or edge == ScreenEdge.RIGHT:
+        if edge == Edge.LEFT or edge == Edge.RIGHT:
             axis_norm = (cursor_y - monitor.min_y) / m_h
         else:
             axis_norm = (cursor_x - monitor.min_x) / m_w
@@ -779,7 +773,7 @@ class ServerMouseListener(object):
     def _apply_landing_to_event(
         self,
         mouse_event: MouseEvent,
-        edge: ScreenEdge,
+        edge: Edge,
         binding: dict,
         server_axis_norm: float,
     ) -> tuple[Optional[int], Optional[str]]:
@@ -820,16 +814,16 @@ class ServerMouseListener(object):
         # exactly ON the entry edge (0 / 1): the client's outward-push
         # gate, not an inset, is what stops it bouncing straight back
         # (see ``_accumulate_outward_push``).
-        if edge == ScreenEdge.LEFT:
+        if edge == Edge.LEFT:
             mouse_event.x = 1
             mouse_event.y = client_axis_norm
-        elif edge == ScreenEdge.RIGHT:
+        elif edge == Edge.RIGHT:
             mouse_event.x = 0
             mouse_event.y = client_axis_norm
-        elif edge == ScreenEdge.TOP:
+        elif edge == Edge.TOP:
             mouse_event.x = client_axis_norm
             mouse_event.y = 1
-        elif edge == ScreenEdge.BOTTOM:
+        elif edge == Edge.BOTTOM:
             mouse_event.x = client_axis_norm
             mouse_event.y = 0
 
@@ -957,7 +951,7 @@ class ServerMouseListener(object):
 
     def resolve_neighbour(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         cursor_x: float,
         cursor_y: float,
     ) -> Optional[str]:
@@ -1091,7 +1085,7 @@ class ServerMouseListener(object):
 
     async def _handle_cross_screen(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         mouse_event: MouseEvent,
         screen: str,
         client_monitor_id: Optional[int] = None,
@@ -1362,7 +1356,7 @@ class ClientMouseController(object):
         # edge; ``_outward_push`` is how far the user has asked to go past it
         # while the cursor was already held there - never negative, reset the
         # moment the cursor is anywhere else. See ``_accumulate_outward_push``.
-        self._return_locked_edge: Optional[ScreenEdge] = None
+        self._return_locked_edge: Optional[Edge] = None
         self._outward_push: int = 0
         # Rate limit for the ``[RETURN_GATE]`` diagnostic.
         self._last_return_gate_log: float = 0.0
@@ -1677,16 +1671,9 @@ class ClientMouseController(object):
         self._last_seen_pos = None
         self._immobile_moves = 0
 
-    _STRING_TO_EDGE_CLIENT: dict = {
-        "left": ScreenEdge.LEFT,
-        "right": ScreenEdge.RIGHT,
-        "top": ScreenEdge.TOP,
-        "bottom": ScreenEdge.BOTTOM,
-    }
-
     def _resolve_entry_edge(
         self, entry_edge: Optional[str], pos_x: float, pos_y: float
-    ) -> Optional[ScreenEdge]:
+    ) -> Optional[Edge]:
         """Client-space edge the cursor entered through.
 
         Prefers the server-supplied ``entry_edge`` (authoritative); falls
@@ -1695,31 +1682,21 @@ class ClientMouseController(object):
         only the axis pinned to 0/1 identifies it. Returns ``None`` when no
         explicit landing was requested (legacy / hotkey path).
         """
-        edge = self._STRING_TO_EDGE_CLIENT.get(entry_edge or "")
+        edge = Edge.parse(entry_edge)
         if edge is not None:
             return edge
         if pos_x < 0 or pos_y < 0:
             return None
         eps = 1e-3
         if pos_x <= eps:
-            return ScreenEdge.LEFT
+            return Edge.LEFT
         if pos_x >= 1.0 - eps:
-            return ScreenEdge.RIGHT
+            return Edge.RIGHT
         if pos_y <= eps:
-            return ScreenEdge.TOP
+            return Edge.TOP
         if pos_y >= 1.0 - eps:
-            return ScreenEdge.BOTTOM
+            return Edge.BOTTOM
         return None
-
-    #: Outward unit vector per entry edge, in screen coordinates. Only the
-    #: perpendicular component of a move can express "further out through this
-    #: edge"; motion along the edge is irrelevant to the question.
-    _OUTWARD_AXIS = {
-        ScreenEdge.LEFT: ("x", -1),
-        ScreenEdge.RIGHT: ("x", 1),
-        ScreenEdge.TOP: ("y", -1),
-        ScreenEdge.BOTTOM: ("y", 1),
-    }
 
     def _accumulate_outward_push(self, dx: int, dy: int) -> None:
         """Record how hard the user is asking to leave through the entry edge.
@@ -1732,11 +1709,10 @@ class ClientMouseController(object):
         edge = self._return_locked_edge
         if edge is None:
             return
-        axis = self._OUTWARD_AXIS.get(edge)
-        if axis is None:
-            return
-        name, sign = axis
-        outward = (dx if name == "x" else dy) * sign
+        # Only the perpendicular component of a move can express "further out
+        # through this edge"; motion along the edge is irrelevant.
+        ox, oy = edge.outward
+        outward = dx * ox + dy * oy
         if outward < 0:
             self._outward_push = 0  # pushing back inside: changed their mind
         elif outward > 0:
@@ -1783,13 +1759,6 @@ class ClientMouseController(object):
                 self._server_bbox = None
         await asyncio.sleep(0)
 
-    _EDGE_TO_STRING_CLIENT: dict = {
-        ScreenEdge.LEFT: "left",
-        ScreenEdge.RIGHT: "right",
-        ScreenEdge.TOP: "top",
-        ScreenEdge.BOTTOM: "bottom",
-    }
-
     def _find_monitor_for_cursor(self, x: float, y: float):
         """Monitor containing ``(x, y)``, or the nearest one for L-shape dead zones."""
         cached = self._cached_monitor
@@ -1805,7 +1774,7 @@ class ClientMouseController(object):
         x: float,
         y: float,
         monitor,
-    ) -> Optional[ScreenEdge]:
+    ) -> Optional[Edge]:
         """Edge detection via the latest forwarded delta.
 
         Fallback for when the OS clamps the cursor against a monitor
@@ -1826,13 +1795,13 @@ class ClientMouseController(object):
         if dx == 0 and dy == 0:
             return None
         if x <= monitor.min_x and dx < 0:
-            return ScreenEdge.LEFT
+            return Edge.LEFT
         if x >= monitor.max_x - 1 and dx > 0:
-            return ScreenEdge.RIGHT
+            return Edge.RIGHT
         if y <= monitor.min_y and dy < 0:
-            return ScreenEdge.TOP
+            return Edge.TOP
         if y >= monitor.max_y - 1 and dy > 0:
-            return ScreenEdge.BOTTOM
+            return Edge.BOTTOM
         return None
 
     @staticmethod
@@ -1842,7 +1811,7 @@ class ClientMouseController(object):
         y: float,
         monitor,
         direction_ratio: float = 0.85,
-    ) -> Optional[ScreenEdge]:
+    ) -> Optional[Edge]:
         """Edge approach detection on a single monitor, ignoring OS adjacency.
 
         :meth:`EdgeDetector.is_at_edge` filters edges with an OS-level
@@ -1862,19 +1831,19 @@ class ClientMouseController(object):
         x_edge = None
         x_axis_sign = 0
         if x <= monitor.min_x:
-            x_edge = ScreenEdge.LEFT
+            x_edge = Edge.LEFT
             x_axis_sign = -1
         elif x >= monitor.max_x - 1:
-            x_edge = ScreenEdge.RIGHT
+            x_edge = Edge.RIGHT
             x_axis_sign = 1
 
         y_edge = None
         y_axis_sign = 0
         if y <= monitor.min_y:
-            y_edge = ScreenEdge.TOP
+            y_edge = Edge.TOP
             y_axis_sign = -1
         elif y >= monitor.max_y - 1:
-            y_edge = ScreenEdge.BOTTOM
+            y_edge = Edge.BOTTOM
             y_axis_sign = 1
 
         if x_edge is None and y_edge is None:
@@ -1907,7 +1876,7 @@ class ClientMouseController(object):
 
     def _resolve_intra_client_warp(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         x: float,
         y: float,
         monitor,
@@ -1920,7 +1889,7 @@ class ClientMouseController(object):
         """
         if monitor is None:
             return None
-        edge_str = self._EDGE_TO_STRING_CLIENT.get(edge)
+        edge_str = Edge.parse(edge)
         if edge_str is None:
             return None
         return resolve_intra_warp(
@@ -1934,7 +1903,7 @@ class ClientMouseController(object):
         return (src_monitor_id, dst_monitor_id) in self._intra_pairs
 
     @staticmethod
-    def _infer_exit_edge(previous, x: float, y: float) -> Optional[ScreenEdge]:
+    def _infer_exit_edge(previous, x: float, y: float) -> Optional[Edge]:
         """Infer which edge of ``previous`` the cursor crossed to reach (x, y).
 
         When the OS warps the cursor across physically-adjacent monitors
@@ -1955,19 +1924,19 @@ class ClientMouseController(object):
         if previous is None:
             return None
         if x < previous.min_x:
-            return ScreenEdge.LEFT
+            return Edge.LEFT
         if x >= previous.max_x:
-            return ScreenEdge.RIGHT
+            return Edge.RIGHT
         if y < previous.min_y:
-            return ScreenEdge.TOP
+            return Edge.TOP
         if y >= previous.max_y:
-            return ScreenEdge.BOTTOM
+            return Edge.BOTTOM
         return None
 
     def _lookup_return_to_server(
         self,
         monitor,
-        edge: ScreenEdge,
+        edge: Edge,
         x: float,
         y: float,
     ) -> Optional[tuple[float, float]]:
@@ -1977,7 +1946,7 @@ class ClientMouseController(object):
         ``monitor`` in the OS, so ``find_monitor_at(x, y)`` would return
         the WRONG monitor for the lookup.
         """
-        edge_str = self._EDGE_TO_STRING_CLIENT.get(edge)
+        edge_str = Edge.parse(edge)
         if edge_str is None:
             return None
         return lookup_return_to_server(
@@ -2015,7 +1984,7 @@ class ClientMouseController(object):
 
     def _resolve_return_to_server(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         x: float,
         y: float,
     ) -> Optional[tuple[float, float]]:
@@ -2129,7 +2098,7 @@ class ClientMouseController(object):
         finally:
             self._checking_edge = False
 
-    def _pushing_out_at_edge(self, edge: Optional[ScreenEdge]) -> bool:
+    def _pushing_out_at_edge(self, edge: Optional[Edge]) -> bool:
         """True while the user is pushing OUTWARD against the locked entry edge.
 
         There is nothing to correct in that state and correcting it is actively
@@ -2151,9 +2120,7 @@ class ClientMouseController(object):
             and self._outward_push > 0
         )
 
-    def _log_return_gate(
-        self, edge: ScreenEdge, x: float, y: float, gate_open: bool
-    ) -> None:
+    def _log_return_gate(self, edge: Edge, x: float, y: float, gate_open: bool) -> None:
         """Emit the discriminating state of the return-to-server gate.
 
         The gate decides from four values and used to log none of them, so a
@@ -2279,7 +2246,7 @@ class ClientMouseController(object):
             self._active_monitor_id = previous.monitor_id
         return True
 
-    async def _try_return_to_server(self, edge: ScreenEdge, x: float, y: float) -> bool:
+    async def _try_return_to_server(self, edge: Edge, x: float, y: float) -> bool:
         """Return True if a cross-screen binding consumed the edge approach."""
         resolved = self._resolve_return_to_server(edge, x, y)
         if resolved is None:
@@ -2289,7 +2256,7 @@ class ClientMouseController(object):
         return True
 
     def _try_intra_client_warp_sync(
-        self, edge: ScreenEdge, x: float, y: float, current_monitor
+        self, edge: Edge, x: float, y: float, current_monitor
     ) -> bool:
         """Execute an intra-client warp if a binding covers the edge."""
         warp = self._resolve_intra_client_warp(edge, x, y, current_monitor)
@@ -2323,7 +2290,7 @@ class ClientMouseController(object):
         # entry gate entirely, so the gate would then be unconditionally open and
         # the return would ride on a missing mapping rather than on the user's
         # push. Keep the previous edge locked and say so.
-        mapped_dst_edge = self._STRING_TO_EDGE_CLIENT.get(dst_edge)
+        mapped_dst_edge = Edge.parse(dst_edge)
         if mapped_dst_edge is None:
             self._logger.debug(
                 "intra-client warp destination edge not recognised; "

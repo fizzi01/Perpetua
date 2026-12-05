@@ -25,6 +25,7 @@ import pytest
 from event import ClientMonitorsUpdatedEvent
 from model.client import ClientObj
 from model.monitor import MonitorInfo
+from model.placement import Placement
 from service.server import Server
 from utils.screen import Screen, compute_edge_bindings, resize_placement
 
@@ -32,32 +33,26 @@ SERVER = [MonitorInfo(0, 0, 0, 1920, 1080, is_primary=True)]
 
 
 def _placement(x, y, w, h, mid=0):
-    return {
-        "client_monitor_id": mid,
-        "workspace_x": x,
-        "workspace_y": y,
-        "width": w,
-        "height": h,
-    }
+    return Placement(mid, x, y, w, h)
 
 
 class TestResizePlacement:
     def test_left_of_the_server_keeps_its_right_edge(self):
         p = resize_placement(_placement(-1280, 0, 1280, 800), 1440, 900, SERVER)
-        assert (p["workspace_x"], p["workspace_y"]) == (-1440, 0)
-        assert (p["width"], p["height"]) == (1440, 900)
+        assert (p.workspace_x, p.workspace_y) == (-1440, 0)
+        assert (p.width, p.height) == (1440, 900)
 
     def test_right_of_the_server_keeps_its_left_edge(self):
         p = resize_placement(_placement(1920, 100, 1280, 800), 960, 600, SERVER)
-        assert (p["workspace_x"], p["workspace_y"]) == (1920, 100)
+        assert (p.workspace_x, p.workspace_y) == (1920, 100)
 
     def test_above_the_server_keeps_its_bottom_edge(self):
         p = resize_placement(_placement(0, -800, 1280, 800), 1440, 900, SERVER)
-        assert (p["workspace_x"], p["workspace_y"]) == (0, -900)
+        assert (p.workspace_x, p.workspace_y) == (0, -900)
 
     def test_below_the_server_keeps_its_top_edge(self):
         p = resize_placement(_placement(0, 1080, 1280, 800), 1440, 900, SERVER)
-        assert (p["workspace_x"], p["workspace_y"]) == (0, 1080)
+        assert (p.workspace_x, p.workspace_y) == (0, 1080)
 
     @pytest.mark.parametrize(
         "start",
@@ -69,9 +64,74 @@ class TestResizePlacement:
         p = resize_placement(_placement(*start, 1280, 800), *size, SERVER)
         assert compute_edge_bindings(p, SERVER)
 
-    def test_other_keys_survive(self):
-        p = resize_placement(dict(_placement(1920, 0, 10, 10), extra=1), 20, 20, SERVER)
-        assert p["extra"] == 1
+    def test_other_fields_survive(self):
+        # A Placement has no extra keys: the field that is not geometry is the monitor id.
+        p = resize_placement(_placement(1920, 0, 10, 10, mid=5), 20, 20, SERVER)
+        assert p.client_monitor_id == 5
+
+
+A2 = MonitorInfo(1, 0, 1080, 1920, 2160)
+
+
+def _touch(p, monitors):
+    """Pixels of server edge the placement touches."""
+    by_id = {m.monitor_id: m for m in monitors}
+    total = 0.0
+    for b in compute_edge_bindings(p, monitors):
+        m = by_id[b.server_monitor_id]
+        length = m.height if b.server_edge.vertical else m.width
+        total += (b.server_axis_end - b.server_axis_start) * length
+    return total
+
+
+class TestResizeKeepsTouching:
+    @pytest.mark.parametrize(
+        "start, size, monitors",
+        [
+            ((1920, -500, 1920, 1080), (1920, 400), [SERVER[0]]),
+            ((-1920, -700, 1920, 1080), (1280, 500), [SERVER[0]]),
+            ((100, 1080 * 2, 1920, 1080), (100, 900), [SERVER[0], A2]),
+            ((1500, -1080, 1920, 1080), (300, 1080), [SERVER[0]]),
+            # Spans both stacked monitors.
+            ((1920, 900, 1920, 1080), (1920, 1080), [SERVER[0], A2]),
+        ],
+    )
+    def test_a_resize_does_not_shorten_the_contact(self, start, size, monitors):
+        before = _touch(_placement(*start), monitors)
+        p = resize_placement(_placement(*start), *size, monitors)
+        side_by_side = start[0] in (1920, -1920) or start[0] < 0
+        assert (
+            _touch(p, monitors) >= min(before, size[1] if side_by_side else size[0]) - 1
+        )
+
+    @pytest.mark.parametrize(
+        "start, size, expected",
+        [
+            ((-1280, 0, 1280, 800), (1440, 900), (-1440, 0)),
+            ((1920, 100, 1280, 800), (960, 600), (1920, 100)),
+            ((0, -800, 1280, 800), (1440, 900), (0, -900)),
+            ((0, 1080, 1280, 800), (1440, 900), (0, 1080)),
+            ((1920, 0, 1280, 800), (2560, 1440), (1920, 0)),
+            ((-1280, 500, 1280, 800), (1280, 1000), (-1280, 500)),
+        ],
+    )
+    def test_same_as_before_when_the_contact_is_kept(self, start, size, expected):
+        # Expected positions are what master gave before the fix.
+        p = resize_placement(_placement(*start), *size, SERVER)
+        assert (p.workspace_x, p.workspace_y) == expected
+
+    def test_a_detached_placement_is_not_pulled_towards_the_server(self):
+        # On the line of A's right edge but above A: it touched nothing before.
+        p = resize_placement(_placement(1920, -1080, 1920, 400), 1440, 200, SERVER)
+        assert (p.workspace_x, p.workspace_y) == (1920, -1080)
+
+    def test_a_monitor_it_did_not_touch_is_not_hooked(self):
+        # Right of A, below its bottom edge's reach: it touches A only.
+        start = _placement(1920, 0, 1920, 1080)
+        p = resize_placement(start, 1920, 1500, [SERVER[0], A2])
+        assert {
+            b.server_monitor_id for b in compute_edge_bindings(p, [SERVER[0], A2])
+        } == {0}
 
 
 def _client(monitors, placements):
@@ -83,13 +143,16 @@ def _client(monitors, placements):
     )
 
 
-def _server(monkeypatch):
+def _server(monkeypatch, *clients):
     server = object.__new__(Server)
     server._logger = MagicMock()
     server.config = MagicMock()
+    server.config.get_clients = lambda: list(clients)
     server.save_config = AsyncMock()
     server.event_bus = MagicMock(dispatch=AsyncMock())
     server._send_notification = AsyncMock()
+    server._client_locks = {}
+    server._reset_layout_state()
     monkeypatch.setattr(Screen, "get_monitors_cached", classmethod(lambda cls: SERVER))
     return server
 
@@ -114,12 +177,12 @@ class TestServerFitsPlacements:
     def test_a_connect_resizes_a_placement_left_stale_while_away(self, monkeypatch):
         # The handshake replaces the monitor list directly, so the update
         # path never sees the change.
-        server = _server(monkeypatch)
-        monkeypatch.setattr(
-            "utils.screen._base.invalidate_monitors_cache", lambda: None
-        )
         client = _client(
             [MonitorInfo(0, 0, 0, 1440, 900)], [_placement(-1280, 0, 1280, 800)]
+        )
+        server = _server(monkeypatch, client)
+        monkeypatch.setattr(
+            "utils.screen._base.invalidate_monitors_cache", lambda: None
         )
 
         asyncio.run(server._on_client_connected(client, []))

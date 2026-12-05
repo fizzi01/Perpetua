@@ -22,8 +22,10 @@ Bindings come from the real ``compute_edge_bindings`` /
 
 import pytest
 
-from input.mouse._routing import AbsolutePointerTracker, Position, Return
+from input.mouse._routing import AbsolutePointerTracker, Position, Return, exit_edge
+from model.geometry import Edge
 from model.monitor import MonitorInfo
+from model.placement import Placement
 from utils.screen._monitor import compute_edge_bindings, compute_intra_client_bindings
 
 SERVER = [MonitorInfo(0, 0, 0, 1920, 1080, True)]
@@ -44,13 +46,7 @@ def _tracker(client_monitors, placements):
 def right_of_server():
     """One 1280x800 client monitor placed right of the server."""
     mon = MonitorInfo(0, 0, 0, 1280, 800, True)
-    placement = {
-        "client_monitor_id": 0,
-        "workspace_x": 1920,
-        "workspace_y": 0,
-        "width": 1280,
-        "height": 800,
-    }
+    placement = Placement(0, 1920, 0, 1280, 800)
     return _tracker([mon], [placement])
 
 
@@ -114,13 +110,7 @@ class TestReturn:
         # Entered from the top (hotkey-style lock on another edge): the left
         # edge is bound and not locked, so one move through it returns.
         mon = MonitorInfo(0, 0, 0, 1280, 800, True)
-        placement = {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1280,
-            "height": 800,
-        }
+        placement = Placement(0, 1920, 0, 1280, 800)
         t = _tracker([mon], [placement])
         t.activate(0, 0.002, 0.5, "top")
         assert isinstance(t.move(-10, 0), Return)
@@ -131,20 +121,8 @@ class TestIntraClient:
         left = MonitorInfo(0, 0, 0, 1280, 800, True)
         right = MonitorInfo(1, 1280, 0, 2560, 800)
         placements = [
-            {
-                "client_monitor_id": 0,
-                "workspace_x": 1920,
-                "workspace_y": 0,
-                "width": 1280,
-                "height": 800,
-            },
-            {
-                "client_monitor_id": 1,
-                "workspace_x": 3200,
-                "workspace_y": 0,
-                "width": 1280,
-                "height": 800,
-            },
+            Placement(0, 1920, 0, 1280, 800),
+            Placement(1, 3200, 0, 1280, 800),
         ]
         t = _tracker([left, right], placements)
         t.activate(0, -1, -1, None)
@@ -161,20 +139,8 @@ class TestIntraClient:
         big = MonitorInfo(0, 0, 0, 1280, 1000, True)
         small = MonitorInfo(1, 1280, 0, 2280, 600)
         placements = [
-            {
-                "client_monitor_id": 0,
-                "workspace_x": 1920,
-                "workspace_y": 0,
-                "width": 1280,
-                "height": 1000,
-            },
-            {
-                "client_monitor_id": 1,
-                "workspace_x": 3200,
-                "workspace_y": 0,
-                "width": 1000,
-                "height": 600,
-            },
+            Placement(0, 1920, 0, 1280, 1000),
+            Placement(1, 3200, 0, 1000, 600),
         ]
         t = _tracker([big, small], placements)
         t.activate(0, -1, -1, None)
@@ -197,3 +163,38 @@ class TestTopologyChange:
             [MonitorInfo(0, 0, 0, 1024, 768, True)], [], [], SERVER_BBOX
         )
         assert right_of_server.position == Position(1023, 400)
+
+
+class TestEdges:
+    MON = MonitorInfo(0, 0, 0, 1280, 800)
+
+    @pytest.mark.parametrize(
+        "x, y, expected",
+        [
+            (-1, 400, Edge.LEFT),
+            (1280, 400, Edge.RIGHT),
+            (640, -1, Edge.TOP),
+            (640, 800, Edge.BOTTOM),
+            (0, 0, None),
+            (1279, 799, None),
+        ],
+    )
+    def test_exit_edge(self, x, y, expected):
+        assert exit_edge(self.MON, x, y) is expected
+
+    @pytest.mark.parametrize(
+        "x, y, edge",
+        [
+            (0, 400, Edge.LEFT),
+            (1279, 400, Edge.RIGHT),
+            (640, 0, Edge.TOP),
+            (640, 799, Edge.BOTTOM),
+        ],
+    )
+    def test_on_edge_is_the_last_pixel_inside(self, x, y, edge):
+        t = AbsolutePointerTracker()
+        t.set_topology([self.MON], [], [], SERVER_BBOX)
+        t.activate(0, 0.5, 0.5, None)
+        t._x, t._y = x, y
+        assert t._on_edge(edge)
+        assert not any(t._on_edge(e) for e in Edge if e is not edge)
