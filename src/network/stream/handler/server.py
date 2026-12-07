@@ -15,8 +15,9 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-from typing import Optional
+from typing import Any, NamedTuple, Optional
 
+from network.data import MissingTransportError
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from model.client import ClientsManager
 
@@ -277,10 +278,16 @@ class BidirectionalStreamHandler(_PerClientStreamHandler):
         return self.active_client_uid in self._attached
 
 
+class _Outgoing(NamedTuple):
+    data: Any
+    exclude: Optional[str] = None  # the client it came from
+
+
 class MulticastStreamHandler(_PerClientStreamHandler):
     """
     Broadcasts to every connected client (not only the active one) and
-    receives from any of them.
+    receives from any of them. It is a hub: what a client sends also goes
+    out to the other clients.
     """
 
     def __init__(
@@ -324,19 +331,37 @@ class MulticastStreamHandler(_PerClientStreamHandler):
             self._notify_send_not_ready()
             self._clear_buffer()
 
+    def register_receive_callback(self, receive_callback, message_type: str):
+        async def forward_and_deliver(message):
+            # Queued, not written here: a slow client must not stall this
+            # reader, and forwards keep their order with the server's sends.
+            await self._send_queue.put(_Outgoing(message.payload, message.source))
+            await receive_callback(message)
+
+        super().register_receive_callback(forward_and_deliver, message_type)
+
+    async def send(self, data: Any):
+        await super().send(_Outgoing(data))
+
+    def send_nowait(self, data: Any) -> bool:
+        return super().send_nowait(_Outgoing(data))
+
     def _send_clause(self) -> bool:
         return bool(self._attached)
 
     async def _send_logic(self):
-        # Process sending queued data
-        data = await self._send_queue.get()
-        # If data is not dict call .to_dict()
+        item = await self._send_queue.get()
+        data = item.data
         if not isinstance(data, dict) and hasattr(data, "to_dict"):
             data = data.to_dict()
-
-        # No route: the exchange sends to every client.
-        await self.msg_exchange.send_stream_type_message(
-            stream_type=self.stream_type,
-            source=self.source,
-            **data,
-        )
+        # One client failing must not cost the others their copy.
+        for uid in sorted(self._attached - {item.exclude}):
+            try:
+                await self.msg_exchange.send_stream_type_message(
+                    stream_type=self.stream_type,
+                    source=self.source,
+                    route=uid,
+                    **data,
+                )
+            except (MissingTransportError, ConnectionError) as e:
+                self._logger.debug("Client skipped", client=uid, error=repr(e))

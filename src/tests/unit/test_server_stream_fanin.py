@@ -19,6 +19,7 @@
 
 import asyncio
 import time
+from typing import Optional
 
 from event import (
     ActiveScreenChangedEvent,
@@ -62,9 +63,15 @@ class FakeWriter:
 class Peer:
     """A connected client with one stream backed by memory."""
 
-    def __init__(self, uid: str, stream_type: int, position: str):
+    def __init__(
+        self,
+        uid: str,
+        stream_type: int,
+        position: str,
+        writer: Optional[FakeWriter] = None,
+    ):
         self.reader = asyncio.StreamReader()
-        self.writer = FakeWriter()
+        self.writer = writer or FakeWriter()
         conn = ClientConnection((uid, 0))
         conn.add_stream(stream_type, stream=StreamWrapper(self.reader, self.writer))
         self.client = ClientObj(
@@ -413,3 +420,124 @@ async def test_clipboard_keeps_reaching_a_client_after_another_disconnects():
         await handler.stop()
 
     assert [m.payload["content"] for m in b.writer.messages()] == ["out"]
+
+
+class GatedWriter(FakeWriter):
+    """A client that stops reading until ``gate`` is set."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def drain(self) -> None:
+        await self.gate.wait()
+
+
+class BrokenWriter(FakeWriter):
+    """A client whose connection resets on every write."""
+
+    def write(self, data: bytes) -> None:
+        raise ConnectionResetError("peer reset")
+
+
+async def clipboard_hub(*peers: Peer):
+    """The server's clipboard stream; returns it and what it delivered locally."""
+    bus, clients = AsyncEventBus(), ClientsManager()
+    for p in peers:
+        clients.add_client(p.client)
+    handler = MulticastStreamHandler(
+        stream_type=StreamType.CLIPBOARD,
+        clients=clients,
+        event_bus=bus,
+        handler_id="TestClipboard",
+    )
+    delivered: list[str] = []
+
+    async def on_clip(message):
+        delivered.append(message.payload["content"])
+
+    handler.register_receive_callback(on_clip, MessageType.CLIPBOARD)
+    await handler.start()
+    for p in peers:
+        await bus.dispatch(
+            BusEventType.CLIENT_CONNECTED, ClientConnectedEvent(client_uid=p.client.uid)
+        )
+    return handler, delivered
+
+
+def copy_on(peer: Peer, content: str, content_type: str = "text") -> None:
+    peer.reader.feed_data(
+        BUILDER.create_clipboard_message(content, content_type).to_bytes()
+    )
+
+
+def received(peer: Peer) -> list[dict]:
+    return [m.payload for m in peer.writer.messages()]
+
+
+async def test_what_a_client_copies_reaches_the_other_clients():
+    a = Peer("a", StreamType.CLIPBOARD, "left")
+    b = Peer("b", StreamType.CLIPBOARD, "right")
+    c = Peer("c", StreamType.CLIPBOARD, "top")
+    handler, delivered = await clipboard_hub(a, b, c)
+    try:
+        copy_on(a, "https://example.com", "url")
+        assert await wait_until(lambda: received(b) and received(c))
+        await asyncio.sleep(0.05)
+    finally:
+        await handler.stop()
+
+    sent = {"content": "https://example.com", "content_type": "url"}
+    assert received(b) == [sent]
+    assert received(c) == [sent]
+    assert received(a) == []
+    assert delivered == ["https://example.com"]
+
+
+async def test_forwarding_keeps_the_order_of_the_server_sends():
+    b_writer = GatedWriter()
+    a = Peer("a", StreamType.CLIPBOARD, "left")
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=b_writer)
+    handler, _ = await clipboard_hub(a, b)
+    try:
+        await handler.send({"content": "s1", "content_type": "text"})
+        assert await wait_until(lambda: len(b_writer.frames) == 1)
+        await handler.send({"content": "s2", "content_type": "text"})
+        copy_on(a, "from-a")
+        await asyncio.sleep(0.05)
+        b_writer.gate.set()
+        assert await wait_until(lambda: len(b_writer.frames) == 3)
+    finally:
+        await handler.stop()
+
+    assert [p["content"] for p in received(b)] == ["s1", "s2", "from-a"]
+
+
+async def test_a_client_that_stops_reading_does_not_deafen_the_server():
+    a = Peer("a", StreamType.CLIPBOARD, "left")
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=GatedWriter())
+    handler, delivered = await clipboard_hub(a, b)
+    try:
+        copy_on(a, "one")
+        assert await wait_until(lambda: delivered == ["one"])
+        copy_on(a, "two")
+        assert await wait_until(lambda: delivered == ["one", "two"])
+    finally:
+        await handler.stop()
+
+
+async def test_a_client_that_resets_does_not_stop_forwarding_to_the_others():
+    a = Peer("a", StreamType.CLIPBOARD, "left")
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=BrokenWriter())
+    c = Peer("c", StreamType.CLIPBOARD, "top")
+    handler, _ = await clipboard_hub(a, b, c)
+    try:
+        copy_on(a, "from-a")
+        assert await wait_until(lambda: received(c))
+        await handler.send({"content": "from-server", "content_type": "text"})
+        assert await wait_until(lambda: len(received(c)) == 2)
+    finally:
+        await handler.stop()
+
+    assert [p["content"] for p in received(c)] == ["from-a", "from-server"]
+    assert [p["content"] for p in received(a)] == ["from-server"]
