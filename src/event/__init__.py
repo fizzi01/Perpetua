@@ -555,27 +555,20 @@ class ClientTopologyCommandEvent(CommandEvent):
 
 
 class ClientMonitorsUpdateCommandEvent(CommandEvent):
-    """Client-to-server monitor list change; ``client_uid`` routes to the right ClientObj."""
+    """Client-to-server monitor list change; the server knows the sender."""
 
     def __init__(
         self,
         source: str = "",
         target: str = "server",
-        client_uid: str = "",
         monitors: Optional[list[dict]] = None,
     ):
         super().__init__(
             command=CommandEvent.CLIENT_MONITORS_UPDATE,
             source=source,
             target=target,
-            params={
-                "client_uid": client_uid,
-                "monitors": list(monitors) if monitors else [],
-            },
+            params={"monitors": list(monitors) if monitors else []},
         )
-
-    def get_client_uid(self) -> str:
-        return str(self.params.get("client_uid", ""))
 
     def get_monitors(self) -> list[dict]:
         return list(self.params.get("monitors") or [])
@@ -585,17 +578,13 @@ class ClientMonitorsUpdateCommandEvent(CommandEvent):
         return cls(
             source=event.source,
             target=event.target,
-            client_uid=str(event.params.get("client_uid", "")),
             monitors=list(event.params.get("monitors") or []),
         )
 
     def to_dict(self) -> dict:
         return {
             "command": self.command,
-            "params": {
-                "client_uid": self.params.get("client_uid", ""),
-                "monitors": list(self.params.get("monitors") or []),
-            },
+            "params": {"monitors": list(self.params.get("monitors") or [])},
         }
 
 
@@ -606,7 +595,6 @@ class ClientInputConsentCommandEvent(CommandEvent):
         self,
         source: str = "",
         target: str = "server",
-        client_uid: str = "",
         state: str = "",
         reason: Optional[str] = None,
     ):
@@ -614,11 +602,8 @@ class ClientInputConsentCommandEvent(CommandEvent):
             command=CommandEvent.CLIENT_INPUT_CONSENT,
             source=source,
             target=target,
-            params={"client_uid": client_uid, "state": state, "reason": reason},
+            params={"state": state, "reason": reason},
         )
-
-    def get_client_uid(self) -> str:
-        return str(self.params.get("client_uid") or "")
 
     def get_state(self) -> str:
         return str(self.params.get("state") or "")
@@ -632,7 +617,6 @@ class ClientInputConsentCommandEvent(CommandEvent):
         return cls(
             source=event.source,
             target=event.target,
-            client_uid=str(event.params.get("client_uid") or ""),
             state=str(event.params.get("state") or ""),
             reason=event.params.get("reason"),
         )

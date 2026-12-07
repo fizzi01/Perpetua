@@ -76,7 +76,7 @@ from network.stream.handler.server import (
 from network.stream import StreamType
 from network.stream.handler import StreamHandler
 
-from command import CommandHandler
+from command import ServerCommandHandler
 
 from input.cursor import CursorHandlerWorker
 from input.mouse import ServerMouseListener, ServerMouseController
@@ -1353,8 +1353,11 @@ class Server:
     async def _initialize_components(self):
         command_stream = self._stream_handlers[StreamType.COMMAND]
 
-        self._components["command_handler"] = CommandHandler(
-            event_bus=self.event_bus, stream=command_stream
+        # The command stream hears every client; only the driven one steers.
+        self._components["command_handler"] = ServerCommandHandler(
+            event_bus=self.event_bus,
+            stream=command_stream,
+            driven=lambda: command_stream.active_client_uid,
         )
 
         # Subscribe AFTER the CommandHandler is wired so the bus has a

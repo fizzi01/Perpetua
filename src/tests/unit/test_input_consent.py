@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from command import CommandHandler
+from command import ServerCommandHandler
 from event import (
     BusEventType,
     ClientInputConsentCommandEvent,
@@ -37,14 +37,17 @@ from service.server import Server
 
 def _handler():
     bus = MagicMock(dispatch=AsyncMock())
-    return CommandHandler(event_bus=bus, stream=MagicMock()), bus
+    return ServerCommandHandler(
+        event_bus=bus, stream=MagicMock(), driven=lambda: None
+    ), bus
 
 
 class TestCommandHandler:
     def test_a_consent_command_becomes_a_bus_event(self, monkeypatch):
         handler, bus = _handler()
+        # ``source`` is the sender as the exchange stamps it.
         cmd = ClientInputConsentCommandEvent(
-            client_uid="c1", state="denied", reason="not answered"
+            source="c1", state="denied", reason="not answered"
         )
         asyncio.run(handler.handle_client_input_consent(cmd))
 
@@ -59,17 +62,17 @@ class TestCommandHandler:
     @pytest.mark.parametrize("uid, state", [("", "pending"), ("c1", "bogus")])
     def test_a_malformed_command_is_dropped(self, uid, state):
         handler, bus = _handler()
-        cmd = ClientInputConsentCommandEvent(client_uid=uid, state=state)
+        cmd = ClientInputConsentCommandEvent(source=uid, state=state)
         asyncio.run(handler.handle_client_input_consent(cmd))
         bus.dispatch.assert_not_awaited()
 
     def test_a_wire_message_round_trips(self):
         handler, bus = _handler()
-        cmd = ClientInputConsentCommandEvent(client_uid="c1", state="pending")
+        cmd = ClientInputConsentCommandEvent(state="pending")
         message = MagicMock(
             message_type=MessageType.COMMAND,
             payload=cmd.to_dict(),
-            source="right",
+            source="c1",
             target="server",
         )
         asyncio.run(handler.handle_command(message))

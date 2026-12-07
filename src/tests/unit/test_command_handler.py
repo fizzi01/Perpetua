@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from command import CommandHandler
+from command import ClientCommandHandler, ServerCommandHandler
 from event import (
     BusEventType,
     CommandEvent,
@@ -53,9 +53,16 @@ def mock_stream_handler():
 
 @pytest.fixture
 def command_handler(mock_event_bus, mock_stream_handler):
-    """Create a CommandHandler instance for testing."""
-    handler = CommandHandler(event_bus=mock_event_bus, stream=mock_stream_handler)
-    return handler
+    """The server side, driving client1."""
+    return ServerCommandHandler(
+        event_bus=mock_event_bus, stream=mock_stream_handler, driven=lambda: "client1"
+    )
+
+
+@pytest.fixture
+def client_command_handler(mock_event_bus, mock_stream_handler):
+    """The client side."""
+    return ClientCommandHandler(event_bus=mock_event_bus, stream=mock_stream_handler)
 
 
 @pytest.fixture
@@ -94,7 +101,9 @@ class TestCommandHandlerInitialization:
 
     async def test_handler_initialization(self, mock_event_bus, mock_stream_handler):
         """Test that CommandHandler initializes correctly."""
-        handler = CommandHandler(event_bus=mock_event_bus, stream=mock_stream_handler)
+        handler = ClientCommandHandler(
+            event_bus=mock_event_bus, stream=mock_stream_handler
+        )
 
         assert handler.event_bus == mock_event_bus
         assert handler.stream == mock_stream_handler
@@ -104,7 +113,9 @@ class TestCommandHandlerInitialization:
         self, mock_event_bus, mock_stream_handler
     ):
         """Test that handler registers callback with stream."""
-        handler = CommandHandler(event_bus=mock_event_bus, stream=mock_stream_handler)
+        handler = ClientCommandHandler(
+            event_bus=mock_event_bus, stream=mock_stream_handler
+        )
 
         # Verify callback was registered
         mock_stream_handler.register_receive_callback.assert_called_once()
@@ -223,7 +234,7 @@ class TestHandleCrossScreen:
         assert event_data.x == 0.5
         assert event_data.y == 0.3
 
-    async def test_cross_screen_to_client(self, command_handler, mock_event_bus):
+    async def test_cross_screen_to_client(self, client_command_handler, mock_event_bus):
         """Test handling cross screen command targeted to client."""
         event = CommandEvent(
             command=CommandEvent.CROSS_SCREEN,
@@ -232,7 +243,7 @@ class TestHandleCrossScreen:
             params={"x": 0.8, "y": 0.6},
         )
 
-        await command_handler.handle_cross_screen(event)
+        await client_command_handler.handle_cross_screen(event)
 
         # Verify CLIENT_ACTIVE event was dispatched
         mock_event_bus.dispatch.assert_called_once()
@@ -317,7 +328,7 @@ class TestCrossScreenEventConversion:
         """Test conversion from CommandEvent to CrossScreenCommandEvent."""
         cmd_event = CommandEvent(
             command=CommandEvent.CROSS_SCREEN,
-            source="client2",
+            source="client1",
             target="server",
             params={"x": 0.75, "y": 0.25},
         )
@@ -328,7 +339,7 @@ class TestCrossScreenEventConversion:
         call_args = mock_event_bus.dispatch.call_args
         event_data = call_args.kwargs["data"]
 
-        assert event_data.client == "client2"
+        assert event_data.client == "client1"
         assert event_data.x == 0.75
         assert event_data.y == 0.25
 
@@ -381,7 +392,7 @@ class TestIntegrationScenarios:
         assert event_data.active_screen is None
 
     async def test_full_cross_screen_flow_to_client(
-        self, command_handler, mock_event_bus
+        self, client_command_handler, mock_event_bus
     ):
         """Test full flow from message to event dispatch for client target."""
         message = create_protocol_message(
@@ -395,7 +406,7 @@ class TestIntegrationScenarios:
         )
 
         # Simulate receiving message
-        await command_handler.handle_command(message)
+        await client_command_handler.handle_command(message)
 
         # Wait for async task
         await asyncio.sleep(0.05)
@@ -417,7 +428,7 @@ class TestIntegrationScenarios:
         messages = [
             create_protocol_message(
                 message_type=MessageType.COMMAND,
-                source=f"client{i}",
+                source="client1",
                 target="server",
                 payload={
                     "command": CommandEvent.CROSS_SCREEN,
@@ -443,7 +454,7 @@ class TestIntegrationScenarios:
         messages = [
             create_protocol_message(
                 message_type=MessageType.COMMAND,
-                source=f"client{i}",
+                source="client1",
                 target="server",
                 payload={
                     "command": CommandEvent.CROSS_SCREEN,
@@ -482,17 +493,17 @@ class TestEdgeCases:
             mock_error.assert_called_once()
 
     async def test_cross_screen_with_invalid_target(
-        self, command_handler, mock_event_bus
+        self, client_command_handler, mock_event_bus
     ):
         """Test cross screen with empty/invalid target."""
         event = CommandEvent(
             command=CommandEvent.CROSS_SCREEN,
-            source="client1",
+            source="server",
             target="",  # Empty target
             params={"x": 0.5, "y": 0.5},
         )
 
-        await command_handler.handle_cross_screen(event)
+        await client_command_handler.handle_cross_screen(event)
 
         # Should still dispatch CLIENT_ACTIVE event (target is falsy but not "server")
         mock_event_bus.dispatch.assert_called_once()

@@ -29,7 +29,7 @@ from event import (
 )
 from event.bus import EventBus
 from model.client import ClientsManager, ClientObj
-from network.data import MissingTransportError
+from network.data import SERVER_PEER_ID, MissingTransportError
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from utils.logging import get_logger
 from utils.metrics import MetricsCollector
@@ -196,12 +196,15 @@ class StreamHandler:
         """
         raise NotImplementedError
 
+    def _peer_id(self, client: ClientObj) -> str:
+        """Transport id of the peer that ``client`` stands for."""
+        raise NotImplementedError
+
     async def _configure_stream_transport_for_client(
         self,
         client: ClientObj,
         stream_type: int,
         msg_exchange: MessageExchange,
-        transport_id: Optional[str],
     ) -> bool:
         """
         Configures the transport settings for a client stream and manages the
@@ -218,11 +221,11 @@ class StreamHandler:
                 to be checked for the client.
             msg_exchange: The message exchange object responsible for managing
                 communication with the client.
-            transport_id: For multicast configurations, a transport ID must be provided.
 
         Returns:
             bool: True if the transport was successfully configured, False otherwise.
         """
+        transport_id = self._peer_id(client)
         cl_conn = client.get_connection()
         if cl_conn is None:
             self._logger.debug(
@@ -432,6 +435,11 @@ class _ServerStreamHandler(StreamHandler):
         """
         self._outbound_filter = outbound_filter
 
+    @property
+    def active_client_uid(self) -> Optional[str]:
+        """Uid of the client this stream sends to, or None."""
+        return self._active_client.uid if self._active_client is not None else None
+
     async def _send_logic(self):
         """
         Core sending logic for the stream handler.
@@ -441,32 +449,29 @@ class _ServerStreamHandler(StreamHandler):
         if self._active_client is None:
             raise AttributeError("Client is not active")
 
-        client = self._active_client
-        screen = (
-            client.get_screen_position()
-        )  # Before the first await to avoid missing active client
+        client = self._active_client  # Before the first await
         data = await self._send_queue.get()
         if self._outbound_filter is not None:
             # Runs in the one sender task, so it sees events in send order.
             data = await self._outbound_filter(data, client)
             if data is None:
                 return
-        # Retake screen in case active client changed during await
-        # Only a switch to None can occur here,
-        # because we have screen A -> None -> screen B,
-        screen = (
-            self._active_client.get_screen_position()
-            if self._active_client is not None
-            else screen
-        )
+        # Retake the client in case it changed during await; if it went to
+        # None (screen A -> None -> screen B) keep the one we had.
+        if self._active_client is not None:
+            client = self._active_client
         if not isinstance(data, dict) and hasattr(data, "to_dict"):
             data = data.to_dict()
         await self.msg_exchange.send_stream_type_message(
             stream_type=self.stream_type,
             source=self.source,
-            target=screen,
+            target=client.get_screen_position(),
+            route=self._peer_id(client),
             **data,
         )
+
+    def _peer_id(self, client: ClientObj) -> str:
+        return client.uid
 
     def _send_clause(self) -> bool:
         """
@@ -676,6 +681,10 @@ class _ClientStreamHandler(StreamHandler):
             target="server",
             **data,
         )
+
+    def _peer_id(self, client: ClientObj) -> str:
+        # The client's own object: its only peer is the server.
+        return SERVER_PEER_ID
 
     def _send_clause(self) -> bool:
         """

@@ -18,6 +18,8 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+from typing import Callable, Optional
+
 from event import (
     BusEventType,
     CommandEvent,
@@ -31,7 +33,6 @@ from event import (
     ClientTopologyUpdatedEvent,
     CrossScreenCommandEvent,
     ClientActiveEvent,
-    ForceScreenChangeCommandEvent,
 )
 from event.bus import EventBus
 from network.stream.handler import StreamHandler
@@ -40,7 +41,15 @@ from utils.logging import get_logger
 
 
 class CommandHandler:
-    """Translates command-stream messages into bus events."""
+    """Translates command-stream messages into bus events.
+
+    Each side accepts only the commands its peer may send (``ACCEPTED``:
+    command -> handler method); anything else is dropped. ``event.source``
+    is the peer the exchange read the message from, never a value the
+    peer chose.
+    """
+
+    ACCEPTED: dict[str, str] = {}
 
     def __init__(self, event_bus: EventBus, stream: StreamHandler):
         self.event_bus = event_bus
@@ -59,58 +68,136 @@ class CommandHandler:
                 self._logger.warning("Received non-command event", event=repr(event))
                 return
 
-            if event.command == CommandEvent.CROSS_SCREEN:
-                await self.handle_cross_screen(event)
-            elif event.command == CommandEvent.FORCE_SCREEN_CHANGE:
-                await self.handle_force_screen_change(event)
-            elif event.command == CommandEvent.CLIENT_TOPOLOGY:
-                await self.handle_client_topology(event)
-            elif event.command == CommandEvent.CLIENT_MONITORS_UPDATE:
-                await self.handle_client_monitors_update(event)
-            elif event.command == CommandEvent.CLIENT_INPUT_CONSENT:
-                await self.handle_client_input_consent(event)
-            else:
-                self._logger.warning("Unknown command received", command=event.command)
+            name = self.ACCEPTED.get(event.command)
+            if name is None:
+                self._logger.warning(
+                    "Unknown command received",
+                    command=event.command,
+                    source=event.source,
+                )
                 return
+            await getattr(self, name)(event)
 
         except Exception as e:
             self._logger.error("Command handler error", error=str(e))
             return
 
+
+class ServerCommandHandler(CommandHandler):
+    """Commands a client sends to the server.
+
+    ``driven`` names the client the server is driving: only it may hand
+    the cursor back, so a stale return from another can't move it.
+    """
+
+    ACCEPTED = {
+        CommandEvent.CROSS_SCREEN: "handle_cross_screen",
+        CommandEvent.CLIENT_MONITORS_UPDATE: "handle_client_monitors_update",
+        CommandEvent.CLIENT_INPUT_CONSENT: "handle_client_input_consent",
+    }
+
+    def __init__(
+        self,
+        event_bus: EventBus,
+        stream: StreamHandler,
+        driven: Callable[[], Optional[str]],
+    ):
+        self._driven = driven
+        super().__init__(event_bus, stream)
+
     async def handle_cross_screen(self, event: CommandEvent):
-        # target=="server": client returning the cursor -> notify the
-        # cursor guard so the server stops sending to that client.
-        # Otherwise the target client must become active.
+        """A client returns the cursor: the cursor guard stops sending to it."""
+        if not event.source or event.source != self._driven():
+            self._logger.debug(
+                "Dropped a return from a client not driven", source=event.source
+            )
+            return
         crs_event = CrossScreenCommandEvent().from_command_event(event)
-        if crs_event.target == "server":
-            await self.event_bus.dispatch(
-                event_type=BusEventType.SCREEN_CHANGE_GUARD,
-                data=ActiveScreenChangedEvent(
-                    active_screen=None,
-                    source=event.source,
-                    position=crs_event.get_position(),
-                ),
+        await self.event_bus.dispatch(
+            event_type=BusEventType.SCREEN_CHANGE_GUARD,
+            data=ActiveScreenChangedEvent(
+                active_screen=None,
+                source=event.source,
+                position=crs_event.get_position(),
+            ),
+        )
+
+    async def handle_client_monitors_update(self, event: CommandEvent):
+        """A client's monitor list changed (display added/removed/resized).
+
+        The service-layer subscriber updates the stored monitor list,
+        reconciles placements against the new ids, and pushes refreshed
+        edge bindings.
+        """
+        if not event.source:
+            self._logger.warning("Dropped client monitors update without a sender")
+            return
+        upd = ClientMonitorsUpdateCommandEvent.from_command_event(event)
+        await self.event_bus.dispatch(
+            event_type=BusEventType.CLIENT_MONITORS_UPDATED,
+            data=ClientMonitorsUpdatedEvent(
+                client_uid=event.source,
+                monitors=upd.get_monitors(),
+            ),
+        )
+
+    async def handle_client_input_consent(self, event: CommandEvent):
+        """A client's RemoteDesktop consent state."""
+        upd = ClientInputConsentCommandEvent.from_command_event(event)
+        state = upd.get_state()
+        if not event.source or state not in (
+            ClientInputConsentEvent.PENDING,
+            ClientInputConsentEvent.GRANTED,
+            ClientInputConsentEvent.DENIED,
+        ):
+            self._logger.warning(
+                "Dropped client input consent", source=event.source, state=state
             )
-        else:
-            # Carry landing coords + target monitor inside the same
-            # event that flips ``_is_active`` so a parallel
-            # POSITION_ACTION on the mouse stream can't race the
-            # activation and get dropped by the ``_is_active`` gate.
-            pos_x, pos_y = crs_event.get_position()
-            await self.event_bus.dispatch(
-                event_type=BusEventType.CLIENT_ACTIVE,
-                data=ClientActiveEvent(
-                    client_uid=event.target,
-                    client_monitor_id=crs_event.get_client_monitor_id(),
-                    position_x=pos_x,
-                    position_y=pos_y,
-                    entry_edge=crs_event.get_entry_edge(),
-                ),
-            )
+            return
+        await self.event_bus.dispatch(
+            event_type=BusEventType.CLIENT_INPUT_CONSENT_CHANGED,
+            data=ClientInputConsentEvent(
+                client_uid=event.source,
+                state=state,
+                reason=upd.get_reason(),
+            ),
+        )
+
+
+class ClientCommandHandler(CommandHandler):
+    """Commands the server sends to a client."""
+
+    ACCEPTED = {
+        CommandEvent.CROSS_SCREEN: "handle_cross_screen",
+        CommandEvent.FORCE_SCREEN_CHANGE: "handle_force_screen_change",
+        CommandEvent.CLIENT_TOPOLOGY: "handle_client_topology",
+    }
+
+    async def handle_cross_screen(self, event: CommandEvent):
+        """The server hands the cursor to this client."""
+        if event.target == "server":
+            # Only a client returns the cursor to the server.
+            self._logger.warning("Dropped a return sent to a client")
+            return
+        crs_event = CrossScreenCommandEvent().from_command_event(event)
+        # Carry landing coords + target monitor inside the same
+        # event that flips ``_is_active`` so a parallel
+        # POSITION_ACTION on the mouse stream can't race the
+        # activation and get dropped by the ``_is_active`` gate.
+        pos_x, pos_y = crs_event.get_position()
+        await self.event_bus.dispatch(
+            event_type=BusEventType.CLIENT_ACTIVE,
+            data=ClientActiveEvent(
+                client_uid=event.target,
+                client_monitor_id=crs_event.get_client_monitor_id(),
+                position_x=pos_x,
+                position_y=pos_y,
+                entry_edge=crs_event.get_entry_edge(),
+            ),
+        )
 
     async def handle_force_screen_change(self, event: CommandEvent):
-        f_ev = ForceScreenChangeCommandEvent().from_command_event(event)
-        if event.source == "server" and f_ev.params.get("force", False):
+        if event.params.get("force", False):
             await self.event_bus.dispatch(
                 event_type=BusEventType.CLIENT_INACTIVE, data=None
             )
@@ -124,53 +211,5 @@ class CommandHandler:
                 edge_bindings=topo.get_edge_bindings(),
                 server_bbox=topo.get_server_bbox(),
                 intra_client_bindings=topo.get_intra_client_bindings(),
-            ),
-        )
-
-    async def handle_client_monitors_update(self, event: CommandEvent):
-        """Server-side dispatch of a client-reported monitor change.
-
-        The client sends this on the command stream when its OS-level
-        monitor enumeration changes (display added/removed/resized).
-        The service-layer subscriber updates the stored monitor list,
-        reconciles placements against the new ids, and pushes refreshed
-        edge bindings.
-        """
-        upd = ClientMonitorsUpdateCommandEvent.from_command_event(event)
-        client_uid = upd.get_client_uid()
-        if not client_uid:
-            self._logger.warning(
-                "Dropped client monitors update: missing client_uid in payload"
-            )
-            return
-        await self.event_bus.dispatch(
-            event_type=BusEventType.CLIENT_MONITORS_UPDATED,
-            data=ClientMonitorsUpdatedEvent(
-                client_uid=client_uid,
-                monitors=upd.get_monitors(),
-            ),
-        )
-
-    async def handle_client_input_consent(self, event: CommandEvent):
-        """Server-side dispatch of a client's RemoteDesktop consent state."""
-        upd = ClientInputConsentCommandEvent.from_command_event(event)
-        state = upd.get_state()
-        if not upd.get_client_uid() or state not in (
-            ClientInputConsentEvent.PENDING,
-            ClientInputConsentEvent.GRANTED,
-            ClientInputConsentEvent.DENIED,
-        ):
-            self._logger.warning(
-                "Dropped client input consent",
-                client_uid=upd.get_client_uid(),
-                state=state,
-            )
-            return
-        await self.event_bus.dispatch(
-            event_type=BusEventType.CLIENT_INPUT_CONSENT_CHANGED,
-            data=ClientInputConsentEvent(
-                client_uid=upd.get_client_uid(),
-                state=state,
-                reason=upd.get_reason(),
             ),
         )
