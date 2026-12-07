@@ -18,7 +18,6 @@
 
 import dataclasses
 import random
-import timeit
 
 import pytest
 
@@ -324,26 +323,17 @@ class TestMonitorLayout:
     def test_empty_layout(self):
         assert MonitorLayout().virtual_bbox == (0, 0, 0, 0)
 
-    def test_has_neighbor_costs_no_more_than_master(self):
+    def test_has_neighbor_is_a_lookup_not_a_scan(self):
+        # 50 monitors in a row: only one sits right of monitor 0.
         mons = tuple(
-            MonitorInfo(i, 1920 * i, 0, 1920 * (i + 1), 1080) for i in range(3)
+            MonitorInfo(i, 1920 * i, 0, 1920 * (i + 1), 1080) for i in range(50)
         )
         layout = MonitorLayout(monitors=mons)
-        t_old = min(
-            timeit.repeat(
-                lambda: _old_has_neighbor_right(layout, mons[0], 500),
-                number=20000,
-                repeat=7,
-            )
-        )
-        t_new = min(
-            timeit.repeat(
-                lambda: layout.has_neighbor(mons[0], Edge.RIGHT, 500),
-                number=20000,
-                repeat=7,
-            )
-        )
-        assert t_new <= t_old * 1.1
+        assert len(layout._neighbors[(0, Edge.RIGHT)]) == 1
+        # The hot path never reads the monitor list.
+        object.__setattr__(layout, "monitors", None)
+        assert layout.has_neighbor(mons[0], Edge.RIGHT, 500)
+        assert not layout.has_neighbor(mons[0], Edge.LEFT, 500)
 
 
 class TestFitPlacements:
