@@ -21,12 +21,14 @@ Unit tests for async clipboard listener with polling mechanism.
 #
 
 import asyncio
+import threading
 from typing import List, Tuple
 from unittest.mock import patch
 from sys import platform
 
 import pytest
 
+import input.clipboard._base as clipboard_base
 from input.clipboard import Clipboard, ClipboardType
 
 INIT_CONTENT = "INITIAL_CONTENT"
@@ -1464,3 +1466,125 @@ class TestFileListDetection:
             assert len(text_changes) >= 1
             assert len(file_changes) >= 1
             assert file_changes[0][0] == "/home/user/doc.pdf"
+
+
+# ============================================================================
+# Own writes are never reported as changes
+# ============================================================================
+# The server forwards what a client sends to the other clients, so a write
+# reported back as a local change would bounce between them.
+
+
+@pytest.fixture
+def system_clipboard(monkeypatch):
+    """The OS clipboard as one value.
+
+    While ``paste_gate`` is clear, ``paste`` has read the value but not returned it;
+    while ``copy_gate`` is clear, ``copy`` has written it but not returned.
+    """
+    system = {
+        "text": "before",
+        "paste_gate": threading.Event(),
+        "copy_gate": threading.Event(),
+    }
+    system["paste_gate"].set()
+    system["copy_gate"].set()
+
+    def paste():
+        text = system["text"]
+        system["paste_gate"].wait()
+        return text
+
+    def copy(text):
+        system["text"] = text
+        system["copy_gate"].wait()
+
+    monkeypatch.setattr(clipboard_base, "copy", copy)
+    monkeypatch.setattr(clipboard_base, "paste", paste)
+    monkeypatch.setattr(
+        clipboard_base.Clipboard, "_try_get_clip_files", staticmethod(lambda: [])
+    )
+    return system
+
+
+@pytest.mark.anyio
+class TestOwnWritesAreNotChanges:
+    @staticmethod
+    def make_clipboard():
+        changes: list[str] = []
+
+        async def on_change(content, content_type):
+            changes.append(content)
+
+        return clipboard_base.Clipboard(
+            on_change=on_change, poll_interval=0.01
+        ), changes
+
+    @staticmethod
+    async def copy_locally_and_stop(clipboard, system, changes):
+        """A local copy is reported (control), then polling stops."""
+        system["text"] = "copied here"
+        try:
+            for _ in range(100):
+                if changes:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            await clipboard.stop()
+
+    async def test_a_write_is_not_reported(self, system_clipboard):
+        clipboard, changes = self.make_clipboard()
+        await clipboard.start()
+        await asyncio.sleep(0.05)
+        await clipboard.set_clipboard("from-server")
+        await asyncio.sleep(0.1)
+        await self.copy_locally_and_stop(clipboard, system_clipboard, changes)
+
+        assert changes == ["copied here"]
+
+    async def test_a_write_during_the_first_read_is_not_reported(
+        self, system_clipboard
+    ):
+        clipboard, changes = self.make_clipboard()
+        system_clipboard["paste_gate"].clear()
+        await clipboard.start()
+        await asyncio.sleep(0.02)  # the first read holds the old value
+        write = asyncio.ensure_future(clipboard.set_clipboard("from-server"))
+        await asyncio.sleep(0.02)
+        system_clipboard["paste_gate"].set()
+        await write
+        await asyncio.sleep(0.1)
+        await self.copy_locally_and_stop(clipboard, system_clipboard, changes)
+
+        assert changes == ["copied here"]
+
+    async def test_a_write_during_a_poll_is_not_reported(self, system_clipboard):
+        clipboard, changes = self.make_clipboard()
+        await clipboard.start()
+        await asyncio.sleep(0.05)
+        system_clipboard["paste_gate"].clear()
+        await asyncio.sleep(0.03)  # a poll holds the old value
+        write = asyncio.ensure_future(clipboard.set_clipboard("from-server"))
+        await asyncio.sleep(0.02)
+        system_clipboard["paste_gate"].set()
+        await write
+        await asyncio.sleep(0.1)
+        await self.copy_locally_and_stop(clipboard, system_clipboard, changes)
+
+        assert changes == ["copied here"]
+
+    async def test_a_poll_before_a_write_returns_does_not_report_it(
+        self, system_clipboard
+    ):
+        clipboard, changes = self.make_clipboard()
+        await clipboard.start()
+        await asyncio.sleep(0.05)
+        system_clipboard["copy_gate"].clear()
+        write = asyncio.ensure_future(clipboard.set_clipboard("from-server"))
+        await asyncio.sleep(0.05)  # in the system, copy not returned: polls run
+        system_clipboard["copy_gate"].set()
+        await write
+        await asyncio.sleep(0.1)
+        await self.copy_locally_and_stop(clipboard, system_clipboard, changes)
+
+        assert changes == ["copied here"]
