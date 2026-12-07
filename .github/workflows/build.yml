@@ -18,6 +18,13 @@ on:
 permissions:
   contents: write
 
+# One build per release tag: a newer publish of the same tag (the alpha is
+# deleted and recreated) cancels the older build. Builds that upload nothing
+# get their own group.
+concurrency:
+  group: build-${{ github.event.release.tag_name || (inputs.update-release && (inputs.release-tag || 'latest')) || github.run_id }}
+  cancel-in-progress: true
+
 env:
   PYTHON_VERSION: "3.12"
   NODE_VERSION: "24"
