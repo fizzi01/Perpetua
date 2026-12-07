@@ -50,7 +50,9 @@ jobs:
           fi
 
       - name: Create alpha pre-release
-        if: ${{ steps.release.outputs.pr != '' || github.event_name == 'workflow_dispatch' }}
+        # A rerun sees no PR output (release-please finds the PR up to date),
+        # so it falls back to looking the PR up instead of skipping.
+        if: ${{ steps.release.outputs.pr != '' || github.event_name == 'workflow_dispatch' || github.run_attempt > 1 }}
         env:
           GH_TOKEN: ${{ secrets.PERPETUA_TOKEN }}
           RELEASE_PR: ${{ steps.release.outputs.pr }}
@@ -83,30 +85,44 @@ jobs:
           ALPHA_TAG="alpha"
           ALPHA_BRANCH="pre-release/v${ALPHA_VERSION}"
 
-          # Clean up the previous alpha release and any stale alpha branches
-          gh release delete "$ALPHA_TAG" --yes --cleanup-tag 2>/dev/null || true
-          # Remove legacy versioned alpha releases (v*-alpha) from before the fixed tag
-          gh release list --json tagName -q '.[].tagName' | { grep '\-alpha$' || true; } | while read -r tag; do
-            echo "Deleting legacy alpha release: $tag"
-            gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
-          done
-          git ls-remote --heads origin 'refs/heads/pre-release/v*-alpha' | awk '{print $2}' | sed 's|refs/heads/||' | while read -r branch; do
-            echo "Deleting alpha branch: $branch"
-            git push origin --delete "$branch" 2>/dev/null || true
-          done
+          # Retry a command: GitHub may briefly reject a ref that was just changed.
+          retry() {
+            for i in 1 2 3 4 5; do
+              "$@" && return 0
+              echo "Attempt $i failed: $*"
+              sleep $((i * 5))
+            done
+            return 1
+          }
 
-          # Create alpha branch with updated version files
-          git checkout -b "$ALPHA_BRANCH"
+          # Publish the alpha branch first: if this fails, the previous alpha
+          # release is still there. Force-push instead of delete and recreate.
+          git checkout -B "$ALPHA_BRANCH"
           jq --arg v "$ALPHA_VERSION" '.version = $v' "$TAURI_CONF" > tmp.json && mv tmp.json "$TAURI_CONF"
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add "$TAURI_CONF"
           git commit -m "chore: set version to ${ALPHA_VERSION}"
-          git push origin "$ALPHA_BRANCH"
+          retry git push --force origin "HEAD:refs/heads/$ALPHA_BRANCH"
+
+          # Remove stale alpha branches of other versions
+          git ls-remote --heads origin 'refs/heads/pre-release/v*-alpha' | awk '{print $2}' | sed 's|refs/heads/||' \
+            | { grep -vxF "$ALPHA_BRANCH" || true; } | while read -r branch; do
+            echo "Deleting stale alpha branch: $branch"
+            git push origin --delete "$branch" || true
+          done
+
+          # Replace the previous alpha release
+          gh release delete "$ALPHA_TAG" --yes --cleanup-tag || true
+          # Remove legacy versioned alpha releases (v*-alpha) from before the fixed tag
+          gh release list --json tagName -q '.[].tagName' | { grep '\-alpha$' || true; } | while read -r tag; do
+            echo "Deleting legacy alpha release: $tag"
+            gh release delete "$tag" --yes --cleanup-tag || true
+          done
 
           # Create pre-release (triggers build.yml via 'release: published')
-          gh release create "$ALPHA_TAG" \
+          retry gh release create "$ALPHA_TAG" \
             --target "$ALPHA_BRANCH" \
             --title "v${ALPHA_VERSION}" \
             --prerelease \
