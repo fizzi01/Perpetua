@@ -858,6 +858,7 @@ class ConnectionHandler(BaseConnectionHandler):
 
             while self._running:
                 await asyncio.sleep(self.heartbeat_interval)
+                frame = self._heartbeat_frame("server")
 
                 for client in self.clients.get_clients():
                     # Add heartbeat trials tracking
@@ -877,11 +878,6 @@ class ConnectionHandler(BaseConnectionHandler):
                             if cmd_stream is None:
                                 raise ConnectionResetError("Command stream not found")
 
-                            # Send heartbeat message
-                            # client_msg_exchange = MessageExchange(config, id=f"Heartbeat_{client.get_net_id()}")
-                            # await client_msg_exchange.set_transport(cmd_stream.get_writer_call(), None)
-                            # await client_msg_exchange.send_custom_message(message_type="HEARTBEAT", payload={})
-
                             # Check eof on reader
                             command_reader = client_conn.get_reader(StreamType.COMMAND)
                             if command_reader is None or command_reader.is_closed():
@@ -889,11 +885,23 @@ class ConnectionHandler(BaseConnectionHandler):
                                     "Command stream reader is closed"
                                 )
 
+                            # The client sends on its command stream at every
+                            # heartbeat: silence means it is gone, even when
+                            # TCP has not noticed.
+                            silent = client_conn.silent_for(time.monotonic())
+                            if silent > self.silence_timeout:
+                                raise ConnectionResetError(
+                                    f"Nothing from the client for {silent:.1f}s"
+                                )
+
                             # Check others streams to handle reconnection
                             closed_streams: list[int] = []
                             for stream_type in client_conn.get_available_stream_types():
-                                # Skip command stream (already checked)
+                                # Command stream: checked above, only the heartbeat.
                                 if stream_type == StreamType.COMMAND:
+                                    self._write_heartbeat(
+                                        client_conn.get_writer(stream_type), frame
+                                    )
                                     continue
 
                                 stream_reader = client_conn.get_reader(stream_type)
@@ -911,19 +919,8 @@ class ConnectionHandler(BaseConnectionHandler):
                                         await stream_writer.close()
                                     closed_streams.append(stream_type)
                                 elif stream_writer is not None:
-                                    # Send heartbeat (writer is guaranteed non-None
-                                    # here because reader_closed/writer_closed were
-                                    # both false).
-                                    hb_msg = ProtocolMessage(
-                                        message_type=MessageType.HEARTBEAT,
-                                        source="server",
-                                        payload={},
-                                        timestamp=time.time(),
-                                        sequence_id=0,
-                                    )
-
                                     try:
-                                        await stream_writer.send(hb_msg.to_bytes())
+                                        self._write_heartbeat(stream_writer, frame)
                                     except Exception as e:
                                         self._logger.warning(
                                             f"Heartbeat send failed on stream {stream_type} for client {client.get_net_id()} "

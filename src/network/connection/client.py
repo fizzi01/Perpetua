@@ -31,7 +31,7 @@ from model.connection import StreamWrapper, ClientConnection
 
 from network.data import SERVER_PEER_ID
 from network.data.exchange import MessageExchange, MessageExchangeConfig
-from network.protocol.message import MessageType, ProtocolMessage
+from network.protocol.message import MessageType
 from network.stream import StreamType
 
 from utils.crypto.identity import DeviceIdentity, device_id_from_der
@@ -806,22 +806,36 @@ class ConnectionHandler(BaseConnectionHandler):
                 if not self._command_stream or not await self._command_stream.is_open():
                     raise ConnectionResetError("Command stream closed")
 
-                # Send heartbeat message
-                # await self._msg_exchange.send_custom_message(message_type="HEARTBEAT", payload={})
                 # Get reader from client connection and check if eof is reached
                 if self._client_obj is None:
                     raise Exception("Client object is None during heartbeat")
 
                 c_conn = self._client_obj.get_connection()
+                frame = self._heartbeat_frame("client")
                 if c_conn is not None and c_conn.has_stream(StreamType.COMMAND):
                     command_reader = c_conn.get_reader(StreamType.COMMAND)
                     if command_reader is None or command_reader.is_closed():
                         raise ConnectionResetError("Command stream EOF reached")
 
+                    # The server sends on the command stream at every
+                    # heartbeat: silence means it is gone, even when TCP has
+                    # not noticed. Already past the threshold: no retries.
+                    silent = c_conn.silent_for(time.monotonic())
+                    if silent > self.silence_timeout:
+                        await self._handle_disconnection(
+                            err=ConnectionResetError(
+                                f"Nothing from the server for {silent:.1f}s"
+                            )
+                        )
+                        break
+                    self._write_heartbeat(c_conn.get_writer(StreamType.COMMAND), frame)
+
                 # st = c_conn.get_stream(StreamType.MOUSE)
                 # if dbg_b:
                 #     await st.close()
-                # Check others streams to handle reconnection
+                # Check others streams to handle reconnection. No heartbeat
+                # on them: we read them all the time, so a closed one shows
+                # here, and the server reads some only from the active client.
                 closed_streams: list[int] = []
                 for stream_type in self.open_streams:
                     if c_conn is not None and c_conn.has_stream(stream_type):
@@ -834,23 +848,6 @@ class ConnectionHandler(BaseConnectionHandler):
                             if stream_writer:
                                 await stream_writer.close()
                             closed_streams.append(stream_type)
-                        else:
-                            # Send heartbeat
-                            hb_msg = ProtocolMessage(
-                                message_type=MessageType.HEARTBEAT,
-                                source="server",
-                                payload={},
-                                timestamp=time.time(),
-                                sequence_id=0,
-                            )
-
-                            try:
-                                await stream_writer.send(hb_msg.to_bytes())
-                            except Exception as e:
-                                self._logger.warning(
-                                    f"Heartbeat send failed on stream {stream_type} ({e})"
-                                )
-                                closed_streams.append(stream_type)
 
                 # Attempt to reopen closed streams
                 if len(closed_streams) > 0:
