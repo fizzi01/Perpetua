@@ -116,7 +116,8 @@ Categories=Network;Utility;
 Keywords=mouse;keyboard;clipboard;sharing;kvm;
 EOF
 
-cat > "$STAGE/usr/share/metainfo/${APP_NAME}.metainfo.xml" <<EOF
+# Named after the component id, as the AppStream spec asks.
+cat > "$STAGE/usr/share/metainfo/${APP_ID}.metainfo.xml" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>${APP_ID}</id>
@@ -126,6 +127,10 @@ cat > "$STAGE/usr/share/metainfo/${APP_NAME}.metainfo.xml" <<EOF
   <project_license>GPL-3.0-or-later</project_license>
   <description><p>${DESCRIPTION_SHORT}.</p></description>
   <launchable type="desktop-id">${APP_ID}.desktop</launchable>
+  <categories>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
   <icon type="stock">${APP_NAME}</icon>
   <url type="homepage">${HOMEPAGE}</url>
   <provides><binary>${BINARY_NAME}</binary></provides>
@@ -226,7 +231,7 @@ ${INSTALL_PREFIX}
 /usr/share/applications/${APP_ID}.desktop
 /usr/share/icons/hicolor/256x256/apps/${APP_NAME}.png
 /usr/share/pixmaps/${APP_NAME}.png
-/usr/share/metainfo/${APP_NAME}.metainfo.xml
+/usr/share/metainfo/${APP_ID}.metainfo.xml
 EOF
 
   if [ -f "scripts/systemd/perpetua-daemon.service" ]; then

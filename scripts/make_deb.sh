@@ -154,7 +154,10 @@ parse_releases() {
       in_section=1
       body=""
     elif [ "$in_section" -eq 1 ] && [ -n "$line" ]; then
-      clean="$(echo "$line" | sed -E 's/^#+\s*//; s/^\*+\s*//; s/^-\s*//')"
+      # AppStream rejects plain-text URLs: drop the (#77) / (abc1234) reference
+      # links, keep the text of any other link, and drop markdown bold.
+      clean="$(echo "$line" | sed -E 's/^#+\s*//; s/^\*+\s*//; s/^-\s*//;
+        s/ ?\(\[[^]]*\]\([^)]*\)\)//g; s/\[([^]]*)\]\([^)]*\)/\1/g; s/\*\*//g')"
       [ -n "$clean" ] && body="${body} ${clean}"
     fi
   done < "$changelog"
@@ -173,7 +176,8 @@ else
   RELEASES="    <release version=\"${VERSION}\" date=\"$(date +%Y-%m-%d)\"/>"
 fi
 
-cat > "$DEB_ROOT/usr/share/metainfo/${APP_NAME}.metainfo.xml" <<EOF
+# Named after the component id, as the AppStream spec asks.
+cat > "$DEB_ROOT/usr/share/metainfo/${APP_ID}.metainfo.xml" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>${APP_ID}</id>
@@ -185,6 +189,10 @@ cat > "$DEB_ROOT/usr/share/metainfo/${APP_NAME}.metainfo.xml" <<EOF
     <p>${DESCRIPTION_SHORT}.</p>
   </description>
   <launchable type="desktop-id">${APP_ID}.desktop</launchable>
+  <categories>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
   <icon type="stock">${APP_NAME}</icon>
   <url type="homepage">${HOMEPAGE}</url>
   <provides>

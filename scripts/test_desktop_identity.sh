@@ -83,7 +83,7 @@ check() {  # name, command
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null
 apt-get install -y -qq --no-install-recommends xdg-desktop-portal dbus dbus-daemon \
-  libglib2.0-bin python3-gi gir1.2-glib-2.0 rpm2cpio cpio >/dev/null
+  libglib2.0-bin python3-gi gir1.2-glib-2.0 rpm2cpio cpio appstream >/dev/null
 
 install_payload() {  # kind -> unpacks into / (no maintainer scripts: udev is not the point)
   # Each payload on a clean slate, so none passes on another's leftovers.
@@ -103,9 +103,13 @@ for kind in deb rpm aur; do
   check "entry is named after the app id" "test -f '$entry'"
   check "no entry under the old name" "! test -e /usr/share/applications/perpetua.desktop"
   check "StartupWMClass is the app id" "grep -qx 'StartupWMClass=${APP_ID}' '$entry'"
-  if [ "$kind" != aur ] || ls /usr/share/metainfo/*.xml >/dev/null 2>&1; then
-    check "AppStream launchable is the entry" \
-      "grep -q '<launchable type=\"desktop-id\">${APP_ID}.desktop</launchable>' /usr/share/metainfo/*.xml"
+  metainfo="/usr/share/metainfo/${APP_ID}.metainfo.xml"
+  check "AppStream metainfo is named after the app id" "test -f '$metainfo'"
+  check "AppStream launchable is the entry" \
+    "grep -q '<launchable type=\"desktop-id\">${APP_ID}.desktop</launchable>' '$metainfo'"
+  # The AUR payload carries the stub's metainfo, not a real one.
+  if [ "$kind" != aur ]; then
+    check "appstreamcli accepts the metainfo" "appstreamcli validate --no-net '$metainfo'"
   fi
   # The Exec target must exist or GLib (and so the portal) ignores the entry.
   check "GLib resolves the entry" \
@@ -123,6 +127,8 @@ echo "==> running the AUR package() on a stub AppImage"
 # The stub mirrors make_appimage.sh's root entry; fail if that ever moves.
 grep -q 'cat > "$APPDIR/${APP_ID}.desktop"' scripts/make_appimage.sh || {
   echo "FAIL  make_appimage.sh no longer writes \${APP_ID}.desktop at the AppDir root"; exit 1; }
+grep -q 'cat > "$APPDIR/usr/share/metainfo/${APP_ID}.appdata.xml"' scripts/make_appimage.sh || {
+  echo "FAIL  make_appimage.sh no longer writes \${APP_ID}.appdata.xml"; exit 1; }
 cat > "$OUT/aur.sh" <<'AUR'
 set -euo pipefail
 APP_ID="$1"
@@ -137,7 +143,7 @@ mkdir -p \$r/usr/lib/Perpetua \$r/usr/share/icons/hicolor/256x256/apps \$r/usr/s
 printf '#!/bin/sh\nexit 0\n' > \$r/usr/lib/Perpetua/Perpetua
 touch \$r/usr/share/icons/hicolor/256x256/apps/perpetua.png
 printf '[Desktop Entry]\nType=Application\nName=Perpetua\nExec=perpetua\nIcon=perpetua\nStartupWMClass=${APP_ID}\n' > \$r/${APP_ID}.desktop
-printf '<component><launchable type="desktop-id">${APP_ID}.desktop</launchable></component>\n' > \$r/usr/share/metainfo/perpetua.metainfo.xml
+printf '<component><launchable type="desktop-id">${APP_ID}.desktop</launchable></component>\n' > \$r/usr/share/metainfo/${APP_ID}.appdata.xml
 STUB
 cd "$srcdir"
 package
