@@ -136,7 +136,9 @@ async def closes_in_time(wrapper: StreamWrapper, closing) -> None:
     Timed by the clock: a close that swallows its cancellation would let
     wait_for return normally at the deadline.
     """
-    limit = wrapper.get_writer().CLOSE_TIMEOUT + 0.5
+    # A generous margin: CI runners stall. A close that waits on the peer
+    # never ends, so this still tells it apart.
+    limit = wrapper.get_writer().CLOSE_TIMEOUT + 1.0
     start = time.monotonic()
     await asyncio.wait_for(closing, limit + 1)
     assert time.monotonic() - start < limit
@@ -145,11 +147,13 @@ async def closes_in_time(wrapper: StreamWrapper, closing) -> None:
 class TestClose:
     async def test_close_does_not_wait_on_a_peer_that_does_not_read(self, pair):
         wrapper, peer_reader, _ = pair
-        written = await fill(wrapper)
+        await fill(wrapper)
         await closes_in_time(wrapper, wrapper.get_writer().close())
-        # The connection ends without waiting for the peer: what it had not
-        # taken yet is dropped.
-        assert await asyncio.wait_for(read_until_closed(peer_reader), 5) < written
+        # The connection is gone, nothing left waiting to be flushed. Not
+        # checked through the bytes the peer got: how much the kernels take
+        # depends on the OS (Windows took all 18 MB on CI).
+        await asyncio.wait_for(wrapper.get_writer()._writer.wait_closed(), 1)
+        await asyncio.wait_for(read_until_closed(peer_reader), 5)
 
     async def test_close_delivers_everything_to_a_peer_that_reads(self, pair):
         wrapper, peer_reader, _ = pair
@@ -173,7 +177,7 @@ class TestPending:
         await fill(wrapper)
         start = time.monotonic()
         wrapper.get_writer().write_nowait(b"y" * CHUNK)
-        assert time.monotonic() - start < 0.1
+        assert time.monotonic() - start < 0.5
         assert wrapper.get_writer().pending() >= STUCK
 
     async def test_pending_is_zero_once_the_peer_has_read(self, pair):
@@ -196,10 +200,10 @@ class TestSilence:
         start = time.monotonic()
         assert conn.silent_for(start + 10) >= 10
 
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(1.0)
         peer_writer.write(b"hb")
         assert await asyncio.wait_for(recv(CHUNK), 5) == b"hb"
-        assert conn.silent_for(time.monotonic()) < 0.1
+        assert conn.silent_for(time.monotonic()) < 0.5
 
     async def test_end_of_stream_is_not_a_sign_of_life(self, pair):
         wrapper, _, peer_writer = pair

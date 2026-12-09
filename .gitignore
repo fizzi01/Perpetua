@@ -156,3 +156,4 @@ logo/**
 .tests/
 
 **/CLAUDE.md
+.claude/

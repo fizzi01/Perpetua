@@ -87,7 +87,11 @@ class StreamWrapper:
         async def close(self):
             try:
                 self._writer.close()
-                await asyncio.wait_for(self._writer.wait_closed(), self.CLOSE_TIMEOUT)
+                # Shielded: a timeout must not cancel the protocol's close
+                # future, or every later wait_closed() would raise.
+                await asyncio.wait_for(
+                    asyncio.shield(self._writer.wait_closed()), self.CLOSE_TIMEOUT
+                )
             except asyncio.TimeoutError:
                 # The peer does not take what is left: drop it.
                 self._writer.transport.abort()

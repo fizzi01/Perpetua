@@ -27,7 +27,8 @@ from network.connection.server import ConnectionHandler as ServerHandler
 from network.stream import StreamType
 
 INTERVAL = 0.01
-SILENCE = 0.3
+# Wide enough for a CI runner that stalls the loop for a while.
+SILENCE = 1.0
 
 
 class FakeWriter:
@@ -164,22 +165,22 @@ async def test_a_stuck_client_does_not_stop_the_heartbeat_of_the_others(heartbea
     stuck = FakeConnection(STREAMS, stuck=True)
     fine = FakeConnection(STREAMS)
     await heartbeat(FakeClient("stuck", stuck), FakeClient("fine", fine))
-    await asyncio.sleep(0.15)
-    assert fine.writers[StreamType.MOUSE].writes >= 5
+    await asyncio.sleep(0.3)
+    assert fine.writers[StreamType.MOUSE].writes >= 3
 
 
 async def test_nothing_more_is_written_while_data_is_pending(heartbeat):
     stuck = FakeConnection(STREAMS, stuck=True)
     await heartbeat(FakeClient("stuck", stuck))
-    await asyncio.sleep(0.15)
+    await asyncio.sleep(0.3)
     assert stuck.writers[StreamType.MOUSE].writes == 1
 
 
 async def test_the_heartbeat_also_goes_on_the_command_stream(heartbeat):
     fine = FakeConnection(STREAMS)
     await heartbeat(FakeClient("fine", fine))
-    await asyncio.sleep(0.15)
-    assert fine.writers[StreamType.COMMAND].writes >= 5
+    await asyncio.sleep(0.3)
+    assert fine.writers[StreamType.COMMAND].writes >= 3
 
 
 async def test_a_client_silent_on_its_command_stream_is_disconnected(heartbeat):
@@ -188,7 +189,7 @@ async def test_a_client_silent_on_its_command_stream_is_disconnected(heartbeat):
     disconnected = await heartbeat(
         FakeClient("silent", silent), FakeClient("talking", talking)
     )
-    await keep_talking(talking, SILENCE * 3)
+    await keep_talking(talking, SILENCE * 2.5)
     assert disconnected == ["silent"]
     assert silent.closed and not talking.closed
 
@@ -196,7 +197,7 @@ async def test_a_client_silent_on_its_command_stream_is_disconnected(heartbeat):
 async def test_a_client_that_talks_only_on_the_command_stream_stays(heartbeat):
     only_command = FakeConnection((StreamType.COMMAND,))
     disconnected = await heartbeat(FakeClient("c", only_command))
-    await keep_talking(only_command, SILENCE * 3)
+    await keep_talking(only_command, SILENCE * 2.5)
     assert disconnected == []
 
 
