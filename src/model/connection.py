@@ -16,7 +16,10 @@
 #
 
 import asyncio
+import time
 from typing import Tuple, Dict, Optional
+
+from network.stream import StreamType
 
 
 class StreamWrapper:
@@ -31,9 +34,26 @@ class StreamWrapper:
 
         def __init__(self, reader: asyncio.StreamReader):
             self._reader: asyncio.StreamReader = reader
+            self.last_data = 0.0  # monotonic time of the last read with data
 
         async def recv(self, size: int) -> bytes:
             return await self._reader.read(size)
+
+        async def _recv_marked(self, size: int) -> bytes:
+            data = await self._reader.read(size)
+            if data:
+                self.last_data = time.monotonic()
+            return data
+
+        def mark_reads(self) -> None:
+            """Keep ``last_data`` up to date from now on.
+
+            Only the stream that tells whether the peer is alive does this:
+            the others keep the plain ``recv``. Takes effect for callables
+            taken from ``recv`` after this call.
+            """
+            self.last_data = time.monotonic()
+            self.recv = self._recv_marked
 
         def close(self):
             self._reader.feed_eof()
@@ -46,6 +66,9 @@ class StreamWrapper:
         Wrapper for asyncio StreamWriter.
         """
 
+        # Longest wait for the peer to take what is still buffered on close.
+        CLOSE_TIMEOUT = 1.0
+
         def __init__(self, writer: asyncio.StreamWriter):
             self._writer: asyncio.StreamWriter = writer
 
@@ -53,10 +76,21 @@ class StreamWrapper:
             self._writer.write(data)
             await self._writer.drain()
 
+        def write_nowait(self, data: bytes) -> None:
+            """Buffer DATA without waiting for the peer to read it."""
+            self._writer.write(data)
+
+        def pending(self) -> int:
+            """Bytes written but not yet handed to the kernel."""
+            return self._writer.transport.get_write_buffer_size()
+
         async def close(self):
             try:
                 self._writer.close()
-                await self._writer.wait_closed()
+                await asyncio.wait_for(self._writer.wait_closed(), self.CLOSE_TIMEOUT)
+            except asyncio.TimeoutError:
+                # The peer does not take what is left: drop it.
+                self._writer.transport.abort()
             except (
                 BrokenPipeError,
                 ConnectionResetError,
@@ -159,6 +193,9 @@ class ClientConnection:
             has been closed.
     """
 
+    # The stream whose reads tell that the peer is alive.
+    LIVENESS_STREAM = StreamType.COMMAND
+
     def __init__(self, client_addr: Tuple[str, int]):
         self.client_addr = client_addr
         self.wrappers: Dict[int, StreamWrapper] = {}
@@ -189,6 +226,15 @@ class ClientConnection:
             self.wrappers[stream_type] = StreamWrapper(reader, writer)
         else:
             raise ValueError("Either stream or both reader and writer must be provided")
+        if stream_type == self.LIVENESS_STREAM:
+            self.wrappers[stream_type].get_reader().mark_reads()
+
+    def silent_for(self, now: float) -> float:
+        """Seconds up to NOW (monotonic) without data from the peer."""
+        stream = self.wrappers.get(self.LIVENESS_STREAM)
+        if stream is None:
+            return float("inf")
+        return now - stream.get_reader().last_data
 
     def get_reader(self, stream_type: int) -> Optional[StreamWrapper.StreamReader]:
         """
