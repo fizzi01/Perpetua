@@ -16,9 +16,12 @@
 #
 
 import asyncio
+import time
 from typing import Optional, Callable
 
 from model.client import ClientObj
+from model.connection import StreamWrapper
+from network.protocol.message import MessageType, ProtocolMessage
 
 
 class CallbackError(Exception):
@@ -31,6 +34,35 @@ class BaseConnectionHandler:
     """
     Base class for connection handlers.
     """
+
+    # A peer that sends nothing on its command stream for this long is gone.
+    # Never less than three heartbeats, for a long configured interval.
+    MIN_SILENCE_TIMEOUT = 5.0
+    heartbeat_interval: float
+
+    @property
+    def silence_timeout(self) -> float:
+        return max(self.MIN_SILENCE_TIMEOUT, 3 * self.heartbeat_interval)
+
+    @staticmethod
+    def _heartbeat_frame(source: str) -> bytes:
+        return ProtocolMessage(
+            message_type=MessageType.HEARTBEAT,
+            source=source,
+            payload={},
+            timestamp=time.time(),
+            sequence_id=0,
+        ).to_bytes()
+
+    @staticmethod
+    def _write_heartbeat(writer: "StreamWrapper.StreamWriter", frame: bytes) -> None:
+        """Write FRAME without waiting for the peer.
+
+        Skipped while earlier data is still pending: the peer has data in
+        flight already, and one more frame would only grow the buffer.
+        """
+        if writer.pending() == 0:
+            writer.write_nowait(frame)
 
     @staticmethod
     async def _invoke_callback(

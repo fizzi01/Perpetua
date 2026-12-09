@@ -1343,6 +1343,8 @@ class Server:
             event_bus=self.event_bus,
             handler_id="ServerClipboardStreamHandler",
             metrics_collector=self._metrics_collector,
+            # Only the latest copy matters to a client that falls behind.
+            client_buffer_size=1,
         )
 
         for stream_type, handler in self._stream_handlers.items():

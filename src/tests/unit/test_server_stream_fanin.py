@@ -26,6 +26,7 @@ from event import (
     BusEventType,
     ClientConnectedEvent,
     ClientDisconnectedEvent,
+    ClientStreamReconnectedEvent,
     CommandEvent,
     CrossScreenCommandEvent,
 )
@@ -440,8 +441,11 @@ class BrokenWriter(FakeWriter):
         raise ConnectionResetError("peer reset")
 
 
-async def clipboard_hub(*peers: Peer):
-    """The server's clipboard stream; returns it and what it delivered locally."""
+async def clipboard_hub(*peers: Peer, start: bool = True, **options):
+    """The server's clipboard stream; returns it and what it delivered locally.
+
+    OPTIONS go to the handler.
+    """
     bus, clients = AsyncEventBus(), ClientsManager()
     for p in peers:
         clients.add_client(p.client)
@@ -450,14 +454,17 @@ async def clipboard_hub(*peers: Peer):
         clients=clients,
         event_bus=bus,
         handler_id="TestClipboard",
+        **options,
     )
+    handler.bus = bus
     delivered: list[str] = []
 
     async def on_clip(message):
         delivered.append(message.payload["content"])
 
     handler.register_receive_callback(on_clip, MessageType.CLIPBOARD)
-    await handler.start()
+    if start:
+        await handler.start()
     for p in peers:
         await bus.dispatch(
             BusEventType.CLIENT_CONNECTED, ClientConnectedEvent(client_uid=p.client.uid)
@@ -541,3 +548,188 @@ async def test_a_client_that_resets_does_not_stop_forwarding_to_the_others():
 
     assert [p["content"] for p in received(c)] == ["from-a", "from-server"]
     assert [p["content"] for p in received(a)] == ["from-server"]
+
+
+def contents(peer: Peer) -> list[str]:
+    return [p["content"] for p in received(peer)]
+
+
+async def server_copies(handler, *texts: str) -> None:
+    for text in texts:
+        await handler.send({"content": text, "content_type": "text"})
+
+
+async def test_a_client_that_stops_reading_does_not_stop_the_others():
+    a = Peer("a", StreamType.CLIPBOARD, "left")
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=GatedWriter())
+    c = Peer("c", StreamType.CLIPBOARD, "top")
+    handler, delivered = await clipboard_hub(a, b, c)
+    expected = []
+    try:
+        for i in range(50):
+            await server_copies(handler, f"s{i}")
+            copy_on(a, f"a{i}")
+            expected += [f"s{i}", f"a{i}"]
+            # Each copy is read before the next, as a user copies.
+            assert await wait_until(lambda: len(delivered) == i + 1)
+        assert await wait_until(lambda: len(received(c)) == 100)
+    finally:
+        await handler.stop()
+
+    assert contents(c) == expected
+    assert delivered == [f"a{i}" for i in range(50)]
+
+
+async def test_the_reader_never_waits_for_a_client_that_does_not_read():
+    a = Peer("a", StreamType.CLIPBOARD, "left")
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=GatedWriter())
+    handler, delivered = await clipboard_hub(a, b, buffer_size=4)
+    try:
+        for i in range(20):
+            copy_on(a, f"a{i}")
+            assert await wait_until(lambda: len(delivered) == i + 1)
+    finally:
+        await handler.stop()
+
+
+def alive_senders(name: str) -> list[asyncio.Task]:
+    return [t for t in asyncio.all_tasks() if t.get_name() == name and not t.done()]
+
+
+async def stuck_after_first(handler, b: Peer, *texts: str) -> None:
+    """The server copies TEXTS; B takes the first, then stops reading."""
+    await server_copies(handler, texts[0])
+    assert await wait_until(lambda: len(b.writer.frames) == 1)
+    await server_copies(handler, *texts[1:])
+
+
+async def test_a_client_that_falls_behind_loses_only_the_oldest():
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=GatedWriter())
+    handler, _ = await clipboard_hub(b, client_buffer_size=3)
+    try:
+        await stuck_after_first(handler, b, *(f"s{i}" for i in range(10)))
+        b.writer.gate.set()
+        assert await wait_until(lambda: len(b.writer.frames) == 4)
+        await asyncio.sleep(0.05)
+    finally:
+        await handler.stop()
+
+    assert contents(b) == ["s0", "s7", "s8", "s9"]
+
+
+async def test_with_room_for_one_a_late_client_gets_only_the_last():
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=GatedWriter())
+    handler, _ = await clipboard_hub(b, client_buffer_size=1)
+    try:
+        await stuck_after_first(handler, b, *(f"s{i}" for i in range(10)))
+        b.writer.gate.set()
+        assert await wait_until(lambda: len(b.writer.frames) == 2)
+        await asyncio.sleep(0.05)
+    finally:
+        await handler.stop()
+
+    assert contents(b) == ["s0", "s9"]
+
+
+async def test_a_disconnected_client_gets_nothing_of_what_was_waiting():
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=GatedWriter())
+    c = Peer("c", StreamType.CLIPBOARD, "top")
+    handler, _ = await clipboard_hub(b, c)
+    try:
+        await stuck_after_first(handler, b, "s0", "s1", "s2")
+        await handler.bus.dispatch(
+            BusEventType.CLIENT_DISCONNECTED, ClientDisconnectedEvent(client_uid="b")
+        )
+        await server_copies(handler, "s3")
+        await asyncio.sleep(0)
+        # Nothing keeps running for a client that is gone.
+        assert alive_senders("TestClipboard:b") == []
+        b.writer.gate.set()
+        assert await wait_until(lambda: len(received(c)) == 4)
+        await asyncio.sleep(0.05)
+    finally:
+        await handler.stop()
+
+    assert contents(b) == ["s0"]
+    assert contents(c) == ["s0", "s1", "s2", "s3"]
+
+
+async def test_a_reopened_stream_starts_clean():
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=GatedWriter())
+    handler, _ = await clipboard_hub(b)
+    try:
+        await stuck_after_first(handler, b, "s0", "s1", "s2")
+        await handler.bus.dispatch(
+            BusEventType.CLIENT_STREAM_RECONNECTED,
+            ClientStreamReconnectedEvent(
+                client_uid="b", streams=[StreamType.CLIPBOARD]
+            ),
+        )
+        b.writer.gate.set()
+        await server_copies(handler, "s3")
+        assert await wait_until(lambda: len(b.writer.frames) == 2)
+        await asyncio.sleep(0.05)
+    finally:
+        await handler.stop()
+
+    assert contents(b) == ["s0", "s3"]
+
+
+async def test_flush_waits_for_every_client():
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=GatedWriter())
+    c = Peer("c", StreamType.CLIPBOARD, "top")
+    handler, _ = await clipboard_hub(b, c)
+    try:
+        await server_copies(handler, "s0")
+        assert await handler.flush(timeout=0.2) is False
+        b.writer.gate.set()
+        assert await handler.flush(timeout=1.0) is True
+        assert contents(b) == contents(c) == ["s0"]
+    finally:
+        await handler.stop()
+
+
+async def test_stop_leaves_no_sender_behind():
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=GatedWriter())
+    handler, _ = await clipboard_hub(b)
+    await stuck_after_first(handler, b, "s0", "s1")
+    await handler.stop()
+    # The handler names its senders after itself.
+    left = [t.get_name() for t in asyncio.all_tasks() if not t.done()]
+    assert [n for n in left if n.startswith("TestClipboard")] == []
+
+
+class FailingOnceWriter(FakeWriter):
+    """A client whose first write fails; the later ones go through."""
+
+    def __init__(self):
+        super().__init__()
+        self.failed = False
+
+    def write(self, data: bytes) -> None:
+        if not self.failed:
+            self.failed = True
+            raise ConnectionResetError("peer reset")
+        super().write(data)
+
+
+async def test_a_failed_send_does_not_hold_back_what_follows():
+    b = Peer("b", StreamType.CLIPBOARD, "right", writer=FailingOnceWriter())
+    handler, _ = await clipboard_hub(b)
+    try:
+        await server_copies(handler, "s0", "s1")
+        assert await wait_until(lambda: contents(b) == ["s1"])
+    finally:
+        await handler.stop()
+
+
+async def test_a_hub_not_started_sends_nothing():
+    b = Peer("b", StreamType.CLIPBOARD, "right")
+    handler, _ = await clipboard_hub(b, start=False)
+    try:
+        assert handler.send_nowait({"content": "s0", "content_type": "text"}) is False
+        await asyncio.sleep(0.05)
+    finally:
+        await handler.stop()
+
+    assert received(b) == []

@@ -15,7 +15,9 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-from typing import Any, NamedTuple, Optional
+import asyncio
+from collections import deque
+from typing import Any, Optional
 
 from network.data import MissingTransportError
 from network.data.exchange import MessageExchange, MessageExchangeConfig
@@ -278,16 +280,15 @@ class BidirectionalStreamHandler(_PerClientStreamHandler):
         return self.active_client_uid in self._attached
 
 
-class _Outgoing(NamedTuple):
-    data: Any
-    exclude: Optional[str] = None  # the client it came from
-
-
 class MulticastStreamHandler(_PerClientStreamHandler):
     """
     Broadcasts to every connected client (not only the active one) and
     receives from any of them. It is a hub: what a client sends also goes
     out to the other clients.
+
+    Each client has its own queue and its own sender, which runs only while
+    that queue has items: a client that does not read holds up only itself.
+    A full queue drops its oldest item.
     """
 
     def __init__(
@@ -299,6 +300,7 @@ class MulticastStreamHandler(_PerClientStreamHandler):
         source: str = "server",
         metrics_collector: Optional[MetricsCollector] = None,
         buffer_size: int = 1000,
+        client_buffer_size: Optional[int] = None,
     ):
         """
         Args:
@@ -312,6 +314,9 @@ class MulticastStreamHandler(_PerClientStreamHandler):
                 stream type.
             source (str): Identifier specifying the source of the stream,
                 defaults to "server".
+            client_buffer_size (Optional[int]): Items waiting for one client;
+                past it the oldest is dropped. 1 keeps only the latest.
+                Defaults to ``buffer_size``.
         """
         super().__init__(
             stream_type=stream_type,
@@ -319,49 +324,102 @@ class MulticastStreamHandler(_PerClientStreamHandler):
             event_bus=event_bus,
             handler_id=handler_id,
             source=source,
-            sender=True,
+            sender=False,
             metrics_collector=metrics_collector,
             buffer_size=buffer_size,
         )
+        self._client_buffer_size = client_buffer_size or buffer_size
+        self._pending: dict[str, deque] = {}
+        self._senders: dict[str, asyncio.Task] = {}
+
+    async def _attach(self, client_uid: str) -> bool:
+        attached = await super()._attach(client_uid)
+        if attached:
+            # A new or reopened stream starts clean: what waited is stale.
+            self._drop(client_uid)
+            self._pending[client_uid] = deque(maxlen=self._client_buffer_size)
+        return attached
 
     async def _on_client_disconnected(self, data: Optional[ClientDisconnectedEvent]):
         await super()._on_client_disconnected(data)
-        if not self._attached:
-            # Nobody left: don't hand stale data to the next client.
-            self._notify_send_not_ready()
-            self._clear_buffer()
+        if data is not None:
+            self._drop(data.client_uid)
+
+    def _drop(self, client_uid: str) -> None:
+        """Forget what waits for the client and stop its sender."""
+        self._pending.pop(client_uid, None)
+        sender = self._senders.pop(client_uid, None)
+        if sender is not None:
+            sender.cancel()
+
+    def _clear_buffer(self):
+        for queue in self._pending.values():
+            queue.clear()
 
     def register_receive_callback(self, receive_callback, message_type: str):
         async def forward_and_deliver(message):
-            # Queued, not written here: a slow client must not stall this
-            # reader, and forwards keep their order with the server's sends.
-            await self._send_queue.put(_Outgoing(message.payload, message.source))
+            self._publish(message.payload, exclude=message.source)
             await receive_callback(message)
 
         super().register_receive_callback(forward_and_deliver, message_type)
 
     async def send(self, data: Any):
-        await super().send(_Outgoing(data))
+        self._publish(data)
 
     def send_nowait(self, data: Any) -> bool:
-        return super().send_nowait(_Outgoing(data))
+        return self._publish(data)
 
-    def _send_clause(self) -> bool:
-        return bool(self._attached)
-
-    async def _send_logic(self):
-        item = await self._send_queue.get()
-        data = item.data
+    def _publish(self, data: Any, exclude: Optional[str] = None) -> bool:
+        """Queue DATA for every client but EXCLUDE (the one it came from)."""
+        if not self._active:
+            return False
         if not isinstance(data, dict) and hasattr(data, "to_dict"):
             data = data.to_dict()
-        # One client failing must not cost the others their copy.
-        for uid in sorted(self._attached - {item.exclude}):
-            try:
-                await self.msg_exchange.send_stream_type_message(
-                    stream_type=self.stream_type,
-                    source=self.source,
-                    route=uid,
-                    **data,
+        for uid, queue in self._pending.items():
+            if uid == exclude:
+                continue
+            if len(queue) == queue.maxlen:
+                self._logger.debug("Client behind, oldest dropped", client=uid)
+            queue.append(data)
+            if uid not in self._senders:
+                self._senders[uid] = asyncio.create_task(
+                    self._send_to(uid, queue), name=f"{self.handler_id}:{uid}"
                 )
-            except (MissingTransportError, ConnectionError) as e:
-                self._logger.debug("Client skipped", client=uid, error=repr(e))
+        return True
+
+    async def _send_to(self, uid: str, queue: deque) -> None:
+        """Send what waits for one client, then end."""
+        try:
+            while queue:
+                data = queue.popleft()
+                try:
+                    await self.msg_exchange.send_stream_type_message(
+                        stream_type=self.stream_type,
+                        source=self.source,
+                        route=uid,
+                        **data,
+                    )
+                except (MissingTransportError, ConnectionError) as e:
+                    self._logger.debug("Client skipped", client=uid, error=repr(e))
+                except Exception as e:
+                    self._logger.error("Send failed", client=uid, error=repr(e))
+        finally:
+            if self._senders.get(uid) is asyncio.current_task():
+                del self._senders[uid]
+
+    async def flush(self, timeout: float = 1.0) -> bool:
+        """Wait until every client has been sent what waited for it."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while self._senders:
+            if not self._active or loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.01)
+        return True
+
+    async def stop(self):
+        senders = list(self._senders.values())
+        for uid in list(self._pending):
+            self._drop(uid)
+        await asyncio.gather(*senders, return_exceptions=True)
+        await super().stop()
