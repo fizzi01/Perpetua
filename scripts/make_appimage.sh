@@ -258,7 +258,8 @@ EOF
 cp "$APPDIR/${APP_ID}.desktop" "$APPDIR/usr/share/applications/${APP_ID}.desktop"
 
 # ── AppStream metainfo ────────────────────────────────────────────────────────
-cat > "$APPDIR/usr/share/metainfo/${APP_NAME}.metainfo.xml" <<EOF
+# appimagetool looks for exactly <desktop id>.appdata.xml and validates it.
+cat > "$APPDIR/usr/share/metainfo/${APP_ID}.appdata.xml" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>${APP_ID}</id>
@@ -268,6 +269,10 @@ cat > "$APPDIR/usr/share/metainfo/${APP_NAME}.metainfo.xml" <<EOF
   <project_license>GPL-3.0-or-later</project_license>
   <description><p>${DESCRIPTION_SHORT}.</p></description>
   <launchable type="desktop-id">${APP_ID}.desktop</launchable>
+  <categories>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
   <url type="homepage">${HOMEPAGE}</url>
   <provides><binary>${BINARY_NAME}</binary></provides>
   <releases>

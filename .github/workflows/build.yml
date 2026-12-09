@@ -229,9 +229,11 @@ jobs:
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             automake libtool fakeroot patchelf \
             python3.12 python3.12-venv python3.12-dev python3-pip pipx \
-            libei1 kbd
+            libei1 kbd appstream
           # Build deps: make_appimage.sh copies them into the bundle. Nothing
           # links against them, so the -dev packages don't pull them in.
+          # appstream: appimagetool validates the metainfo only if
+          # appstreamcli is on PATH, and fails the build on an invalid one.
           # Node ${{ env.NODE_VERSION }} from NodeSource (the apt default is
           # too old for the Tauri JS toolchain we use).
           curl -fsSL https://deb.nodesource.com/setup_${{ env.NODE_VERSION }}.x | bash -
