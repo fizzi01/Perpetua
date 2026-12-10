@@ -261,25 +261,6 @@ class Client:
             self._logger.error("Error saving configuration", error=str(e))
             return False
 
-    async def load_config(self) -> bool:
-        """
-        Load configuration from file.
-
-        Returns:
-            True if loaded successfully, False otherwise
-        """
-        try:
-            if await self.config.load():
-                self._logger.set_level(self.config.log_level)
-                self._logger.info("Configuration loaded successfully")
-                return True
-            else:
-                self._logger.warning("Configuration file not found")
-                return False
-        except Exception as e:
-            self._logger.error("Error loading configuration", error=str(e))
-            return False
-
     # ==================== Certificate Management ====================
 
     def enable_ssl(self) -> bool:
