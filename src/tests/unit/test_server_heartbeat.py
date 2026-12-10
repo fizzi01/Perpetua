@@ -99,13 +99,7 @@ class FakeClient:
     def __init__(self, uid, conn):
         self.uid = uid
         self.is_connected = True
-        self._conn = conn
-
-    def get_connection(self):
-        return self._conn
-
-    def set_connection(self, connection):
-        self._conn = connection
+        self.conn = conn
 
     def get_net_id(self):
         return self.uid
@@ -130,14 +124,19 @@ STREAMS = (StreamType.COMMAND, StreamType.MOUSE, StreamType.CLIPBOARD)
 
 @pytest.fixture
 def heartbeat():
-    """Run the server heartbeat over the given clients; yields disconnections."""
+    """Run the server heartbeat over the given clients.
+
+    Yields the disconnections and the open connections by uid.
+    """
     tasks = []
 
     async def start(*clients):
         disconnected = []
+        connections = {c.uid: c.conn for c in clients}
         handler = ServerHandler(
             heartbeat_interval=INTERVAL,
             allowlist=FakeClients(*clients),
+            connections=connections,
             disconnected_callback=lambda client, streams: disconnected.append(
                 client.uid
             ),
@@ -145,7 +144,7 @@ def heartbeat():
         handler.MIN_SILENCE_TIMEOUT = SILENCE
         handler._running = True
         tasks.append((handler, asyncio.ensure_future(handler._heartbeat_loop())))
-        return disconnected
+        return disconnected, connections
 
     yield start
     for handler, task in tasks:
@@ -186,7 +185,7 @@ async def test_the_heartbeat_also_goes_on_the_command_stream(heartbeat):
 async def test_a_client_silent_on_its_command_stream_is_disconnected(heartbeat):
     silent = FakeConnection(STREAMS)
     talking = FakeConnection(STREAMS)
-    disconnected = await heartbeat(
+    disconnected, _ = await heartbeat(
         FakeClient("silent", silent), FakeClient("talking", talking)
     )
     await keep_talking(talking, SILENCE * 2.5)
@@ -196,9 +195,20 @@ async def test_a_client_silent_on_its_command_stream_is_disconnected(heartbeat):
 
 async def test_a_client_that_talks_only_on_the_command_stream_stays(heartbeat):
     only_command = FakeConnection((StreamType.COMMAND,))
-    disconnected = await heartbeat(FakeClient("c", only_command))
+    disconnected, _ = await heartbeat(FakeClient("c", only_command))
     await keep_talking(only_command, SILENCE * 2.5)
     assert disconnected == []
+
+
+async def test_a_disconnected_client_leaves_the_open_connections(heartbeat):
+    silent = FakeConnection(STREAMS)
+    talking = FakeConnection(STREAMS)
+    disconnected, connections = await heartbeat(
+        FakeClient("silent", silent), FakeClient("talking", talking)
+    )
+    await keep_talking(talking, SILENCE * 2.5)
+    assert disconnected == ["silent"]
+    assert connections == {"talking": talking}
 
 
 def test_silence_waits_at_least_three_heartbeats():

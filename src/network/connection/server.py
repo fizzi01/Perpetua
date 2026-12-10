@@ -39,7 +39,7 @@ from utils.logging import Logger, get_logger
 from utils.net import BIND_ALL, set_socket_nodelay
 
 from .handler import CallbackError, BaseConnectionHandler
-from .streams import StreamWrapper, ClientConnection
+from .streams import ClientConnection, Connections, StreamWrapper
 from .listener import DataListener, PairingCallback
 
 
@@ -79,6 +79,7 @@ class ConnectionHandler(BaseConnectionHandler):
         port: int = 5001,
         heartbeat_interval: int = 2,
         allowlist: Optional[ClientsManager] = None,
+        connections: Optional[Connections] = None,
         identity: Optional[DeviceIdentity] = None,
         trust: Optional[TrustStore] = None,
         ssl_enabled: bool = False,
@@ -96,6 +97,8 @@ class ConnectionHandler(BaseConnectionHandler):
         if ssl_enabled and (identity is None or trust is None):
             raise ValueError("SSL is enabled but no device identity provided")
         self.clients = allowlist if allowlist is not None else ClientsManager()
+        # Open connections by device id, shared with the stream handlers.
+        self.connections: Connections = connections if connections is not None else {}
 
         self.connected_callback = connected_callback
         self.disconnected_callback = disconnected_callback
@@ -231,16 +234,10 @@ class ConnectionHandler(BaseConnectionHandler):
         """
         Forced disconnection of a specific client.
         """
-        if client.is_connected and client.get_connection() is not None:
+        conn = self.connections.get(client.uid)
+        if client.is_connected and conn is not None:
             try:
-                conn = client.get_connection()
-                if conn is not None:
-                    await conn.wait_closed()
-                else:
-                    self._logger.warning(
-                        "Connection missing during forced disconnection",
-                        client=client.to_dict(),
-                    )
+                await conn.wait_closed()
                 await asyncio.sleep(0.1)  # Small delay to ensure closure
                 self._logger.log(
                     f"Force disconnected client {client.get_net_id()}", Logger.INFO
@@ -251,7 +248,7 @@ class ConnectionHandler(BaseConnectionHandler):
                     Logger.ERROR,
                 )
             client.is_connected = False
-            client.set_connection(None)
+            self.connections.pop(client.uid, None)
             self.clients.update_client(client)
 
             try:
@@ -630,7 +627,7 @@ class ConnectionHandler(BaseConnectionHandler):
 
                 conn = ClientConnection(client_addr)
                 conn.add_stream(stream_type=StreamType.COMMAND, stream=cur_stream)
-                client.set_connection(connection=conn)
+                self.connections[client.uid] = conn
 
                 # Accetta stream aggiuntivi richiesti dal client
                 if requested_streams:
@@ -663,7 +660,7 @@ class ConnectionHandler(BaseConnectionHandler):
 
                 if self.connected_callback:
                     try:
-                        c_conn = client.get_connection()
+                        c_conn = self.connections.get(client.uid)
                         c_streams = []
                         if c_conn is not None:
                             c_streams = c_conn.get_available_stream_types()
@@ -756,7 +753,7 @@ class ConnectionHandler(BaseConnectionHandler):
                 # the listener already wrapped this connection in mutual TLS at
                 # accept, so the stream transport is encrypted end-to-end.
 
-                conn = client.get_connection()
+                conn = self.connections.get(client.uid)
                 if conn is None:
                     raise ConnectionError("Client connection lost during handshake")
 
@@ -765,7 +762,6 @@ class ConnectionHandler(BaseConnectionHandler):
                     reader=stream_reader,
                     writer=stream_writer,
                 )
-                client.set_connection(connection=conn)
                 client.open_streams[stream_type] = stream_addr[1]
 
                 self._logger.log(
@@ -822,7 +818,7 @@ class ConnectionHandler(BaseConnectionHandler):
         client.is_connected = False
 
         try:
-            conn = client.get_connection()
+            conn = self.connections.get(client.uid)
             if conn is not None:
                 await conn.wait_closed()
         except Exception as e:
@@ -830,7 +826,7 @@ class ConnectionHandler(BaseConnectionHandler):
                 f"Error while waiting for client {client.get_net_id()} connection to close ({e})"
             )
 
-        client.set_connection(None)
+        self.connections.pop(client.uid, None)
         self.clients.update_client(client)
 
         try:
@@ -865,12 +861,9 @@ class ConnectionHandler(BaseConnectionHandler):
                     if client.uid not in heartbeat_trials:
                         heartbeat_trials[client.uid] = 0
 
-                    if client.is_connected and client.get_connection() is not None:
+                    client_conn = self.connections.get(client.uid)
+                    if client.is_connected and client_conn is not None:
                         try:
-                            client_conn = client.get_connection()
-                            if client_conn is None:
-                                raise ConnectionResetError("No connection found")
-
                             if not await client_conn.is_open():
                                 raise ConnectionResetError("Connection is closed")
 

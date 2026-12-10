@@ -22,6 +22,7 @@ from typing import Any, Optional
 from network.data import MissingTransportError
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from model.client import ClientsManager
+from network.connection.streams import Connections
 
 from event.bus import EventBus
 from event import (
@@ -163,7 +164,7 @@ class _PerClientStreamHandler(_ServerStreamHandler):
     async def _attach(self, client_uid: str) -> bool:
         """Point the client's transport at its current stream."""
         client = self.clients.get_client(uid=client_uid)
-        conn = client.get_connection() if client is not None else None
+        conn = self.connections.get(client_uid) if client is not None else None
         stream = conn.get_stream(self.stream_type) if conn is not None else None
         if stream is None:
             return False
@@ -216,6 +217,7 @@ class BidirectionalStreamHandler(_PerClientStreamHandler):
         self,
         stream_type: int,
         clients: ClientsManager,
+        connections: Connections,
         event_bus: EventBus,
         handler_id: Optional[str] = None,
         source: str = "server",
@@ -227,6 +229,7 @@ class BidirectionalStreamHandler(_PerClientStreamHandler):
         Args:
             stream_type: (int): Represents the type of the stream being managed.
             clients: (ClientsManager): Instance managing client connections and their state.
+            connections: (Connections): Open connections by peer id, read only.
             event_bus: (EventBus): Centralized event bus for subscribing and broadcasting events.
             handler_id: (Optional[str]): Unique identifier for the handler; defaults to a derived
                 value based on class name and stream type if not provided.
@@ -238,6 +241,7 @@ class BidirectionalStreamHandler(_PerClientStreamHandler):
         super().__init__(
             stream_type=stream_type,
             clients=clients,
+            connections=connections,
             event_bus=event_bus,
             handler_id=handler_id,
             source=source,
@@ -295,6 +299,7 @@ class MulticastStreamHandler(_PerClientStreamHandler):
         self,
         stream_type: int,
         clients: ClientsManager,
+        connections: Connections,
         event_bus: EventBus,
         handler_id: Optional[str] = None,
         source: str = "server",
@@ -307,6 +312,7 @@ class MulticastStreamHandler(_PerClientStreamHandler):
             stream_type (int): The type of stream being used.
             clients (ClientsManager): Manager for handling clients in the
                 system.
+            connections (Connections): Open connections by peer id, read only.
             event_bus (EventBus): EventBus instance for subscribing to and
                 publishing events.
             handler_id (Optional[str]): Optional ID for the handler. If not
@@ -321,6 +327,7 @@ class MulticastStreamHandler(_PerClientStreamHandler):
         super().__init__(
             stream_type=stream_type,
             clients=clients,
+            connections=connections,
             event_bus=event_bus,
             handler_id=handler_id,
             source=source,

@@ -24,6 +24,7 @@ import time
 import pytest
 
 from network.connection.client import ConnectionHandler as ClientHandler
+from network.data import SERVER_PEER_ID
 from network.stream import StreamType
 
 INTERVAL = 0.01
@@ -99,12 +100,6 @@ class FakeConnection:
 class FakeClient:
     is_connected = True
 
-    def __init__(self, conn):
-        self.conn = conn
-
-    def get_connection(self):
-        return self.conn
-
 
 class FakeClients:
     def update_client(self, client):
@@ -120,7 +115,7 @@ def heartbeat():
     tasks = []
 
     async def start(conn: FakeConnection):
-        seen = {"disconnected": 0, "reopened": []}
+        seen = {"disconnected": 0, "reopened": [], "connections": {}}
 
         def disconnected(client):
             seen["disconnected"] += 1
@@ -128,6 +123,7 @@ def heartbeat():
         handler = ClientHandler(
             heartbeat_interval=INTERVAL,
             clients=FakeClients(),
+            connections=seen["connections"],
             open_streams=[s for s in DATA if conn.has_stream(s)],
             disconnected_callback=disconnected,
         )
@@ -140,7 +136,8 @@ def heartbeat():
 
         handler._open_additional_streams = reopen
         handler._command_stream = conn
-        handler._client_obj = FakeClient(conn)
+        handler.connections[SERVER_PEER_ID] = conn
+        handler._client_obj = FakeClient()
         handler._running = handler._connected = True
         tasks.append((handler, asyncio.ensure_future(handler._heartbeat_loop())))
         return seen
@@ -204,6 +201,14 @@ async def test_a_silent_server_means_disconnection(heartbeat):
     await asyncio.sleep(SILENCE * 2.5)
     assert seen["disconnected"] == 1
     assert conn.closed
+
+
+async def test_a_disconnection_leaves_no_connection_behind(heartbeat):
+    conn = FakeConnection((StreamType.COMMAND, *DATA))
+    seen = await heartbeat(conn)
+    await asyncio.sleep(SILENCE * 2.5)
+    assert seen["disconnected"] == 1
+    assert seen["connections"] == {}
 
 
 async def test_a_server_that_talks_keeps_the_connection(heartbeat):

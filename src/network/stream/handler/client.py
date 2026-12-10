@@ -20,6 +20,7 @@ from typing import Optional
 from event.bus import EventBus
 from event import ClientActiveEvent, ClientStreamReconnectedEvent
 from model.client import ClientsManager
+from network.connection.streams import Connections
 
 from utils.metrics import MetricsCollector
 
@@ -115,6 +116,7 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
         self,
         stream_type: int,
         clients: ClientsManager,
+        connections: Connections,
         event_bus: EventBus,
         handler_id: Optional[str] = None,
         active_only: bool = False,
@@ -127,6 +129,7 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
         Args:
             stream_type (int): Indicates the type of the stream.
             clients (ClientsManager): Manages client connections and interactions.
+            connections (Connections): Open connections by peer id, read only.
             event_bus (EventBus): The event handling system to subscribe and listen for events.
             handler_id (Optional[str]): Unique identifier for the handler. If not provided, it
                 generates one based on the stream type and class name.
@@ -137,6 +140,7 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
         super().__init__(
             stream_type=stream_type,
             clients=clients,
+            connections=connections,
             event_bus=event_bus,
             handler_id=handler_id,
             active_only=active_only,

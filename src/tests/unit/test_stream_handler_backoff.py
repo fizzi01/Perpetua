@@ -58,6 +58,7 @@ def _build(cls, clients, event_bus):
     handler = cls(
         stream_type=StreamType.MOUSE,
         clients=clients,
+        connections={},
         event_bus=event_bus,
         handler_id=f"test-{cls.__name__}",
     )
