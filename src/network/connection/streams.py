@@ -344,4 +344,4 @@ class ClientConnection:
 # Open connections by peer id: the device id on the server, SERVER_PEER_ID on
 # the client. The service creates one and shares it: the connection handler
 # writes it, the stream handlers read it.
-Connections = Dict[str, ClientConnection]
+Connections = dict[str, ClientConnection]

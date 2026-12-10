@@ -98,7 +98,9 @@ class ConnectionHandler(BaseConnectionHandler):
             raise ValueError("SSL is enabled but no device identity provided")
         self.clients = allowlist if allowlist is not None else ClientsManager()
         # Open connections by device id, shared with the stream handlers.
-        self.connections: Connections = connections if connections is not None else {}
+        self.connections: Connections = (
+            connections if connections is not None else Connections()
+        )
 
         self.connected_callback = connected_callback
         self.disconnected_callback = disconnected_callback

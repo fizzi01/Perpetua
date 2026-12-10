@@ -24,6 +24,7 @@ import time
 import pytest
 
 from network.connection.server import ConnectionHandler as ServerHandler
+from network.connection.streams import Connections
 from network.stream import StreamType
 
 INTERVAL = 0.01
@@ -132,7 +133,7 @@ def heartbeat():
 
     async def start(*clients):
         disconnected = []
-        connections = {c.uid: c.conn for c in clients}
+        connections = Connections({c.uid: c.conn for c in clients})
         handler = ServerHandler(
             heartbeat_interval=INTERVAL,
             allowlist=FakeClients(*clients),

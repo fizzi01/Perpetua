@@ -171,7 +171,9 @@ class ConnectionHandler(BaseConnectionHandler):
             clients if clients is not None else ClientsManager(client_mode=True)
         )
         # The connection to the server, under SERVER_PEER_ID.
-        self.connections: Connections = connections if connections is not None else {}
+        self.connections: Connections = (
+            connections if connections is not None else Connections()
+        )
 
         self.open_streams = open_streams if open_streams is not None else []
 

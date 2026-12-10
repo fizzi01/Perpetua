@@ -34,7 +34,7 @@ from event import (
 from event.bus import AsyncEventBus
 from model.client import ClientObj, ClientsManager
 from model.monitor import MonitorInfo
-from network.connection.streams import ClientConnection, StreamWrapper
+from network.connection.streams import ClientConnection, Connections, StreamWrapper
 from network.protocol.message import MessageBuilder, MessageType, ProtocolMessage
 from network.stream import StreamType
 from network.stream.handler.server import (
@@ -89,8 +89,8 @@ class Peer:
         )
 
 
-def connections_of(*peers: Peer) -> dict:
-    return {p.client.uid: p.conn for p in peers}
+def connections_of(*peers: Peer) -> Connections:
+    return Connections({p.client.uid: p.conn for p in peers})
 
 
 async def wait_until(predicate, timeout: float = 1.0) -> bool:

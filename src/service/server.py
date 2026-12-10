@@ -176,7 +176,7 @@ class Server:
         # Open connections by device id: the connection handler writes it,
         # the stream handlers read it. Both are rebuilt at every start; stop
         # empties it (every client is disconnected).
-        self._connections: Connections = {}
+        self._connections: Connections = Connections()
         self._components = {}
         self._running = False
 

@@ -24,6 +24,7 @@ import time
 import pytest
 
 from network.connection.client import ConnectionHandler as ClientHandler
+from network.connection.streams import Connections
 from network.data import SERVER_PEER_ID
 from network.stream import StreamType
 
@@ -115,7 +116,7 @@ def heartbeat():
     tasks = []
 
     async def start(conn: FakeConnection):
-        seen = {"disconnected": 0, "reopened": [], "connections": {}}
+        seen = {"disconnected": 0, "reopened": [], "connections": Connections()}
 
         def disconnected(client):
             seen["disconnected"] += 1

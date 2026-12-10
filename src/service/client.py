@@ -142,7 +142,7 @@ class Client:
         self._stream_handlers: Dict[int, StreamHandler] = {}
         # The connection to the server: the connection handler writes it, the
         # stream handlers read it.
-        self._connections: Connections = {}
+        self._connections: Connections = Connections()
 
         # Components registry
         self._components = {}
