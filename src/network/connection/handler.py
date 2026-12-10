@@ -20,7 +20,7 @@ import time
 from typing import Optional, Callable
 
 from model.client import ClientObj
-from model.connection import StreamWrapper
+from .streams import StreamWrapper
 from network.protocol.message import MessageType, ProtocolMessage
 
 

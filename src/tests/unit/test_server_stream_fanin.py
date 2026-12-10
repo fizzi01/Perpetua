@@ -33,7 +33,7 @@ from event import (
 from event.bus import AsyncEventBus
 from model.client import ClientObj, ClientsManager
 from model.monitor import MonitorInfo
-from model.connection import ClientConnection, StreamWrapper
+from network.connection.streams import ClientConnection, StreamWrapper
 from network.protocol.message import MessageBuilder, MessageType, ProtocolMessage
 from network.stream import StreamType
 from network.stream.handler.server import (

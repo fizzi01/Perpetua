@@ -24,7 +24,7 @@ import ssl
 import pytest
 
 from model.client import ClientObj, ClientsManager
-from model.connection import StreamWrapper
+from network.connection.streams import StreamWrapper
 from network.connection.client import ConnectionHandler as ClientHandler
 from network.connection.client import StaleCertificateError
 from network.connection.server import ConnectionHandler as ServerHandler

@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from model.connection import ClientConnection, StreamWrapper
+from network.connection.streams import ClientConnection, StreamWrapper
 from network.stream import StreamType
 
 CHUNK = 64 * 1024
