@@ -108,8 +108,9 @@ class TokenStore:
         return data if isinstance(data, dict) else {}
 
     def _write(self, data: dict) -> None:
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        atomic_write_text(self.path, json.dumps(data, indent=2), mode=0o600)
+        atomic_write_text(
+            self.path, json.dumps(data, indent=2), mode=0o600, make_parents=True
+        )
 
     def load(self, portal: str, current_app_id: str | None) -> str | None:
         with self._lock:

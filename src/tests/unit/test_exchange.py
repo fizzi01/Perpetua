@@ -213,3 +213,11 @@ class TestMessageExchange:
 
         msg2 = ProtocolMessage.from_bytes(send_cb2.call_args[0][0])
         assert msg2.target == "client2"
+
+
+def test_chunking_defaults():
+    config = MessageExchangeConfig()
+
+    assert config.max_chunk_size == 1024
+    assert config.max_delay_tolerance == 0.1
+    assert config.auto_chunk is True

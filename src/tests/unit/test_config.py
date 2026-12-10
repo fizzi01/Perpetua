@@ -21,14 +21,17 @@ Tests ApplicationConfig, ServerConfig, and ClientConfig classes.
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+import asyncio
 import json
 import msgspec.json
 import os
+import sys
 
 import pytest
 
 from config import ApplicationConfig, ServerConfig, ClientConfig, ServerInfo
 from model.client import ClientObj
+from utils.net import BIND_ALL
 
 _encoder = msgspec.json.Encoder()
 _decoder = msgspec.json.Decoder()
@@ -51,8 +54,6 @@ class TestApplicationConfig:
         assert config.main_path != ""
         assert config.ssl_path == "ssl/"
         assert config.config_path == "config/"
-        assert config.max_chunk_size == 1024
-        assert config.max_delay_tolerance == 0.1
 
     def test_set_save_path_creates_directory(self, temp_dir):
         """Test that set_save_path creates directory if it doesn't exist."""
@@ -269,39 +270,20 @@ class TestServerConfigAdvertise:
 
         assert reloaded.host == "10.0.0.1"
 
-    def test_a_bound_address_advertises_only_itself(self, server_config):
-        """Anything else would point clients at an address the socket is not
-        listening on."""
-        server_config.host = "10.0.0.1"
-
-        assert server_config.get_advertise_addresses([]) == ["10.0.0.1"]
-
-    def test_legacy_wildcard_host_means_every_interface(self, server_config):
+    def test_legacy_wildcard_host_loads_as_bind_all(self, server_config):
         """No migration step: the value 1.6.0 already stored reads correctly."""
-        from utils.net._base import LocalInterface
-
-        ifaces = [
-            LocalInterface("en0", "Wi-Fi", "192.168.1.20", 24, "192.168.1.0/24", True),
-            LocalInterface("eth1", "Ethernet", "10.0.0.1", 24, "10.0.0.0/24", False),
-        ]
         server_config.from_dict({"host": "0.0.0.0"})
 
-        assert server_config.get_advertise_addresses(ifaces) == [
-            "192.168.1.20",
-            "10.0.0.1",
-        ]
+        assert server_config.host == BIND_ALL
 
-    def test_legacy_concrete_host_selects_that_interface(self, server_config):
+    def test_legacy_concrete_host_loads_as_an_explicit_pick(self, server_config):
         """The value the GUI bug used to persist now reads as an explicit pick."""
-        from utils.net._base import LocalInterface
-
-        ifaces = [
-            LocalInterface("en0", "Wi-Fi", "192.168.1.20", 24, "192.168.1.0/24", True),
-            LocalInterface("eth1", "Ethernet", "10.0.0.1", 24, "10.0.0.0/24", False),
-        ]
         server_config.from_dict({"host": "10.0.0.1"})
 
-        assert server_config.get_advertise_addresses(ifaces)[0] == "10.0.0.1"
+        assert server_config.host == "10.0.0.1"
+
+    def test_default_host_binds_every_interface(self, server_config):
+        assert server_config.host == BIND_ALL
 
 
 # ============================================================================
@@ -360,7 +342,7 @@ class TestConfigCacheInvalidation:
 
     async def test_save_invalidates_cache(self, server_config, temp_dir):
         """After save() the cached parse for the same file is dropped."""
-        from config import _config_cache
+        from config.store import _config_cache
 
         config_file = os.path.join(str(temp_dir), "cache_inval.json")
         server_config.set_connection_params(host="1.2.3.4", port=4242)
@@ -399,7 +381,11 @@ class TestConfigCacheInvalidation:
 
     def test_cache_evicts_lru_when_over_capacity(self, server_config, temp_dir):
         """OrderedDict eviction kicks in once `_CONFIG_CACHE_MAX` is exceeded."""
-        from config import _CONFIG_CACHE_MAX, _config_cache, _get_cached_or_load_sync
+        from config.store import (
+            _CONFIG_CACHE_MAX,
+            _config_cache,
+            _get_cached_or_load_sync,
+        )
 
         _config_cache.clear()
 
@@ -420,7 +406,7 @@ class TestConfigCacheInvalidation:
 
     def test_cache_hit_promotes_entry(self, temp_dir):
         """Touching an entry moves it to most-recently-used end of the LRU."""
-        from config import _config_cache, _get_cached_or_load_sync
+        from config.store import _config_cache, _get_cached_or_load_sync
 
         _config_cache.clear()
 
@@ -720,3 +706,126 @@ class TestRuntimePathsAreInstanceScoped:
         cfg.set_save_path(str(temp_dir))
 
         assert cfg.get_default_log_file() is None
+
+
+# ============================================================================
+# Test the shared config file: every section goes through one write path
+# ============================================================================
+
+
+@pytest.mark.anyio
+class TestSharedConfigFileWrites:
+    """The server, client and general sections live in one file."""
+
+    async def test_concurrent_section_saves_keep_every_section(
+        self, app_config, temp_dir
+    ):
+        config_file = os.path.join(str(temp_dir), "shared.json")
+        server = ServerConfig(app_config, config_file)
+        client = ClientConfig(app_config, config_file)
+
+        for i in range(20):
+            server.set_connection_params(port=10000 + i)
+            client.set_hostname(f"client-{i}")
+
+            await asyncio.gather(server.save(), client.save())
+
+            with open(config_file) as f:
+                saved = json.load(f)
+            assert saved[app_config.server_key]["port"] == 10000 + i
+            assert saved[app_config.client_key]["client_hostname"] == f"client-{i}"
+
+    async def test_concurrent_saves_leave_no_temp_files(self, app_config, temp_dir):
+        config_dir = temp_dir / "cfg"
+        config_file = str(config_dir / "config.json")
+        configs = [ServerConfig(app_config, config_file) for _ in range(4)]
+
+        await asyncio.gather(*(c.save() for c in configs))
+
+        assert os.listdir(config_dir) == ["config.json"]
+
+    async def test_unreadable_file_is_backed_up_before_save(
+        self, server_config, temp_dir
+    ):
+        config_dir = temp_dir / "cfg"
+        config_dir.mkdir()
+        config_file = config_dir / "config.json"
+        original = b'{"client": {"client_hostname": "kept"'
+        config_file.write_bytes(original)
+
+        await server_config.save(str(config_file))
+
+        backups = [
+            p for p in config_dir.iterdir() if p.name.startswith("config.json.corrupt-")
+        ]
+        assert len(backups) == 1
+        assert backups[0].read_bytes() == original
+        saved = json.loads(config_file.read_text())
+        assert server_config.app_config.server_key in saved
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="POSIX permissions, not enforced for root",
+    )
+    async def test_save_refuses_a_file_it_cannot_read(self, server_config, temp_dir):
+        config_file = temp_dir / "config.json"
+        original = b'{"client": {"client_hostname": "kept"}}'
+        config_file.write_bytes(original)
+        config_file.chmod(0)
+        try:
+            with pytest.raises(IOError):
+                await server_config.save(str(config_file))
+        finally:
+            config_file.chmod(0o600)
+
+        assert config_file.read_bytes() == original
+
+    def test_init_config_file_never_leaves_a_partial_file(self, temp_dir, monkeypatch):
+        cfg = ApplicationConfig(auto_init=False)
+        cfg.set_save_path(str(temp_dir))
+
+        def crash_before_rename(_src, _dst):
+            raise OSError("simulated crash before rename")
+
+        monkeypatch.setattr(os, "replace", crash_before_rename)
+
+        assert cfg.init_config_file() is False
+        config_dir = cfg.get_config_dir()
+        assert not os.path.isdir(config_dir) or os.listdir(config_dir) == []
+
+
+# ============================================================================
+# Test the obsolete ``general`` section: written by earlier versions, never read
+# ============================================================================
+
+
+@pytest.mark.anyio
+class TestObsoleteGeneralSection:
+    async def test_save_drops_the_general_section(self, server_config, temp_dir):
+        config_file = temp_dir / "config.json"
+        config_file.write_text(
+            json.dumps(
+                {
+                    "general": {"default_port": 1234},
+                    "client": {"client_hostname": "kept"},
+                }
+            )
+        )
+
+        await server_config.save(str(config_file))
+
+        saved = json.loads(config_file.read_text())
+        assert "general" not in saved
+        assert saved["client"] == {"client_hostname": "kept"}
+        assert server_config.app_config.server_key in saved
+
+    def test_new_config_has_only_server_and_client(self, temp_dir):
+        cfg = ApplicationConfig(auto_init=False)
+        cfg.set_save_path(str(temp_dir))
+
+        assert cfg.init_config_file() is True
+
+        config_file = os.path.join(cfg.get_config_dir(), cfg.config_file)
+        with open(config_file) as f:
+            saved = json.load(f)
+        assert sorted(saved) == sorted([cfg.server_key, cfg.client_key])

@@ -46,6 +46,9 @@ from utils.cli import DaemonArguments
 from utils.permissions import PermissionChecker
 from utils.permissions._base import PermissionResult, PermissionStatus, PermissionType
 from utils.runtime import (
+    DAEMON_SOCKET_NAME,
+    DAEMON_TCP_HOST,
+    DEFAULT_DAEMON_PORT,
     env_endpoint_override,
     endpoint_to_socket_path,
     format_tcp_endpoint,
@@ -243,14 +246,14 @@ class Daemon:
     """
 
     if IS_WINDOWS:
-        DEFAULT_SOCKET_PATH = f"127.0.0.1:{ApplicationConfig.DEFAULT_DAEMON_PORT}"
+        DEFAULT_SOCKET_PATH = f"{DAEMON_TCP_HOST}:{DEFAULT_DAEMON_PORT}"
     else:
         # Unix socket lives under $XDG_RUNTIME_DIR on Linux (tmpfs, per-session)
         # and falls back to the state dir if that's not available; macOS keeps
         # the historical location under ~/Library/Caches/Perpetua.
         DEFAULT_SOCKET_PATH: str = path.join(
             ApplicationConfig.get_runtime_path(),
-            ApplicationConfig.DEFAULT_UNIX_SOCK_NAME,
+            DAEMON_SOCKET_NAME,
         )
 
     MAX_CONNECTIONS = 1
@@ -826,8 +829,8 @@ class Daemon:
             host, port_str = self.socket_path.split(":", 1)
             preferred_port = int(port_str)
         else:
-            host = "127.0.0.1"
-            preferred_port = ApplicationConfig.DEFAULT_DAEMON_PORT
+            host = DAEMON_TCP_HOST
+            preferred_port = DEFAULT_DAEMON_PORT
 
         self._logger.debug(
             f"Checking if daemon is already running on {host}:{preferred_port}..."
@@ -2032,7 +2035,10 @@ class Daemon:
         """
         command = DaemonCommand.LIST_NETWORK_INTERFACES.value
         try:
-            from utils.net import list_local_interfaces_async
+            from utils.net import (
+                list_local_interfaces_async,
+                resolve_advertise_addresses,
+            )
 
             # Include link-local: a direct cable with no DHCP lands on
             # 169.254/16, and omitting it would hide the very interface a
@@ -2040,7 +2046,7 @@ class Daemon:
             interfaces = await list_local_interfaces_async(include_unusable=True)
             selected = self._server_config.host if self._server_config else None
             advertised = (
-                self._server_config.get_advertise_addresses()
+                resolve_advertise_addresses(self._server_config.host)
                 if self._server_config
                 else []
             )

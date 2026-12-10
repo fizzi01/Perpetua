@@ -85,7 +85,11 @@ from input.clipboard import ClipboardListener, ClipboardController
 
 from utils import BackgroundTasks
 from utils.metrics import PerformanceMonitor
-from utils.net import list_local_interfaces_async
+from utils.net import (
+    is_bind_all,
+    list_local_interfaces_async,
+    resolve_advertise_addresses,
+)
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import CertificateSharing
 from utils.crypto.trust import ROLE_CLIENT, TrustStore
@@ -893,7 +897,7 @@ class Server:
             on the machine used to be reported as a port conflict, which sent
             the admin changing a port that was never the problem.
         """
-        bind_host = host if host and host != "0.0.0.0" else ""
+        bind_host = "" if is_bind_all(host) else host
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 if sys.platform != "win32":
@@ -921,9 +925,7 @@ class Server:
         # Enumerate once, up front, and thread this snapshot through both the
         # certificate SAN and the mDNS record below.
         self._iface_snapshot = await list_local_interfaces_async(include_unusable=True)
-        self._advertised_addresses = self.config.get_advertise_addresses(
-            self._iface_snapshot
-        )
+        self._advertised_addresses = self._advertise_addresses(self._iface_snapshot)
 
         # Refuse to start if the port is taken. Unlike the pairing port, this
         # one is published over mDNS and baked into client configs — a silent
@@ -1007,7 +1009,7 @@ class Server:
 
         # One enumeration, reused for the SAN check above and the record
         # below, so the certificate and the advertisement can never disagree.
-        addresses = self._advertised_addresses or self.config.get_advertise_addresses(
+        addresses = self._advertised_addresses or self._advertise_addresses(
             self._iface_snapshot
         )
         self._advertised_addresses = addresses
@@ -1111,10 +1113,19 @@ class Server:
             except Exception as e:  # noqa: BLE001 - a bad tick must not kill the loop
                 self._logger.warning("Advertise refresh failed", error=str(e))
 
+    def _advertise_addresses(self, interfaces: Optional[list] = None) -> list[str]:
+        """Addresses to advertise over mDNS and put in the certificate SAN.
+
+        Derived from the bind address: the server is reachable only where it
+        is bound. Pass the interface snapshot so the SAN and the mDNS record
+        come from the same enumeration.
+        """
+        return resolve_advertise_addresses(self.config.host, interfaces)
+
     async def refresh_advertisement(self, force: bool = False) -> None:
         """Re-resolve the advertised addresses and re-announce them."""
         interfaces = await list_local_interfaces_async(include_unusable=True)
-        addresses = self.config.get_advertise_addresses(interfaces)
+        addresses = self._advertise_addresses(interfaces)
         if not addresses:
             self._logger.warning("No usable address to advertise; keeping previous")
             return

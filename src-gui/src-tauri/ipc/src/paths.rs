@@ -42,6 +42,7 @@ pub const APP_DIR: &str = "perpetua";
 #[cfg(target_os = "linux")]
 pub const LEGACY_LINUX_APP_DIR: &str = ".perpetua";
 
+// Must match DAEMON_SOCKET_NAME in src/utils/runtime.py.
 #[cfg(unix)]
 pub const DAEMON_SOCKET: &str = "perpetua_daemon.sock";
 

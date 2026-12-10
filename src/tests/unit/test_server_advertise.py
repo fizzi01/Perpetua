@@ -184,7 +184,7 @@ class TestAdvertisingFollowsTheBind:
         server = _make_server(app_config, server_config)
         server.config.host = "0.0.0.0"
 
-        assert server.config.get_advertise_addresses(TWO_LINKS) == [
+        assert server._advertise_addresses(TWO_LINKS) == [
             "192.168.1.20",
             "10.0.0.1",
         ]
@@ -195,7 +195,7 @@ class TestAdvertisingFollowsTheBind:
         server = _make_server(app_config, server_config)
         server.config.host = "10.0.0.1"
 
-        assert server.config.get_advertise_addresses(TWO_LINKS) == ["10.0.0.1"]
+        assert server._advertise_addresses(TWO_LINKS) == ["10.0.0.1"]
 
     def test_wildcard_never_advertises_loopback(self, app_config, server_config):
         """Automatic selection filters; it has no way to know loopback was
@@ -204,7 +204,7 @@ class TestAdvertisingFollowsTheBind:
         server.config.host = "0.0.0.0"
         ifaces = TWO_LINKS + [_iface("127.0.0.1", "lo0")]
 
-        assert "127.0.0.1" not in server.config.get_advertise_addresses(ifaces)
+        assert "127.0.0.1" not in server._advertise_addresses(ifaces)
 
     def test_a_pinned_loopback_is_advertised(self, app_config, server_config):
         """An explicit pick is intent, and the bind succeeded, so the address
@@ -212,7 +212,7 @@ class TestAdvertisingFollowsTheBind:
         server = _make_server(app_config, server_config)
         server.config.host = "127.0.0.1"
 
-        assert server.config.get_advertise_addresses(TWO_LINKS) == ["127.0.0.1"]
+        assert server._advertise_addresses(TWO_LINKS) == ["127.0.0.1"]
 
     def test_resolution_needs_no_enumeration_when_pinned(
         self, app_config, server_config, monkeypatch
@@ -228,7 +228,7 @@ class TestAdvertisingFollowsTheBind:
 
         monkeypatch.setattr("utils.net.list_local_interfaces", _boom)
 
-        assert server.config.get_advertise_addresses() == ["10.0.0.1"]
+        assert server._advertise_addresses() == ["10.0.0.1"]
 
 
 class TestStartWiring:

@@ -16,11 +16,11 @@
 
 """Regression tests for the legacy ``~/.perpetua`` -> XDG config migration.
 
-The migration lives in ``ApplicationConfig._migrate_legacy_linux_layout`` and
-is platform-independent logic (it operates on the paths it's handed), so these
-tests exercise it directly regardless of the host OS. The headline regression:
-the guard must NOT instantiate ``ApplicationConfig()`` (which would create the
-new config as a side effect and silently defeat the migration).
+The migration lives in ``config.paths.migrate_legacy_linux_layout`` and
+operates on the paths it's handed. The headline regression: the user's config
+must be moved, never replaced by a freshly created default (creating
+``ApplicationConfig()`` first would write one and silently defeat the
+migration; ``config.paths`` does not depend on it for that reason).
 """
 
 import os
@@ -28,11 +28,10 @@ import sys
 
 import pytest
 
-import config as config_module
-from config import ApplicationConfig
+from config import paths
 
 # The ``~/.perpetua`` -> XDG migration is a Linux-only concern: only
-# ``get_main_path`` on Linux ever calls ``_migrate_legacy_linux_layout``.
+# ``paths.main_dir`` on Linux ever calls ``migrate_legacy_linux_layout``.
 # macOS/Windows keep their historical per-OS layout (Library/Caches,
 # %LOCALAPPDATA%) and never migrate, so this suite runs on Linux only.
 pytestmark = pytest.mark.skipif(
@@ -44,9 +43,9 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture
 def reset_migration_flag():
     """The migration is one-shot per process; reset the flag around each test."""
-    config_module._legacy_linux_migration_done = False
+    paths._legacy_linux_migration_done = False
     yield
-    config_module._legacy_linux_migration_done = False
+    paths._legacy_linux_migration_done = False
 
 
 def _write(path: str, content: str) -> None:
@@ -68,7 +67,7 @@ def test_legacy_config_is_migrated(tmp_path, monkeypatch, reset_migration_flag):
     new_config_dir = home / ".config" / "perpetua"
     state_dir = home / ".local" / "state" / "perpetua"
 
-    ApplicationConfig._migrate_legacy_linux_layout(str(new_config_dir), str(state_dir))
+    paths.migrate_legacy_linux_layout(str(new_config_dir), str(state_dir))
 
     migrated = new_config_dir / "config" / "config.json"
     assert migrated.is_file(), "config was not migrated to the XDG dir"
@@ -90,7 +89,7 @@ def test_migration_skips_when_new_config_exists(
     new_config_dir = home / ".config" / "perpetua"
     _write(str(new_config_dir / "config" / "config.json"), "already-here")
 
-    ApplicationConfig._migrate_legacy_linux_layout(str(new_config_dir), str(home))
+    paths.migrate_legacy_linux_layout(str(new_config_dir), str(home))
 
     # New config untouched; legacy still present for manual recovery.
     assert (new_config_dir / "config" / "config.json").read_text() == "already-here"
@@ -102,6 +101,6 @@ def test_migration_is_noop_without_legacy(tmp_path, monkeypatch, reset_migration
     monkeypatch.setenv("HOME", str(tmp_path))
     new_config_dir = tmp_path / ".config" / "perpetua"
 
-    ApplicationConfig._migrate_legacy_linux_layout(str(new_config_dir), str(tmp_path))
+    paths.migrate_legacy_linux_layout(str(new_config_dir), str(tmp_path))
 
     assert not new_config_dir.exists()
