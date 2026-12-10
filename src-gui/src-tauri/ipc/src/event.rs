@@ -181,7 +181,6 @@ pub enum CommandType {
     GetClientConfig,
     SetClientConfig,
     SaveConfig,
-    ReloadConfig,
 
     // Stream management
     EnableStream,

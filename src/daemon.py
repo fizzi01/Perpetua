@@ -107,7 +107,6 @@ class DaemonCommand(StrEnum):
     GET_CLIENT_CONFIG = "get_client_config"
     SET_CLIENT_CONFIG = "set_client_config"
     SAVE_CONFIG = "save_config"
-    RELOAD_CONFIG = "reload_config"
 
     # Stream management
     ENABLE_STREAM = "enable_stream"
@@ -1878,30 +1877,6 @@ class Daemon:
 
             await self._notification_manager.notify_command_success(
                 command, f"Configuration saved ({config_type})"
-            )
-        except Exception as e:
-            await self._notification_manager.notify_command_error(command, f"{str(e)}")
-
-    @CommandHandler.register(DaemonCommand.RELOAD_CONFIG)
-    async def _handle_reload_config(self, params: Dict[str, Any]) -> None:
-        """Reload configurations from disk."""
-        command = DaemonCommand.RELOAD_CONFIG.value
-
-        try:
-            config_type = params.get("type", "both")
-
-            if config_type in ("server", "both"):
-                if not self._server_config:
-                    raise Exception("Server configuration not initialized")
-                await self._server_config.load()
-
-            if config_type in ("client", "both"):
-                if not self._client_config:
-                    raise Exception("Client configuration not initialized")
-                await self._client_config.load()
-
-            await self._notification_manager.notify_command_success(
-                command, f"Configuration reloaded ({config_type})"
             )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
