@@ -26,7 +26,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Optional, Dict, Callable, Awaitable, Tuple
 
-from config import ApplicationConfig, ClientConfig
+from config import ApplicationConfig, ClientConfig, ServerInfo
 from model.client import ClientObj, ClientsManager
 from event.bus import AsyncEventBus
 from event.notification import (
@@ -710,7 +710,7 @@ class Client:
         host = self.config.get_server_host() or self.config.get_server_hostname()
         if not host:
             return None
-        return host, self.config.get_server_port() or ClientConfig.DEFAULT_SERVER_PORT
+        return host, self.config.get_server_port() or ServerInfo.DEFAULT_PORT
 
     def _service_name(self, host: str) -> Optional[str]:
         """Name advertised over mDNS for a server address, if known."""

@@ -28,7 +28,6 @@ from dataclasses import dataclass
 from time import monotonic, time
 from typing import Callable, Dict, Optional, Any, List, Coroutine
 
-from config import ApplicationConfig
 from network.data import MissingTransportError
 from network.protocol.message import ProtocolMessage, MessageBuilder
 from network.stream import StreamType
@@ -67,9 +66,9 @@ class MessageExchangeConfig:
             message exchange.
     """
 
-    max_delay_tolerance: float = ApplicationConfig.max_delay_tolerance
-    max_chunk_size: int = ApplicationConfig.max_chunk_size  # bytes
-    auto_chunk: bool = ApplicationConfig.auto_chunk
+    max_delay_tolerance: float = 0.1
+    max_chunk_size: int = 1024  # bytes
+    auto_chunk: bool = True
     auto_dispatch: bool = True
     receive_buffer_size: int = 65536  # bytes for asyncio receive buffer
     multicast: bool = False  # Whether to use multicast transport

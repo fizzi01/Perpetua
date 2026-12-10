@@ -79,8 +79,6 @@ class ServerInfo:
 class ClientConfig(ConfigSection):
     """Client settings, persisted under the ``client`` key."""
 
-    DEFAULT_SERVER_HOST = ServerInfo.DEFAULT_HOST
-    DEFAULT_SERVER_PORT = ServerInfo.DEFAULT_PORT
     DEFAULT_HEARTBEAT_INTERVAL = ServerInfo.DEFAULT_HEARTBEAT_INTERVAL
     DEFAULT_LOG_LEVEL = ApplicationConfig.DEFAULT_LOG_LEVEL
 

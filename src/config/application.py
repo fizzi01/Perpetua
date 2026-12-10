@@ -49,18 +49,10 @@ class ApplicationConfig:
     server_key: ClassVar[str] = "server"
     client_key: ClassVar[str] = "client"
 
-    # Data exchange params
-    max_chunk_size: ClassVar[int] = 1024  # 1 KB
-    max_delay_tolerance: ClassVar[float] = 0.1
-    auto_chunk: ClassVar[bool] = True
-
-    DEFAULT_HOST: ClassVar[str] = "0.0.0.0"
     DEFAULT_PORT: ClassVar[int] = 55655
-    DEFAULT_DAEMON_PORT: ClassVar[int] = DEFAULT_PORT - 3
     DEFAULT_HEARTBEAT_INTERVAL: ClassVar[int] = 1
     DEFAULT_LOG_LEVEL: ClassVar[int] = Logger.INFO
 
-    DEFAULT_UNIX_SOCK_NAME: ClassVar[str] = f"{service_name.lower()}_daemon.sock"
     # None logs to the terminal only (``--log-terminal``).
     DEFAULT_LOG_FILE: ClassVar[str | None] = paths.LOG_FILE
 

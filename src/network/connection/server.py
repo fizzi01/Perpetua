@@ -37,7 +37,7 @@ from utils.crypto.identity import DeviceIdentity
 from utils.crypto.tls import build_context
 from utils.crypto.trust import TrustStore
 from utils.logging import Logger, get_logger
-from utils.net import set_socket_nodelay
+from utils.net import BIND_ALL, set_socket_nodelay
 
 from .handler import CallbackError, BaseConnectionHandler
 from .listener import DataListener, PairingCallback
@@ -75,7 +75,7 @@ class ConnectionHandler(BaseConnectionHandler):
         connected_callback: Optional[Callable[["ClientObj", list[int]], Any]] = None,
         disconnected_callback: Optional[Callable[["ClientObj", list[int]], Any]] = None,
         reconnected_callback: Optional[Callable[["ClientObj", list[int]], Any]] = None,
-        host: str = "0.0.0.0",
+        host: str = BIND_ALL,
         port: int = 5001,
         heartbeat_interval: int = 2,
         allowlist: Optional[ClientsManager] = None,

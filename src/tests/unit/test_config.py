@@ -31,6 +31,7 @@ import pytest
 
 from config import ApplicationConfig, ServerConfig, ClientConfig, ServerInfo
 from model.client import ClientObj
+from utils.net import BIND_ALL
 
 _encoder = msgspec.json.Encoder()
 _decoder = msgspec.json.Decoder()
@@ -53,8 +54,6 @@ class TestApplicationConfig:
         assert config.main_path != ""
         assert config.ssl_path == "ssl/"
         assert config.config_path == "config/"
-        assert config.max_chunk_size == 1024
-        assert config.max_delay_tolerance == 0.1
 
     def test_set_save_path_creates_directory(self, temp_dir):
         """Test that set_save_path creates directory if it doesn't exist."""
@@ -271,39 +270,20 @@ class TestServerConfigAdvertise:
 
         assert reloaded.host == "10.0.0.1"
 
-    def test_a_bound_address_advertises_only_itself(self, server_config):
-        """Anything else would point clients at an address the socket is not
-        listening on."""
-        server_config.host = "10.0.0.1"
-
-        assert server_config.get_advertise_addresses([]) == ["10.0.0.1"]
-
-    def test_legacy_wildcard_host_means_every_interface(self, server_config):
+    def test_legacy_wildcard_host_loads_as_bind_all(self, server_config):
         """No migration step: the value 1.6.0 already stored reads correctly."""
-        from utils.net._base import LocalInterface
-
-        ifaces = [
-            LocalInterface("en0", "Wi-Fi", "192.168.1.20", 24, "192.168.1.0/24", True),
-            LocalInterface("eth1", "Ethernet", "10.0.0.1", 24, "10.0.0.0/24", False),
-        ]
         server_config.from_dict({"host": "0.0.0.0"})
 
-        assert server_config.get_advertise_addresses(ifaces) == [
-            "192.168.1.20",
-            "10.0.0.1",
-        ]
+        assert server_config.host == BIND_ALL
 
-    def test_legacy_concrete_host_selects_that_interface(self, server_config):
+    def test_legacy_concrete_host_loads_as_an_explicit_pick(self, server_config):
         """The value the GUI bug used to persist now reads as an explicit pick."""
-        from utils.net._base import LocalInterface
-
-        ifaces = [
-            LocalInterface("en0", "Wi-Fi", "192.168.1.20", 24, "192.168.1.0/24", True),
-            LocalInterface("eth1", "Ethernet", "10.0.0.1", 24, "10.0.0.0/24", False),
-        ]
         server_config.from_dict({"host": "10.0.0.1"})
 
-        assert server_config.get_advertise_addresses(ifaces)[0] == "10.0.0.1"
+        assert server_config.host == "10.0.0.1"
+
+    def test_default_host_binds_every_interface(self, server_config):
+        assert server_config.host == BIND_ALL
 
 
 # ============================================================================

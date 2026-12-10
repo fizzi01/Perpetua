@@ -22,7 +22,7 @@ from config.application import ApplicationConfig
 from config.store import ConfigSection
 from model.client import ClientObj, ClientsManager
 from utils.logging import get_logger
-from utils.net import normalize_bind_host, resolve_advertise_addresses
+from utils.net import BIND_ALL, normalize_bind_host
 
 _log = get_logger("Config")
 
@@ -30,7 +30,7 @@ _log = get_logger("Config")
 class ServerConfig(ConfigSection):
     """Server settings, persisted under the ``server`` key."""
 
-    DEFAULT_HOST = ApplicationConfig.DEFAULT_HOST
+    DEFAULT_HOST = BIND_ALL
     DEFAULT_PORT = ApplicationConfig.DEFAULT_PORT
     DEFAULT_HEARTBEAT_INTERVAL = ApplicationConfig.DEFAULT_HEARTBEAT_INTERVAL
     DEFAULT_LOG_LEVEL = ApplicationConfig.DEFAULT_LOG_LEVEL
@@ -60,20 +60,6 @@ class ServerConfig(ConfigSection):
         self.log_level: int = self.DEFAULT_LOG_LEVEL
         self.clients_manager: ClientsManager = ClientsManager()
         self.uid: str | None = None
-
-    def get_advertise_addresses(self, interfaces: list | None = None) -> list[str]:
-        """Addresses to advertise over mDNS and put in the certificate SAN.
-
-        Derived from ``host``: the server is reachable only where it is bound.
-        "0.0.0.0" (the default) expands to every usable address on the machine.
-
-        :param interfaces: snapshot from ``utils.net.list_local_interfaces``.
-            Pass one so the SAN and the mDNS record are derived from the same
-            enumeration and cannot diverge across a link flap.
-        :return: never raises; [] means "no usable address right now", which
-            callers treat as "skip, retry later".
-        """
-        return resolve_advertise_addresses(self.host, interfaces)
 
     # SSL
     def enable_ssl(self) -> None:

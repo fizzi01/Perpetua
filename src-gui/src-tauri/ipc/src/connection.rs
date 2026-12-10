@@ -33,6 +33,7 @@ use tokio::net::UnixStream;
 #[cfg(windows)]
 use tokio::net::TcpStream;
 
+// Must match DEFAULT_DAEMON_PORT in src/utils/runtime.py.
 #[cfg(windows)]
 const DEFAULT_DAEMON_PORT: u16 = 55652;
 
