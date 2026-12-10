@@ -27,7 +27,6 @@ from typing import Optional, Callable, Any, Tuple
 
 from input._platform import cursor_feedback_available
 from model.client import ClientsManager, ClientObj
-from model.connection import StreamWrapper, ClientConnection
 
 from network.data import SERVER_PEER_ID
 from network.data.exchange import MessageExchange, MessageExchangeConfig
@@ -43,6 +42,7 @@ from utils.net import set_socket_nodelay
 from utils.net.channel import Channel, open_channel
 
 from .handler import CallbackError, BaseConnectionHandler
+from .streams import StreamWrapper, ClientConnection
 
 
 class StaleCertificateError(Exception):

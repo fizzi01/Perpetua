@@ -27,7 +27,6 @@ import ssl
 from typing import Optional, Callable, Any, Awaitable
 
 from model.client import ClientsManager, ClientObj
-from model.connection import StreamWrapper, ClientConnection
 from model.monitor import MonitorInfo
 
 from network.data.exchange import MessageExchange, MessageExchangeConfig
@@ -40,6 +39,7 @@ from utils.logging import Logger, get_logger
 from utils.net import BIND_ALL, set_socket_nodelay
 
 from .handler import CallbackError, BaseConnectionHandler
+from .streams import StreamWrapper, ClientConnection
 from .listener import DataListener, PairingCallback
 
 

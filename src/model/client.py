@@ -20,11 +20,14 @@
 
 from enum import StrEnum
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-from model.connection import ClientConnection
 from model.monitor import MonitorInfo
 from model.placement import Placement
+
+if TYPE_CHECKING:
+    # Held for the network layer only: model never imports network at run time.
+    from network.connection.streams import ClientConnection
 
 # The client name is a label shown to the user, not a DNS name. The cap only
 # guards against a peer sending huge strings; it matches the old hostname limit.
@@ -76,7 +79,7 @@ class ClientObj:
         screen_position: str = ScreenPosition.CENTER,
         screen_resolution: str = "1x1",
         ssl: bool = False,
-        conn_socket: Optional[ClientConnection] = None,
+        conn_socket: Optional["ClientConnection"] = None,
         additional_params: Optional[dict] = None,
         monitors: Optional[list[dict | MonitorInfo]] = None,
         placements: Optional[list[dict | Placement]] = None,
