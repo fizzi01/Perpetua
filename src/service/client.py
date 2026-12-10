@@ -93,7 +93,7 @@ class Client:
 
     The daemon owns at most one ``Client`` instance and drives it through the
     GUI commands (start/stop, stream enable/disable, OTP entry). See the
-    project README for the user-facing flow.
+    pairing guide (docs/connections.md) for the user-facing flow.
     """
 
     CLEANUP_DELAY = 0.5  # seconds to wait during cleanup
