@@ -18,8 +18,8 @@ on:
 permissions:
   contents: write
 
-# One build per release tag: a newer publish of the same tag (the alpha is
-# deleted and recreated) cancels the older build. Builds that upload nothing
+# One build per release tag: a newer build of the same tag (each alpha
+# refresh dispatches one) cancels the older build. Builds that upload nothing
 # get their own group.
 concurrency:
   group: build-${{ github.event.release.tag_name || (inputs.update-release && (inputs.release-tag || 'latest')) || github.run_id }}
@@ -603,7 +603,60 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+      - name: Checkout version file
+        if: steps.release-tag.outputs.tag == 'alpha'
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: src-gui/src-tauri/tauri.conf.json
+          sparse-checkout-cone-mode: false
+
+      # The alpha is replaced only once its assets exist, so the README
+      # preview badge never points at a missing or empty release for longer
+      # than the swap itself. GITHUB_TOKEN keeps the new release from
+      # triggering another build.
+      - name: Publish alpha pre-release
+        if: steps.release-tag.outputs.tag == 'alpha'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          shopt -s nullglob
+          VERSION=$(jq -r .version src-gui/src-tauri/tauri.conf.json)
+          FILES=(artifacts/*.zip artifacts/*.deb artifacts/*.rpm artifacts/*.AppImage)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "::error::No build assets found, keeping the current alpha"
+            exit 1
+          fi
+          # A release PR merged while this build ran: the placeholder stays.
+          if gh release view "v${VERSION%-alpha}" >/dev/null 2>&1; then
+            echo "v${VERSION%-alpha} is already released, not publishing a stale alpha"
+            exit 0
+          fi
+
+          retry() {
+            for i in 1 2 3 4 5; do
+              "$@" && return 0
+              echo "Attempt $i failed: $*"
+              sleep $((i * 5))
+            done
+            return 1
+          }
+
+          # A failed attempt may leave a half-uploaded release: each attempt
+          # starts again from the delete.
+          publish() {
+            gh release delete alpha --yes --cleanup-tag || true
+            gh release create alpha "${FILES[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "v${VERSION}" \
+              --prerelease \
+              --generate-notes
+          }
+          retry publish
+
       - name: Upload release assets
+        if: steps.release-tag.outputs.tag != 'alpha'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release-tag.outputs.tag }}
