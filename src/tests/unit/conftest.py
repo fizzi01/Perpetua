@@ -143,7 +143,7 @@ def test_config_dir(cur_dir):
 @pytest.fixture
 def app_config(temp_dir) -> ApplicationConfig:
     """Provide test application config with temp directory."""
-    config = ApplicationConfig()
+    config = ApplicationConfig(auto_init=False)
     config.set_save_path(str(temp_dir))
     return config
 
@@ -153,7 +153,7 @@ def app_config_with_test_files(test_config_dir) -> ApplicationConfig:
     """Provide application config pointing to tests/unit/config directory."""
     import os
 
-    config = ApplicationConfig()
+    config = ApplicationConfig(auto_init=False)
     # Set main_path to the parent of config dir
     config.set_save_path(os.path.dirname(test_config_dir))
     # Config files are in the 'config' subdirectory

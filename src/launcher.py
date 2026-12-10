@@ -24,6 +24,7 @@ from typing import Optional
 
 from config import ApplicationConfig
 from utils.cli import DaemonArguments
+from utils.fs import atomic_write_text
 from utils.logging import get_logger
 
 IS_WINDOWS = sys.platform in ("win32", "cygwin")
@@ -81,8 +82,9 @@ class DaemonRunner:
 
     def write_pid(self):
         """Write current PID to file."""
-        self.pid_file.parent.mkdir(parents=True, exist_ok=True)
-        self.pid_file.write_text(str(os.getpid()))
+        atomic_write_text(
+            self.pid_file, str(os.getpid()), mode=0o644, make_parents=True
+        )
 
     def cleanup_pid(self):
         """Remove PID file."""

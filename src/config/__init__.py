@@ -23,9 +23,9 @@ Handles server and client configurations with persistent storage support.
 
 import time
 import asyncio
-import json
 import shutil
 import sys
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import ClassVar, Optional, Dict, Any, List, Tuple
@@ -33,10 +33,9 @@ import msgspec.json
 import os
 from os import path
 
-import aiofiles
-
 from model.client import ClientObj, ClientsManager
-from utils.logging import Logger
+from utils.fs import atomic_write_bytes
+from utils.logging import Logger, get_logger
 
 # Track whether the one-shot Linux ``~/.perpetua`` -> XDG migration has been
 # attempted in this process. It is idempotent (no-op when source is absent or
@@ -54,22 +53,26 @@ _decoder = msgspec.json.Decoder()
 # Bounded to avoid unbounded growth in long-running daemons / CI parallel runs.
 _CONFIG_CACHE_MAX = 32
 _config_cache: "OrderedDict[str, tuple[int, Dict[str, Any]]]" = OrderedDict()
+# Loads run in worker threads (asyncio.to_thread), so the LRU needs a lock.
+_config_cache_lock = threading.Lock()
 
 
 def _cache_get(file_path: str) -> Optional["tuple[int, Dict[str, Any]]"]:
     """Return the cached entry and mark it most-recently-used."""
-    entry = _config_cache.get(file_path)
-    if entry is not None:
-        _config_cache.move_to_end(file_path)
-    return entry
+    with _config_cache_lock:
+        entry = _config_cache.get(file_path)
+        if entry is not None:
+            _config_cache.move_to_end(file_path)
+        return entry
 
 
 def _cache_put(file_path: str, value: "tuple[int, Dict[str, Any]]") -> None:
     """Insert (or refresh) an entry and evict the LRU one if over capacity."""
-    _config_cache[file_path] = value
-    _config_cache.move_to_end(file_path)
-    while len(_config_cache) > _CONFIG_CACHE_MAX:
-        _config_cache.popitem(last=False)
+    with _config_cache_lock:
+        _config_cache[file_path] = value
+        _config_cache.move_to_end(file_path)
+        while len(_config_cache) > _CONFIG_CACHE_MAX:
+            _config_cache.popitem(last=False)
 
 
 def _get_cached_or_load_sync(file_path: str) -> Optional[Dict[str, Any]]:
@@ -87,37 +90,155 @@ def _get_cached_or_load_sync(file_path: str) -> Optional[Dict[str, Any]]:
     return parsed
 
 
-async def _get_cached_or_load(file_path: str) -> Optional[Dict[str, Any]]:
-    """Async variant of _get_cached_or_load_sync."""
-    try:
-        mtime_ns = os.stat(file_path).st_mtime_ns
-    except OSError:
-        return None
-    cached = _cache_get(file_path)
-    if cached is not None and cached[0] == mtime_ns:
-        return cached[1]
-    async with aiofiles.open(file_path, "rb") as f:
-        raw = await f.read()
-    parsed = _decoder.decode(raw)
-    _cache_put(file_path, (mtime_ns, parsed))
-    return parsed
-
-
 def invalidate_config_cache(file_path: Optional[str] = None) -> None:
     """Drop a cached entry (or the entire cache if file_path is None)."""
-    if file_path is None:
-        _config_cache.clear()
-    else:
-        _config_cache.pop(file_path, None)
+    with _config_cache_lock:
+        if file_path is None:
+            _config_cache.clear()
+        else:
+            _config_cache.pop(file_path, None)
 
 
-async def _write(file, content: str) -> None:
-    async with aiofiles.open(file, "w") as f:
-        await f.write(content)
+# One lock per config file, shared by every section that writes to it. A save
+# is a read-modify-write of the whole document: two sections saving at once
+# would otherwise drop one another's change. A threading lock, not an asyncio
+# one, so it holds across event loops and for sync callers too.
+_file_locks: Dict[str, threading.Lock] = {}
+_file_locks_guard = threading.Lock()
+
+
+def _file_lock(file_path: str) -> threading.Lock:
+    key = os.path.abspath(file_path)
+    with _file_locks_guard:
+        return _file_locks.setdefault(key, threading.Lock())
+
+
+def _write_document(file_path: str, document: Dict[str, Any]) -> None:
+    """Write the whole config document atomically. Caller holds the file lock."""
+    try:
+        payload = msgspec.json.format(_encoder.encode(document), indent=2)
+    except (msgspec.EncodeError, TypeError) as e:
+        raise ValueError(f"Failed to serialize configuration ({e})") from e
+    try:
+        atomic_write_bytes(file_path, payload, make_parents=True)
+    except OSError as e:
+        raise IOError(f"Failed to save configuration: {e}") from e
+    # Drop the cached parse so the next read picks up our write even if
+    # mtime granularity hasn't ticked (NFS, fast SSDs).
+    invalidate_config_cache(file_path)
+
+
+def _read_document_for_update(file_path: str) -> Dict[str, Any]:
+    """Return the document a save will update. Caller holds the file lock.
+
+    A file that is not a JSON object is moved aside, never overwritten: the
+    save starts from an empty document and the old bytes stay on disk. Any
+    other read error propagates, so a file we cannot open is left alone.
+    """
+    try:
+        with open(file_path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise IOError(f"Failed to read configuration: {e}") from e
+    if not raw.strip():
+        return {}
+    try:
+        document = _decoder.decode(raw)
+    except msgspec.DecodeError:
+        document = None
+    if isinstance(document, dict):
+        return document
+
+    backup = f"{file_path}.corrupt-{time.time_ns()}"
+    os.replace(file_path, backup)
+    get_logger("Config").warning(
+        "Unreadable config file moved aside", path=file_path, backup=backup
+    )
+    return {}
+
+
+def _write_section(file_path: str, key: str, section: msgspec.Raw) -> None:
+    """Replace one section of the config file, keeping the others."""
+    with _file_lock(file_path):
+        document = _read_document_for_update(file_path)
+        document[key] = section
+        _write_document(file_path, document)
+
+
+def _read_section(file_path: str, key: str) -> Optional[Dict[str, Any]]:
+    """Return one section of the config file, or None if absent or unreadable."""
+    try:
+        document = _get_cached_or_load_sync(file_path)
+    except Exception as e:
+        print(f"Error loading configuration from {file_path}: {e}")
+        return None
+    if not isinstance(document, dict):
+        return None
+    return document.get(key) or None
+
+
+class _ConfigSection:
+    """Load and save one section of the shared config file.
+
+    Subclasses name their section and file and provide ``to_dict`` and
+    ``from_dict``. Disk work runs off the event loop; the object itself is
+    only read and updated on the caller's thread.
+    """
+
+    def _section_key(self) -> str:
+        raise NotImplementedError
+
+    def _section_file(self) -> str:
+        raise NotImplementedError
+
+    def _apply_section(self, file_path: str, data: Optional[Dict[str, Any]]) -> bool:
+        if not data:
+            return False
+        try:
+            self.from_dict(data)
+        except Exception as e:
+            print(f"Error loading configuration from {file_path}: {e}")
+            return False
+        return True
+
+    def sync_load(self, file_path: Optional[str] = None) -> bool:
+        """Load this section from *file_path* (default: the config file).
+
+        Returns:
+            True if the section was found and applied, False otherwise.
+        """
+        file_path = file_path or self._section_file()
+        return self._apply_section(
+            file_path, _read_section(file_path, self._section_key())
+        )
+
+    async def load(self, file_path: Optional[str] = None) -> bool:
+        """Async variant of :py:meth:`sync_load`."""
+        file_path = file_path or self._section_file()
+        data = await asyncio.to_thread(_read_section, file_path, self._section_key())
+        return self._apply_section(file_path, data)
+
+    async def save(self, file_path: Optional[str] = None) -> None:
+        """Write this section to *file_path*, keeping the other sections.
+
+        Raises:
+            ValueError: the section cannot be serialized.
+            IOError: the file cannot be read or written.
+        """
+        file_path = file_path or self._section_file()
+        # Encode here, on the caller's thread: the dict may share state the
+        # caller keeps mutating. Only the disk work moves to a thread.
+        try:
+            section = msgspec.Raw(_encoder.encode(self.to_dict()))
+        except Exception as e:
+            raise ValueError(f"Failed to serialize configuration ({e})") from e
+        await asyncio.to_thread(_write_section, file_path, self._section_key(), section)
 
 
 @dataclass
-class ApplicationConfig:
+class ApplicationConfig(_ConfigSection):
     """Application-wide configuration settings"""
 
     service_name: str = "Perpetua"
@@ -363,7 +484,7 @@ class ApplicationConfig:
         Returns:
             True if file was created, False if it already existed
         """
-        config_file = os.path.join(self.get_config_dir(), self.config_file)
+        config_file = self._section_file()
 
         if os.path.exists(config_file):
             return False
@@ -375,14 +496,11 @@ class ApplicationConfig:
             self.app_key: self.to_dict(),
         }
 
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(config_file), exist_ok=True)
-
-        # Write default config
         try:
-            with open(config_file, "w") as f:
-                json.dump(default_config, f, indent=2)
-            invalidate_config_cache(config_file)
+            with _file_lock(config_file):
+                if os.path.exists(config_file):
+                    return False
+                _write_document(config_file, default_config)
             return True
         except Exception as e:
             print(f"Error creating config file {config_file}: {e}")
@@ -404,66 +522,14 @@ class ApplicationConfig:
             "default_daemon_port", self.DEFAULT_DAEMON_PORT
         )
 
-    def sync_load(self, file_path: Optional[str] = None) -> bool:
-        """
-        Load application configuration from JSON file (synchronous).
-        Only loads settings - modifications should be done manually in the file.
+    def _section_key(self) -> str:
+        return self.app_key
 
-        Args:
-            file_path: Path to load the configuration from. Uses default config.json if None.
-        Returns:
-            True if loaded successfully, False if file doesn't exist or no app config found
-        """
-        if file_path is None:
-            file_path = os.path.join(self.get_config_dir(), self.config_file)
-
-        if not os.path.exists(file_path):
-            return False
-
-        try:
-            config = _get_cached_or_load_sync(file_path)
-            if config is None:
-                return False
-            data = config.get(self.app_key, {})
-            if data:
-                self.from_dict(data)
-                return True
-            return False
-        except Exception as e:
-            print(f"Error loading application configuration from {file_path}: {e}")
-            return False
-
-    async def load(self, file_path: Optional[str] = None) -> bool:
-        """
-        Load application configuration from JSON file (asynchronous).
-        Only loads settings - modifications should be done manually in the file.
-
-        Args:
-            file_path: Path to load the configuration from. Uses default config.json if None.
-        Returns:
-            True if loaded successfully, False if file doesn't exist or no app config found
-        """
-        if file_path is None:
-            file_path = os.path.join(self.get_config_dir(), self.config_file)
-
-        if not os.path.exists(file_path):
-            return False
-
-        try:
-            config = await _get_cached_or_load(file_path)
-            if config is None:
-                return False
-            data = config.get(self.app_key, {})
-            if data:
-                self.from_dict(data)
-                return True
-            return False
-        except Exception as e:
-            print(f"Error loading application configuration from {file_path}: {e}")
-            return False
+    def _section_file(self) -> str:
+        return os.path.join(self.get_config_dir(), self.config_file)
 
 
-class ServerConfig:
+class ServerConfig(_ConfigSection):
     """
     Server configuration settings with persistent storage support.
     Manages streams, SSL, connection settings, logging, and authorized clients.
@@ -516,8 +582,6 @@ class ServerConfig:
 
         # UID
         self.uid: Optional[str] = None
-
-        self._write_lock = asyncio.Lock()
 
     def get_advertise_addresses(self, interfaces: Optional[list] = None) -> List[str]:
         """Addresses to advertise over mDNS and put in the certificate SAN.
@@ -655,114 +719,14 @@ class ServerConfig:
                 print(f"Error loading client from config: {e}")
 
     # Persistence
-    async def save(self, file_path: Optional[str] = None) -> None:
-        """
-        Save configuration to JSON file under 'server' key.
+    def _section_key(self) -> str:
+        return self.app_config.server_key
 
-        Args:
-            file_path: Path to save the configuration. Uses self.config_file if None.
-        """
-        async with self._write_lock:
-            file_path = file_path or self.config_file
-
-            # Ensure directory exists
-            dir_path = os.path.dirname(file_path)
-            if dir_path:
-                os.makedirs(dir_path, exist_ok=True)
-
-            # Load existing config or create new one
-            existing_config = {}
-            if os.path.exists(file_path):
-                try:
-                    async with aiofiles.open(file_path, "r") as f:
-                        content = await f.read()
-                        if content.strip():
-                            existing_config = _decoder.decode(content.encode())
-                except Exception:
-                    pass
-
-            try:
-                config_data = self.to_dict()
-                existing_config[self.app_config.server_key] = config_data
-                json_content = json.dumps(existing_config, indent=2)
-            except Exception as e:
-                raise ValueError(f"Failed to serialize configuration ({e})")
-
-            if not existing_config or not json_content.strip():
-                raise ValueError("Configuration data is empty, aborting save")
-
-            temp_file = f"{file_path}_{int(time.time())}.tmp"
-            try:
-                await asyncio.wait_for(_write(temp_file, json_content), timeout=1)
-
-                # Atomically rename (overwrites the original file)
-                os.replace(temp_file, file_path)
-                # Drop the cached parse so the next read picks up our write
-                # even if mtime granularity hasn't ticked (NFS, fast SSDs).
-                invalidate_config_cache(file_path)
-            except Exception as e:
-                # Remove the temporary file in case of error
-                if os.path.exists(temp_file):
-                    os.remove(temp_file)
-                raise IOError(f"Failed to save configuration: {e}")
-
-    def sync_load(self, file_path: Optional[str] = None) -> bool:
-        """
-        Synchronous wrapper for loading configuration from JSON file.
-
-        Args:
-            file_path: Path to load the configuration from. Uses self.config_file if None.
-        Returns:
-            True if loaded successfully, False if file doesn't exist
-        """
-        file_path = file_path or self.config_file
-
-        if not os.path.exists(file_path):
-            return False
-
-        try:
-            config = _get_cached_or_load_sync(file_path)
-            if config is None:
-                return False
-            data = config.get(self.app_config.server_key, {})
-            if data:
-                self.from_dict(data)
-                return True
-            return False
-        except Exception as e:
-            print(f"Error loading configuration from {file_path}: {e}")
-            return False
-
-    async def load(self, file_path: Optional[str] = None) -> bool:
-        """
-        Load configuration from JSON file.
-
-        Args:
-            file_path: Path to load the configuration from. Uses self.config_file if None.
-
-        Returns:
-            True if loaded successfully, False if file doesn't exist
-        """
-        file_path = file_path or self.config_file
-
-        if not os.path.exists(file_path):
-            return False
-
-        try:
-            config = await _get_cached_or_load(file_path)
-            if config is None:
-                return False
-            data = config.get(self.app_config.server_key, {})
-            if data:
-                self.from_dict(data)
-                return True
-            return False
-        except Exception as e:
-            print(f"Error loading configuration from {file_path}: {e}")
-            return False
+    def _section_file(self) -> str:
+        return self.config_file
 
 
-class ClientConfig:
+class ClientConfig(_ConfigSection):
     """
     Client configuration settings with persistent storage support.
     Manages server connection info, streams, SSL, and logging settings.
@@ -813,8 +777,6 @@ class ClientConfig:
 
         # Logging configuration
         self.log_level: int = self.DEFAULT_LOG_LEVEL
-
-        self._write_lock = asyncio.Lock()
 
     def get_uid(self) -> Optional[str]:
         """Get the in-memory client UID (derived from the client certificate)."""
@@ -953,111 +915,11 @@ class ClientConfig:
         self.log_level = data.get("log_level", self.log_level)
 
     # Persistence
-    async def save(self, file_path: Optional[str] = None) -> None:
-        """
-        Save configuration to JSON file under 'client' key.
+    def _section_key(self) -> str:
+        return self.app_config.client_key
 
-        Args:
-            file_path: Path to save the configuration. Uses self.config_file if None.
-        """
-        async with self._write_lock:
-            file_path = file_path or self.config_file
-
-            # Ensure directory exists
-            dir_path = os.path.dirname(file_path)
-            if dir_path:
-                os.makedirs(dir_path, exist_ok=True)
-
-            # Load existing config or create new one
-            existing_config = {}
-            if os.path.exists(file_path):
-                try:
-                    async with aiofiles.open(file_path, "r") as f:
-                        content = await f.read()
-                        if content.strip():
-                            existing_config = _decoder.decode(content.encode())
-                except Exception:
-                    pass
-
-            try:
-                config_data = self.to_dict()
-                existing_config[self.app_config.client_key] = config_data
-                json_content = json.dumps(existing_config, indent=2)
-            except Exception as e:
-                raise ValueError(f"Failed to serialize configuration ({e})")
-
-            if not existing_config or not json_content.strip():
-                raise ValueError("Configuration data is empty, aborting save")
-
-            temp_file = f"{file_path}_{int(time.time())}.tmp"
-            try:
-                await asyncio.wait_for(_write(temp_file, json_content), timeout=1)
-
-                # Atomically rename (overwrites the original file)
-                os.replace(temp_file, file_path)
-                # Drop the cached parse so the next read picks up our write
-                # even if mtime granularity hasn't ticked (NFS, fast SSDs).
-                invalidate_config_cache(file_path)
-            except Exception as e:
-                # Remove the temporary file in case of error
-                if os.path.exists(temp_file):
-                    os.remove(temp_file)
-                raise IOError(f"Failed to save configuration: {e}")
-
-    def sync_load(self, file_path: Optional[str] = None) -> bool:
-        """
-        Synchronous wrapper for loading configuration from JSON file.
-
-        Args:
-            file_path: Path to load the configuration from. Uses self.config_file if None.
-        Returns:
-            True if loaded successfully, False if file doesn't exist
-        """
-        file_path = file_path or self.config_file
-
-        if not os.path.exists(file_path):
-            return False
-
-        try:
-            config = _get_cached_or_load_sync(file_path)
-            if config is None:
-                return False
-            data = config.get(self.app_config.client_key, {})
-            if data:
-                self.from_dict(data)
-                return True
-            return False
-        except Exception as e:
-            print(f"Error loading configuration from {file_path}: {e}")
-            return False
-
-    async def load(self, file_path: Optional[str] = None) -> bool:
-        """
-        Load configuration from JSON file.
-
-        Args:
-            file_path: Path to load the configuration from. Uses self.config_file if None.
-
-        Returns:
-            True if loaded successfully, False if file doesn't exist
-        """
-        file_path = file_path or self.config_file
-
-        if not os.path.exists(file_path):
-            return False
-
-        try:
-            config = await _get_cached_or_load(file_path)
-            if config is None:
-                return False
-            data = config.get(self.app_config.client_key, {})
-            if data:
-                self.from_dict(data)
-                return True
-            return False
-        except Exception as e:
-            print(f"Error loading configuration from {file_path}: {e}")
-            return False
+    def _section_file(self) -> str:
+        return self.config_file
 
 
 class ServerInfo:
