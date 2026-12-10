@@ -68,6 +68,7 @@ from event import (
 )
 
 from network.connection.server import ConnectionHandler
+from network.connection.streams import Connections
 from network.stream.handler.server import (
     UnidirectionalStreamHandler,
     BidirectionalStreamHandler,
@@ -172,6 +173,10 @@ class Server:
         self.event_bus = AsyncEventBus()
 
         self._stream_handlers: Dict[int, StreamHandler] = {}
+        # Open connections by device id: the connection handler writes it,
+        # the stream handlers read it. Both are rebuilt at every start; stop
+        # empties it (every client is disconnected).
+        self._connections: Connections = Connections()
         self._components = {}
         self._running = False
 
@@ -984,6 +989,7 @@ class Server:
             port=self.config.port,
             heartbeat_interval=self.config.heartbeat_interval,
             allowlist=self.clients_manager,
+            connections=self._connections,
             identity=self._identity,
             trust=self._trust,
             ssl_enabled=self.config.ssl_enabled,
@@ -1321,6 +1327,7 @@ class Server:
         self._stream_handlers[StreamType.COMMAND] = BidirectionalStreamHandler(
             stream_type=StreamType.COMMAND,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ServerCommandStreamHandler",
             metrics_collector=self._metrics_collector,
@@ -1334,6 +1341,7 @@ class Server:
         self._stream_handlers[StreamType.MOUSE] = UnidirectionalStreamHandler(
             stream_type=StreamType.MOUSE,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ServerMouseStreamHandler",
             sender=True,
@@ -1344,6 +1352,7 @@ class Server:
         self._stream_handlers[StreamType.KEYBOARD] = UnidirectionalStreamHandler(
             stream_type=StreamType.KEYBOARD,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ServerKeyboardStreamHandler",
             sender=True,
@@ -1353,6 +1362,7 @@ class Server:
         self._stream_handlers[StreamType.CLIPBOARD] = MulticastStreamHandler(
             stream_type=StreamType.CLIPBOARD,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ServerClipboardStreamHandler",
             metrics_collector=self._metrics_collector,
@@ -1405,6 +1415,7 @@ class Server:
             mouse_stream = UnidirectionalStreamHandler(
                 stream_type=StreamType.MOUSE,
                 clients=self.clients_manager,
+                connections=self._connections,
                 event_bus=self.event_bus,
                 handler_id="ServerMouseStreamHandler",
                 sender=True,
@@ -1468,6 +1479,7 @@ class Server:
             keyboard_stream = UnidirectionalStreamHandler(
                 stream_type=StreamType.KEYBOARD,
                 clients=self.clients_manager,
+                connections=self._connections,
                 event_bus=self.event_bus,
                 handler_id="ServerKeyboardStreamHandler",
                 sender=True,
@@ -1509,6 +1521,7 @@ class Server:
             clipboard_stream = MulticastStreamHandler(
                 stream_type=StreamType.CLIPBOARD,
                 clients=self.clients_manager,
+                connections=self._connections,
                 event_bus=self.event_bus,
                 handler_id="ServerClipboardStreamHandler",
             )

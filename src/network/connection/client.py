@@ -42,7 +42,7 @@ from utils.net import set_socket_nodelay
 from utils.net.channel import Channel, open_channel
 
 from .handler import CallbackError, BaseConnectionHandler
-from .streams import StreamWrapper, ClientConnection
+from .streams import ClientConnection, Connections, StreamWrapper
 
 
 class StaleCertificateError(Exception):
@@ -96,6 +96,7 @@ class ConnectionHandler(BaseConnectionHandler):
         heartbeat_interval: int = 10,
         max_errors: int = 10,
         clients: Optional[ClientsManager] = None,
+        connections: Optional[Connections] = None,
         open_streams: Optional[list[int]] = None,
         identity: Optional[DeviceIdentity] = None,
         trust: Optional[TrustStore] = None,
@@ -116,6 +117,7 @@ class ConnectionHandler(BaseConnectionHandler):
             heartbeat_interval: Interval for heartbeat checks (seconds)
             max_errors: Maximum consecutive errors before stopping
             clients: ClientsManager instance
+            connections: Open connections, shared with the stream handlers
             open_streams: List of stream types to open (default: MOUSE, KEYBOARD, CLIPBOARD)
             identity: This device's TLS identity
             trust: Pinned peer certificates
@@ -167,6 +169,10 @@ class ConnectionHandler(BaseConnectionHandler):
 
         self.clients = (
             clients if clients is not None else ClientsManager(client_mode=True)
+        )
+        # The connection to the server, under SERVER_PEER_ID.
+        self.connections: Connections = (
+            connections if connections is not None else Connections()
         )
 
         self.open_streams = open_streams if open_streams is not None else []
@@ -331,8 +337,7 @@ class ConnectionHandler(BaseConnectionHandler):
                         conn.add_stream(
                             stream_type=StreamType.COMMAND, stream=self._command_stream
                         )
-                        self._client_obj.set_connection(connection=conn)
-                        self.clients.update_client(self._client_obj)
+                        self.connections[SERVER_PEER_ID] = conn
 
                         # Perform handshake
                         if await self._handshake():
@@ -757,13 +762,11 @@ class ConnectionHandler(BaseConnectionHandler):
                     raise Exception(
                         "Client object is None when opening additional streams"
                     )
-                conn = self._client_obj.get_connection()
+                conn = self.connections.get(SERVER_PEER_ID)
                 if conn is not None:
                     conn.add_stream(
                         stream_type=stream_type, reader=reader, writer=writer
                     )
-                self._client_obj.set_connection(connection=conn)
-                self.clients.update_client(self._client_obj)
 
                 self._logger.debug("Stream connected", stream_type=stream_type)
 
@@ -810,7 +813,7 @@ class ConnectionHandler(BaseConnectionHandler):
                 if self._client_obj is None:
                     raise Exception("Client object is None during heartbeat")
 
-                c_conn = self._client_obj.get_connection()
+                c_conn = self.connections.get(SERVER_PEER_ID)
                 frame = self._heartbeat_frame("client")
                 if c_conn is not None and c_conn.has_stream(StreamType.COMMAND):
                     command_reader = c_conn.get_reader(StreamType.COMMAND)
@@ -927,13 +930,10 @@ class ConnectionHandler(BaseConnectionHandler):
 
     async def _close_all_streams(self):
         """Close all stream connections"""
+        conn = self.connections.pop(SERVER_PEER_ID, None)
         try:
-            # Get current client
-            if self._client_obj is not None:
-                conn = self._client_obj.get_connection()
-                if conn is not None:
-                    await conn.wait_closed()
-
+            if conn is not None:
+                await conn.wait_closed()
         except Exception as e:
             self._logger.warning("Error closing streams", error=str(e))
 

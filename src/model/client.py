@@ -20,14 +20,10 @@
 
 from enum import StrEnum
 
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 from model.monitor import MonitorInfo
 from model.placement import Placement
-
-if TYPE_CHECKING:
-    # Held for the network layer only: model never imports network at run time.
-    from network.connection.streams import ClientConnection
 
 # The client name is a label shown to the user, not a DNS name. The cap only
 # guards against a peer sending huge strings; it matches the old hostname limit.
@@ -79,7 +75,6 @@ class ClientObj:
         screen_position: str = ScreenPosition.CENTER,
         screen_resolution: str = "1x1",
         ssl: bool = False,
-        conn_socket: Optional["ClientConnection"] = None,
         additional_params: Optional[dict] = None,
         monitors: Optional[list[dict | MonitorInfo]] = None,
         placements: Optional[list[dict | Placement]] = None,
@@ -152,7 +147,6 @@ class ClientObj:
         # :meth:`get_edge_bindings` so the source of truth stays simple.
         self.placements: list[Placement] = _coerce_placements(placements)
         self.ssl = ssl
-        self.conn_socket = conn_socket
         self.is_connected = is_connected
         # Set from the handshake on every connection, never persisted: False
         # means the client can't read its cursor and the server tracks it.
@@ -199,12 +193,6 @@ class ClientObj:
         from datetime import datetime
 
         self.last_connection_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    def get_connection(self) -> Optional["ClientConnection"]:
-        return self.conn_socket
-
-    def set_connection(self, connection: Optional["ClientConnection"]) -> None:
-        self.conn_socket = connection
 
     def get_screen_position(self) -> str:
         return self.screen_position

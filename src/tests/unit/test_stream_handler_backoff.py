@@ -31,6 +31,7 @@ import pytest
 
 _MOCK_PYNPUT()
 
+from network.connection.streams import Connections  # noqa: E402
 from network.data import MissingTransportError  # noqa: E402
 from network.stream import StreamType  # noqa: E402
 from network.stream.handler import (  # noqa: E402
@@ -58,6 +59,7 @@ def _build(cls, clients, event_bus):
     handler = cls(
         stream_type=StreamType.MOUSE,
         clients=clients,
+        connections=Connections(),
         event_bus=event_bus,
         handler_id=f"test-{cls.__name__}",
     )

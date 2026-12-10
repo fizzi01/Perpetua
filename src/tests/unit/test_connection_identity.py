@@ -118,6 +118,21 @@ async def test_paired_device_with_its_own_uid_is_admitted(devices, server):
     assert server.rejections == []
 
 
+async def test_an_admitted_device_has_its_connection_and_loses_it_on_close(
+    devices, server
+):
+    _, victim, _ = devices
+    ack = await handshake(server._listener.port, victim, victim.id, "victim")
+    assert ack.payload["ack"] is True
+    for _ in range(100):
+        if victim.id in server.connections:
+            break
+        await asyncio.sleep(0.01)
+    assert list(server.connections) == [victim.id]
+    await server.force_disconnect_client(server.clients.get_client(uid=victim.id))
+    assert server.connections == {}
+
+
 async def test_without_tls_the_same_listener_serves_plaintext(devices):
     server_dev, victim, _ = devices
     clients = ClientsManager()

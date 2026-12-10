@@ -54,6 +54,7 @@ from event import (
     ClientStreamReconnectedEvent,
 )
 from network.connection.client import ConnectionHandler
+from network.connection.streams import Connections
 from network.stream.handler.client import (
     UnidirectionalStreamHandler,
     BidirectionalStreamHandler,
@@ -139,6 +140,9 @@ class Client:
 
         # Stream handlers registry
         self._stream_handlers: Dict[int, StreamHandler] = {}
+        # The connection to the server: the connection handler writes it, the
+        # stream handlers read it.
+        self._connections: Connections = Connections()
 
         # Components registry
         self._components = {}
@@ -1258,6 +1262,7 @@ class Client:
                         port=self._target[1],
                         heartbeat_interval=self.config.get_heartbeat_interval(),
                         clients=self.clients_manager,
+                        connections=self._connections,
                         open_streams=enabled_streams,
                         auto_reconnect=self.config.do_auto_reconnect(),
                         use_ssl=self.config.ssl_enabled,
@@ -1457,6 +1462,7 @@ class Client:
         self._stream_handlers[StreamType.COMMAND] = BidirectionalStreamHandler(
             stream_type=StreamType.COMMAND,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ClientCommandStreamHandler",
             active_only=False,
@@ -1468,6 +1474,7 @@ class Client:
         self._stream_handlers[StreamType.MOUSE] = UnidirectionalStreamHandler(
             stream_type=StreamType.MOUSE,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ClientMouseStreamHandler",
             sender=False,  # Client receives mouse data
@@ -1479,6 +1486,7 @@ class Client:
         self._stream_handlers[StreamType.KEYBOARD] = UnidirectionalStreamHandler(
             stream_type=StreamType.KEYBOARD,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ClientKeyboardStreamHandler",
             sender=False,  # Client receives keyboard data
@@ -1489,6 +1497,7 @@ class Client:
         self._stream_handlers[StreamType.CLIPBOARD] = BidirectionalStreamHandler(
             stream_type=StreamType.CLIPBOARD,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ClientClipboardStreamHandler",
             active_only=False,  # Clipboard may be active even if client is inactive

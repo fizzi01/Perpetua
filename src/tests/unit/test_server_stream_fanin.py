@@ -29,16 +29,18 @@ from event import (
     ClientStreamReconnectedEvent,
     CommandEvent,
     CrossScreenCommandEvent,
+    MouseEvent,
 )
 from event.bus import AsyncEventBus
 from model.client import ClientObj, ClientsManager
 from model.monitor import MonitorInfo
-from network.connection.streams import ClientConnection, StreamWrapper
+from network.connection.streams import ClientConnection, Connections, StreamWrapper
 from network.protocol.message import MessageBuilder, MessageType, ProtocolMessage
 from network.stream import StreamType
 from network.stream.handler.server import (
     BidirectionalStreamHandler,
     MulticastStreamHandler,
+    UnidirectionalStreamHandler,
 )
 
 BUILDER = MessageBuilder()
@@ -73,11 +75,11 @@ class Peer:
     ):
         self.reader = asyncio.StreamReader()
         self.writer = writer or FakeWriter()
-        conn = ClientConnection((uid, 0))
-        conn.add_stream(stream_type, stream=StreamWrapper(self.reader, self.writer))
-        self.client = ClientObj(
-            uid=uid, is_connected=True, conn_socket=conn, screen_position=position
+        self.conn = ClientConnection((uid, 0))
+        self.conn.add_stream(
+            stream_type, stream=StreamWrapper(self.reader, self.writer)
         )
+        self.client = ClientObj(uid=uid, is_connected=True, screen_position=position)
 
     def say(self, command: str, to: str = "server", **params) -> None:
         self.reader.feed_data(
@@ -85,6 +87,10 @@ class Peer:
                 command, params, source=self.client.uid, target=to
             ).to_bytes()
         )
+
+
+def connections_of(*peers: Peer) -> Connections:
+    return Connections({p.client.uid: p.conn for p in peers})
 
 
 async def wait_until(predicate, timeout: float = 1.0) -> bool:
@@ -104,6 +110,7 @@ async def command_stream(*peers: Peer):
     handler = BidirectionalStreamHandler(
         stream_type=StreamType.COMMAND,
         clients=clients,
+        connections=connections_of(*peers),
         event_bus=bus,
         handler_id="TestCommand",
         do_cleanup=False,
@@ -222,6 +229,31 @@ async def test_a_disconnected_client_does_not_silence_the_others():
         )
         b.say(CommandEvent.CLIENT_MONITORS_UPDATE)
         assert await wait_until(lambda: got == [("b", "client_monitors_update")])
+    finally:
+        await handler.stop()
+
+
+async def test_a_rebuilt_record_still_reaches_the_connected_client():
+    # Reloading the config replaces every record with a new object: the open
+    # streams belong to the device, not to the object.
+    b = Peer("b", StreamType.MOUSE, "right")
+    bus, clients = AsyncEventBus(), ClientsManager()
+    clients.add_client(b.client)
+    handler = UnidirectionalStreamHandler(
+        stream_type=StreamType.MOUSE,
+        clients=clients,
+        connections=connections_of(b),
+        event_bus=bus,
+        handler_id="TestMouse",
+    )
+    await handler.start()
+    try:
+        clients.update_client(
+            ClientObj(uid="b", is_connected=True, screen_position="right")
+        )
+        await activate(bus, "b")
+        await handler.send(MouseEvent(x=1, y=2, action=MouseEvent.MOVE_ACTION))
+        assert await wait_until(lambda: b.writer.frames)
     finally:
         await handler.stop()
 
@@ -394,6 +426,7 @@ async def test_clipboard_keeps_reaching_a_client_after_another_disconnects():
     handler = MulticastStreamHandler(
         stream_type=StreamType.CLIPBOARD,
         clients=clients,
+        connections=connections_of(a, b),
         event_bus=bus,
         handler_id="TestClipboard",
     )
@@ -452,6 +485,7 @@ async def clipboard_hub(*peers: Peer, start: bool = True, **options):
     handler = MulticastStreamHandler(
         stream_type=StreamType.CLIPBOARD,
         clients=clients,
+        connections=connections_of(*peers),
         event_bus=bus,
         handler_id="TestClipboard",
         **options,
