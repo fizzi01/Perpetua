@@ -90,6 +90,9 @@
     <clipPath id="clip-c"><rect x="335" y="111" width="290" height="178" rx="3"/></clipPath>
     <!-- The right screen moves down in the editor step: its clip covers both positions. -->
     <clipPath id="clip-r"><rect x="639" y="117" width="240" height="220" rx="3"/></clipPath>
+    <!-- Right screen before and after the layout-editor move, for the edge glows. -->
+    <clipPath id="clip-r0"><rect x="639" y="117" width="240" height="150" rx="3"/></clipPath>
+    <clipPath id="clip-r1"><rect x="639" y="187" width="240" height="150" rx="3"/></clipPath>
     <!-- Perpetua mark, from src-gui/public/logo_primary.svg (148 x 177). -->
     <g id="logo">
       <path d="M90.5 76.5V135.5C90.5 136.605 89.6012 137.504 88.5089 137.34C77.7187 135.719 57.205 121.894 57 100L57 41C57 39.8954 57.8988 38.9961 58.9912 39.1602C69.7814 40.7807 90.295 54.6062 90.5 76.5Z"/>
@@ -112,105 +115,111 @@
   <!-- Linux, GNOME style: top bar and side dock. -->
   <g class="scr-l">
     <rect x="-115" y="-75" width="230" height="150" rx="8" fill="#2b2c48"/>
-    <rect x="-110" y="-70" width="220" height="140" rx="3" fill="url(#wall-l)"/>
-    <rect x="-110" y="-70" width="220" height="8" fill="#111" opacity="0.85"/>
-    <rect x="-8" y="-67.5" width="16" height="3" rx="1.5" fill="#ddd"/>
-    <rect x="-110" y="-62" width="20" height="132" fill="#1d1d1d" opacity="0.7"/>
-    <rect x="-106" y="-56" width="12" height="12" rx="3" fill="#4a90d9"/>
-    <rect x="-106" y="-38" width="12" height="12" rx="3" fill="#f6d32d"/>
-    <rect x="-106" y="-20" width="12" height="12" rx="3" fill="#33d17a"/>
-    <rect x="-106" y="-2" width="12" height="12" rx="3" fill="#e5e5e5"/>
-    <g fill="#ccc">
-      <circle cx="-103" cy="55" r="1.1"/><circle cx="-100" cy="55" r="1.1"/><circle cx="-97" cy="55" r="1.1"/>
-      <circle cx="-103" cy="58" r="1.1"/><circle cx="-100" cy="58" r="1.1"/><circle cx="-97" cy="58" r="1.1"/>
-      <circle cx="-103" cy="61" r="1.1"/><circle cx="-100" cy="61" r="1.1"/><circle cx="-97" cy="61" r="1.1"/>
+    <clipPath id="in-l"><rect x="-110" y="-70" width="220" height="140" rx="3"/></clipPath>
+    <g clip-path="url(#in-l)">
+      <rect x="-110" y="-70" width="220" height="140" rx="3" fill="url(#wall-l)"/>
+      <rect x="-110" y="-70" width="220" height="8" fill="#111" opacity="0.85"/>
+      <rect x="-8" y="-67.5" width="16" height="3" rx="1.5" fill="#ddd"/>
+      <rect x="-110" y="-62" width="20" height="132" fill="#1d1d1d" opacity="0.7"/>
+      <rect x="-106" y="-56" width="12" height="12" rx="3" fill="#4a90d9"/>
+      <rect x="-106" y="-38" width="12" height="12" rx="3" fill="#f6d32d"/>
+      <rect x="-106" y="-20" width="12" height="12" rx="3" fill="#33d17a"/>
+      <rect x="-106" y="-2" width="12" height="12" rx="3" fill="#e5e5e5"/>
+      <g fill="#ccc">
+        <circle cx="-103" cy="55" r="1.1"/><circle cx="-100" cy="55" r="1.1"/><circle cx="-97" cy="55" r="1.1"/>
+        <circle cx="-103" cy="58" r="1.1"/><circle cx="-100" cy="58" r="1.1"/><circle cx="-97" cy="58" r="1.1"/>
+        <circle cx="-103" cy="61" r="1.1"/><circle cx="-100" cy="61" r="1.1"/><circle cx="-97" cy="61" r="1.1"/>
+      </g>
+      <rect x="-80" y="-50" width="180" height="104" rx="7" fill="#fff"/>
+      <path d="M-80 -32 V-43 a7 7 0 0 1 7 -7 H93 a7 7 0 0 1 7 7 V-32 Z" fill="#ebebeb"/>
+      <circle cx="90" cy="-41" r="4.5" fill="#d0d0d0"/>
+      <text x="-72" y="-15" font-size="12" fill="#222">Meeting at 3pm</text>
+      <rect x="-72" y="0" width="140" height="6" rx="3" fill="#e5e5ea"/>
+      <rect x="-72" y="13" width="105" height="6" rx="3" fill="#e5e5ea"/>
+      <rect x="-72" y="26" width="125" height="6" rx="3" fill="#e5e5ea"/>
     </g>
-    <rect x="-80" y="-50" width="180" height="104" rx="7" fill="#fff"/>
-    <path d="M-80 -32 V-43 a7 7 0 0 1 7 -7 H93 a7 7 0 0 1 7 7 V-32 Z" fill="#ebebeb"/>
-    <circle cx="90" cy="-41" r="4.5" fill="#d0d0d0"/>
-    <text x="-72" y="-15" font-size="12" fill="#222">Meeting at 3pm</text>
-    <rect x="-72" y="0" width="140" height="6" rx="3" fill="#e5e5ea"/>
-    <rect x="-72" y="13" width="105" height="6" rx="3" fill="#e5e5ea"/>
-    <rect x="-72" y="26" width="125" height="6" rx="3" fill="#e5e5ea"/>
   </g>
 
   <!-- macOS: window traffic lights and menu bar. -->
   <g class="scr-c">
     <rect x="-150" y="-94" width="300" height="188" rx="8" fill="#2b2c48"/>
-    <rect x="-145" y="-89" width="290" height="178" rx="3" fill="url(#wall-c)"/>
-    <rect x="-145" y="-89" width="290" height="9" fill="#fff" opacity="0.4"/>
-    <use href="#logo" fill="#fff" transform="translate(130 -87.5) scale(0.034)"/>
-    <!-- Perpetua server window, in the app's proportions: the power button is the logo, lit once the layout is up. -->
-    <rect x="-58" y="-76" width="116" height="160" rx="7" fill="#171717"/>
-    <path d="M-58 -63.7 V-69 a7 7 0 0 1 7 -7 H51 a7 7 0 0 1 7 7 V-63.7 Z" fill="#2a2a2a"/>
-    <circle cx="-51" cy="-69.8" r="2.2" fill="#ff5f57"/>
-    <circle cx="-45" cy="-69.8" r="2.2" fill="#febc2e"/>
-    <circle cx="-39" cy="-69.8" r="2.2" fill="#555"/>
-    <rect x="-26.7" y="-74.3" width="53.2" height="8.7" rx="2.5" fill="#1e1e1e" stroke="#444" stroke-width="0.5"/>
-    <rect x="0.8" y="-73.5" width="25" height="7.1" rx="2" fill="#4a4a4a"/>
-    <text x="-13" y="-68.3" font-size="4.2" fill="#aaa" text-anchor="middle">CLIENT</text>
-    <text x="13.3" y="-68.3" font-size="4.2" font-weight="600" fill="#fff" text-anchor="middle">SERVER</text>
-    <rect x="-49.5" y="-16.7" width="48.4" height="20.4" rx="3.5" fill="#262626"/>
-    <rect x="-45" y="-11.8" width="10.7" height="10.7" rx="2.5" fill="#4f47e4"/>
-    <circle cx="-39.65" cy="-7.8" r="1.6" fill="none" stroke="#fff" stroke-width="0.8"/>
-    <path d="M-42.7 -3.2 a3 2.6 0 0 1 6.1 0" fill="none" stroke="#fff" stroke-width="0.8"/>
-    <rect x="-31" y="-3.4" width="22" height="2.2" rx="1.1" fill="#555"/>
-    <rect x="1" y="-16.7" width="48.4" height="20.4" rx="3.5" fill="#262626"/>
-    <rect x="5.5" y="-11.8" width="10.7" height="10.7" rx="2.5" fill="#4f47e4"/>
-    <path d="M7.3 -6.4 H9 L10.2 -9.1 L11.7 -3.8 L12.9 -6.4 H14.5" fill="none" stroke="#fff" stroke-width="0.8" stroke-linejoin="round"/>
-    <rect x="19.5" y="-10.4" width="24" height="3.6" rx="1.8" fill="#666"/>
-    <rect x="19.5" y="-3.4" width="16" height="2.2" rx="1.1" fill="#555"/>
-    <rect x="-49.5" y="9.2" width="98.9" height="24.8" rx="3.5" fill="#262626"/>
-    <rect x="-45" y="13" width="34" height="3" rx="1.5" fill="#666"/>
-    <g fill="#22382a">
-      <rect x="-45" y="21.2" width="27.6" height="8.5" rx="2.5"/>
-      <rect x="-14.1" y="21.2" width="27.6" height="8.5" rx="2.5"/>
-      <rect x="16.8" y="21.2" width="27.6" height="8.5" rx="2.5"/>
-    </g>
-    <g fill="#57c46a">
-      <rect x="-39" y="24.3" width="15.6" height="2.3" rx="1.15"/>
-      <rect x="-8.1" y="24.3" width="15.6" height="2.3" rx="1.15"/>
-      <rect x="22.8" y="24.3" width="15.6" height="2.3" rx="1.15"/>
-    </g>
-    <g fill="#4f47e4">
-      <rect x="-49.5" y="39.6" width="31.6" height="16.8" rx="3.5"/>
-      <rect x="-15.7" y="39.6" width="31.6" height="16.8" rx="3.5"/>
-      <rect x="17.9" y="39.6" width="31.6" height="16.8" rx="3.5"/>
-    </g>
-    <g fill="#fff">
-      <circle cx="-33.7" cy="45.2" r="2.2" opacity="0.85"/>
-      <circle cx="0.1" cy="45.2" r="2.2" opacity="0.85"/>
-      <circle cx="33.7" cy="45.2" r="2.2" opacity="0.85"/>
-      <rect x="-40.7" y="50" width="14" height="2.2" rx="1.1" opacity="0.6"/>
-      <rect x="-6.9" y="50" width="14" height="2.2" rx="1.1" opacity="0.6"/>
-      <rect x="26.7" y="50" width="14" height="2.2" rx="1.1" opacity="0.6"/>
-    </g>
-    <g class="ui-off">
-      <circle cx="0" cy="-44.4" r="12.8" fill="#262626"/>
-      <use href="#logo" fill="#6b6b6b" transform="translate(-5.85 -51.4) scale(0.079)"/>
-      <text x="0" y="-22.5" font-size="6.5" font-weight="600" fill="#fff" text-anchor="middle">Server Stopped</text>
-      <text x="-31" y="-6" font-size="7" font-weight="700" fill="#fff">0</text>
-    </g>
-    <g class="ui-on">
-      <circle cx="0" cy="-44.4" r="15.6" fill="#4f47e4" opacity="0.3"/>
-      <circle cx="0" cy="-44.4" r="12.8" fill="#4f47e4"/>
-      <use href="#logo" fill="#fff" transform="translate(-5.85 -51.4) scale(0.079)"/>
-      <text x="0" y="-22.5" font-size="6.5" font-weight="600" fill="#fff" text-anchor="middle">Server Running</text>
-      <text x="-31" y="-6" font-size="7" font-weight="700" fill="#fff">2</text>
-    </g>
-    <!-- Layout editor: the right miniature is dragged and the real right screen follows. -->
-    <g class="editor">
-      <rect x="-100" y="-60" width="200" height="122" rx="8" fill="#fff"/>
-      <circle cx="-88" cy="-49" r="4" fill="#ff5f57"/>
-      <circle cx="-76" cy="-49" r="4" fill="#febc2e"/>
-      <circle cx="-64" cy="-49" r="4" fill="#28c840"/>
-      <text x="0" y="-46" font-size="9" font-weight="600" fill="#555" text-anchor="middle">Layout</text>
-      <rect x="-94" y="-36" width="188" height="92" rx="5" fill="#f3f3f7"/>
-      <rect x="-87" y="-14.5" width="50.6" height="33" rx="2" fill="#e95420"/>
-      <rect x="-35.5" y="-22" width="66" height="41.4" rx="2" fill="#6d63ff"/>
-      <g class="mini-r anim">
-        <rect x="31.4" y="-20.7" width="55" height="35.2" rx="2" fill="#1f7ae0"/>
-        <rect class="drag anim" x="31.4" y="-20.7" width="55" height="35.2" rx="2" fill="none" stroke="#111" stroke-width="1.5"/>
+    <clipPath id="in-c"><rect x="-145" y="-89" width="290" height="178" rx="3"/></clipPath>
+    <g clip-path="url(#in-c)">
+      <rect x="-145" y="-89" width="290" height="178" rx="3" fill="url(#wall-c)"/>
+      <rect x="-145" y="-89" width="290" height="9" fill="#fff" opacity="0.4"/>
+      <use href="#logo" fill="#fff" transform="translate(130 -87.5) scale(0.034)"/>
+      <!-- Perpetua server window, in the app's proportions: the power button is the logo, lit once the layout is up. -->
+      <rect x="-58" y="-76" width="116" height="160" rx="7" fill="#171717"/>
+      <path d="M-58 -63.7 V-69 a7 7 0 0 1 7 -7 H51 a7 7 0 0 1 7 7 V-63.7 Z" fill="#2a2a2a"/>
+      <circle cx="-51" cy="-69.8" r="2.2" fill="#ff5f57"/>
+      <circle cx="-45" cy="-69.8" r="2.2" fill="#febc2e"/>
+      <circle cx="-39" cy="-69.8" r="2.2" fill="#555"/>
+      <rect x="-26.7" y="-74.3" width="53.2" height="8.7" rx="2.5" fill="#1e1e1e" stroke="#444" stroke-width="0.5"/>
+      <rect x="0.8" y="-73.5" width="25" height="7.1" rx="2" fill="#4a4a4a"/>
+      <text x="-13" y="-68.3" font-size="4.2" fill="#aaa" text-anchor="middle">CLIENT</text>
+      <text x="13.3" y="-68.3" font-size="4.2" font-weight="600" fill="#fff" text-anchor="middle">SERVER</text>
+      <rect x="-49.5" y="-16.7" width="48.4" height="20.4" rx="3.5" fill="#262626"/>
+      <rect x="-45" y="-11.8" width="10.7" height="10.7" rx="2.5" fill="#4f47e4"/>
+      <circle cx="-39.65" cy="-7.8" r="1.6" fill="none" stroke="#fff" stroke-width="0.8"/>
+      <path d="M-42.7 -3.2 a3 2.6 0 0 1 6.1 0" fill="none" stroke="#fff" stroke-width="0.8"/>
+      <rect x="-31" y="-3.4" width="22" height="2.2" rx="1.1" fill="#555"/>
+      <rect x="1" y="-16.7" width="48.4" height="20.4" rx="3.5" fill="#262626"/>
+      <rect x="5.5" y="-11.8" width="10.7" height="10.7" rx="2.5" fill="#4f47e4"/>
+      <path d="M7.3 -6.4 H9 L10.2 -9.1 L11.7 -3.8 L12.9 -6.4 H14.5" fill="none" stroke="#fff" stroke-width="0.8" stroke-linejoin="round"/>
+      <rect x="19.5" y="-10.4" width="24" height="3.6" rx="1.8" fill="#666"/>
+      <rect x="19.5" y="-3.4" width="16" height="2.2" rx="1.1" fill="#555"/>
+      <rect x="-49.5" y="9.2" width="98.9" height="24.8" rx="3.5" fill="#262626"/>
+      <rect x="-45" y="13" width="34" height="3" rx="1.5" fill="#666"/>
+      <g fill="#22382a">
+        <rect x="-45" y="21.2" width="27.6" height="8.5" rx="2.5"/>
+        <rect x="-14.1" y="21.2" width="27.6" height="8.5" rx="2.5"/>
+        <rect x="16.8" y="21.2" width="27.6" height="8.5" rx="2.5"/>
+      </g>
+      <g fill="#57c46a">
+        <rect x="-39" y="24.3" width="15.6" height="2.3" rx="1.15"/>
+        <rect x="-8.1" y="24.3" width="15.6" height="2.3" rx="1.15"/>
+        <rect x="22.8" y="24.3" width="15.6" height="2.3" rx="1.15"/>
+      </g>
+      <g fill="#4f47e4">
+        <rect x="-49.5" y="39.6" width="31.6" height="16.8" rx="3.5"/>
+        <rect x="-15.7" y="39.6" width="31.6" height="16.8" rx="3.5"/>
+        <rect x="17.9" y="39.6" width="31.6" height="16.8" rx="3.5"/>
+      </g>
+      <g fill="#fff">
+        <circle cx="-33.7" cy="45.2" r="2.2" opacity="0.85"/>
+        <circle cx="0.1" cy="45.2" r="2.2" opacity="0.85"/>
+        <circle cx="33.7" cy="45.2" r="2.2" opacity="0.85"/>
+        <rect x="-40.7" y="50" width="14" height="2.2" rx="1.1" opacity="0.6"/>
+        <rect x="-6.9" y="50" width="14" height="2.2" rx="1.1" opacity="0.6"/>
+        <rect x="26.7" y="50" width="14" height="2.2" rx="1.1" opacity="0.6"/>
+      </g>
+      <g class="ui-off">
+        <circle cx="0" cy="-44.4" r="12.8" fill="#262626"/>
+        <use href="#logo" fill="#6b6b6b" transform="translate(-5.85 -51.4) scale(0.079)"/>
+        <text x="0" y="-22.5" font-size="6.5" font-weight="600" fill="#fff" text-anchor="middle">Server Stopped</text>
+        <text x="-31" y="-6" font-size="7" font-weight="700" fill="#fff">0</text>
+      </g>
+      <g class="ui-on">
+        <circle cx="0" cy="-44.4" r="15.6" fill="#4f47e4" opacity="0.3"/>
+        <circle cx="0" cy="-44.4" r="12.8" fill="#4f47e4"/>
+        <use href="#logo" fill="#fff" transform="translate(-5.85 -51.4) scale(0.079)"/>
+        <text x="0" y="-22.5" font-size="6.5" font-weight="600" fill="#fff" text-anchor="middle">Server Running</text>
+        <text x="-31" y="-6" font-size="7" font-weight="700" fill="#fff">2</text>
+      </g>
+      <!-- Layout editor: the right miniature is dragged and the real right screen follows. -->
+      <g class="editor">
+        <rect x="-100" y="-60" width="200" height="122" rx="8" fill="#fff"/>
+        <circle cx="-88" cy="-49" r="4" fill="#ff5f57"/>
+        <circle cx="-76" cy="-49" r="4" fill="#febc2e"/>
+        <circle cx="-64" cy="-49" r="4" fill="#28c840"/>
+        <text x="0" y="-46" font-size="9" font-weight="600" fill="#555" text-anchor="middle">Layout</text>
+        <rect x="-94" y="-36" width="188" height="92" rx="5" fill="#f3f3f7"/>
+        <rect x="-87" y="-14.5" width="50.6" height="33" rx="2" fill="#e95420"/>
+        <rect x="-35.5" y="-22" width="66" height="41.4" rx="2" fill="#6d63ff"/>
+        <g class="mini-r anim">
+          <rect x="31.4" y="-20.7" width="55" height="35.2" rx="2" fill="#1f7ae0"/>
+          <rect class="drag anim" x="31.4" y="-20.7" width="55" height="35.2" rx="2" fill="none" stroke="#111" stroke-width="1.5"/>
+        </g>
       </g>
     </g>
   </g>
@@ -218,28 +227,31 @@
   <!-- Windows: taskbar with centered start button. -->
   <g class="scr-r anim">
     <rect x="-125" y="-80" width="250" height="160" rx="8" fill="#2b2c48"/>
-    <rect x="-120" y="-75" width="240" height="150" rx="3" fill="url(#wall-r)"/>
-    <rect x="-120" y="61" width="240" height="14" fill="#1b1b2b" opacity="0.8"/>
-    <g fill="#5aa9ff">
-      <rect x="-29" y="64.5" width="3.4" height="3.4"/><rect x="-25" y="64.5" width="3.4" height="3.4"/>
-      <rect x="-29" y="68.5" width="3.4" height="3.4"/><rect x="-25" y="68.5" width="3.4" height="3.4"/>
+    <clipPath id="in-r"><rect x="-120" y="-75" width="240" height="150" rx="3"/></clipPath>
+    <g clip-path="url(#in-r)">
+      <rect x="-120" y="-75" width="240" height="150" rx="3" fill="url(#wall-r)"/>
+      <rect x="-120" y="61" width="240" height="14" fill="#1b1b2b" opacity="0.8"/>
+      <g fill="#5aa9ff">
+        <rect x="-29" y="64.5" width="3.4" height="3.4"/><rect x="-25" y="64.5" width="3.4" height="3.4"/>
+        <rect x="-29" y="68.5" width="3.4" height="3.4"/><rect x="-25" y="68.5" width="3.4" height="3.4"/>
+      </g>
+      <rect x="-14" y="64.5" width="7.4" height="7.4" rx="1.5" fill="#f2c94c"/>
+      <rect x="0" y="64.5" width="7.4" height="7.4" rx="1.5" fill="#56ccf2"/>
+      <rect x="14" y="64.5" width="7.4" height="7.4" rx="1.5" fill="#e0e0e0"/>
+      <rect x="-95" y="-58" width="190" height="105" rx="4" fill="#fff"/>
+      <path d="M-95 -40 V-54 a4 4 0 0 1 4 -4 H91 a4 4 0 0 1 4 4 V-40 Z" fill="#f3f3f3"/>
+      <text x="-87" y="-45.5" font-size="9" fill="#333">Notes</text>
+      <rect x="64" y="-49.5" width="7" height="1.2" fill="#555"/>
+      <path d="M79 -52.5 l6 6 M85 -52.5 l-6 6" stroke="#555" stroke-width="1.2"/>
+      <rect x="-84" y="-4" width="150" height="6" rx="3" fill="#ececec"/>
+      <rect x="-84" y="9" width="110" height="6" rx="3" fill="#ececec"/>
     </g>
-    <rect x="-14" y="64.5" width="7.4" height="7.4" rx="1.5" fill="#f2c94c"/>
-    <rect x="0" y="64.5" width="7.4" height="7.4" rx="1.5" fill="#56ccf2"/>
-    <rect x="14" y="64.5" width="7.4" height="7.4" rx="1.5" fill="#e0e0e0"/>
-    <rect x="-95" y="-58" width="190" height="105" rx="4" fill="#fff"/>
-    <path d="M-95 -40 V-54 a4 4 0 0 1 4 -4 H91 a4 4 0 0 1 4 4 V-40 Z" fill="#f3f3f3"/>
-    <text x="-87" y="-45.5" font-size="9" fill="#333">Notes</text>
-    <rect x="64" y="-49.5" width="7" height="1.2" fill="#555"/>
-    <path d="M79 -52.5 l6 6 M85 -52.5 l-6 6" stroke="#555" stroke-width="1.2"/>
-    <rect x="-84" y="-4" width="150" height="6" rx="3" fill="#ececec"/>
-    <rect x="-84" y="9" width="110" height="6" rx="3" fill="#ececec"/>
     <rect class="drag anim" x="-125" y="-80" width="250" height="160" rx="8" fill="none" stroke="#b3aeff" stroke-width="3"/>
   </g>
 
   <!-- The new shared edge lights up on drop and when the cursor crosses it. -->
-  <rect class="glow-c anim" x="621" y="187" width="4" height="102" fill="#b3aeff"/>
-  <rect class="glow-c anim" x="639" y="187" width="4" height="102" fill="#b3aeff"/>
+  <rect clip-path="url(#clip-c)" class="glow-c anim" x="621" y="187" width="4" height="102" fill="#b3aeff"/>
+  <rect clip-path="url(#clip-r1)" class="glow-c anim" x="639" y="187" width="4" height="102" fill="#b3aeff"/>
 
   <g clip-path="url(#clip-c)"><g class="cursor anim"><use href="#arrow"/></g></g>
   <g clip-path="url(#clip-r)"><g class="cursor anim"><use href="#arrow"/></g></g>
