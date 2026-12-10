@@ -394,16 +394,20 @@ class Server:
             )
         )
 
-    async def share_certificate(self, timeout: int = 30) -> Tuple[bool, Optional[str]]:
-        """Show an OTP for pairing, reusing the active one if any."""
+    async def share_certificate(self, timeout: int = 30) -> Tuple[Optional[str], int]:
+        """Show an OTP for pairing, reusing the active one if any.
+
+        Returns the OTP and the seconds it is still valid: a reused OTP
+        keeps its expiry, so the remaining time is not ``timeout``.
+        """
         if self._cert_sharing is None or not self._cert_sharing.is_active():
             self._logger.warning("Pairing needs the server running with TLS")
-            return False, None
+            return None, 0
         otp, remaining = await self._cert_sharing.ensure_active_otp(timeout=timeout)
         if otp is None:
-            return False, None
+            return None, 0
         self._logger.info("OTP ready", valid_seconds=remaining)
-        return True, otp
+        return otp, remaining
 
     async def remove_client(self, uid: str, auto_save: bool = True) -> bool:
         """Remove a client: its configuration and the client role of its pin."""

@@ -2581,17 +2581,17 @@ class Daemon:
 
         try:
             timeout = params.get("timeout", 30)
-            res, otp = await self._server.share_certificate(timeout=timeout)
-            if res and otp:
+            otp, remaining = await self._server.share_certificate(timeout=timeout)
+            if otp:
                 await self._notification_manager.send(
-                    OtpGeneratedEvent(otp=otp, timeout=timeout)
+                    OtpGeneratedEvent(otp=otp, timeout=remaining)
                 )
                 await self._notification_manager.notify_command_success(
                     command,
                     "Certificate sharing started",
                     result_data={
                         "otp": otp,
-                        "timeout": timeout,
+                        "timeout": remaining,
                         "instructions": "Provide this OTP to clients",
                     },
                 )
