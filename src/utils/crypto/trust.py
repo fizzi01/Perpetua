@@ -38,14 +38,17 @@ ROLE_SERVER = "server"
 _DEVICE_ID_RE = re.compile(r"^[A-Z2-7]{52}$")
 
 
-class PeerInfo(msgspec.Struct):
+class PeerInfo(msgspec.Struct, omit_defaults=True):
     hostname: str
-    role: str
     added_at: float
-    # Runtime memory, not settings: where the peer last answered.
+    # One pairing, used in either direction: a peer can be both.
+    roles: list[str] = []
+    # Runtime memory, not settings: where the peer last answered as a server.
     last_connected: float = 0.0
     last_address: str = ""
     last_port: int = 0
+    # Records written before roles held a single one. Read only.
+    role: str = ""
 
 
 def is_device_id(value: str) -> bool:
@@ -71,12 +74,36 @@ class TrustStore:
         device_id = device_id_from_der(cert.public_bytes(serialization.Encoding.DER))
         if self._subject_owner(cert.subject) not in (None, device_id):
             raise ValueError("another paired device has the same subject")
-        info = PeerInfo(hostname=hostname, role=role, added_at=time.time())
+        # Pairing again keeps the other role and the last connection.
+        info = self.get(device_id) or PeerInfo(hostname=hostname, added_at=time.time())
+        info.hostname = hostname
+        if role not in info.roles:
+            info.roles.append(role)
         atomic_write_bytes(self._pem_path(device_id), cert_pem, mode=0o644)
-        atomic_write_bytes(
-            self._info_path(device_id), msgspec.json.encode(info), mode=0o644
-        )
+        self._write(device_id, info)
         return device_id
+
+    def grant(self, device_id: str, role: str) -> bool:
+        """Add a role to a paired peer. False when the peer is not paired."""
+        info = self.get(device_id)
+        if info is None:
+            return False
+        if role not in info.roles:
+            info.roles.append(role)
+            self._write(device_id, info)
+        return True
+
+    def revoke(self, device_id: str, role: str) -> bool:
+        """Drop a role; the last one unpins the peer. False if it was not held."""
+        info = self.get(device_id)
+        if info is None or role not in info.roles:
+            return False
+        info.roles.remove(role)
+        if info.roles:
+            self._write(device_id, info)
+        else:
+            self.remove(device_id)
+        return True
 
     def remove(self, device_id: str) -> bool:
         if not is_device_id(device_id):
@@ -101,11 +128,16 @@ class TrustStore:
         if not self.contains(device_id):
             return None
         try:
-            return msgspec.json.decode(
+            info = msgspec.json.decode(
                 self._info_path(device_id).read_bytes(), type=PeerInfo
             )
         except (OSError, msgspec.DecodeError):
-            return PeerInfo(hostname="", role="", added_at=0.0)
+            return PeerInfo(hostname="", added_at=0.0)
+        if info.role:
+            if info.role not in info.roles:
+                info.roles.append(info.role)
+            info.role = ""
+        return info
 
     def mark_connected(self, device_id: str, address: str, port: int) -> None:
         """Remember when and where a paired peer last answered."""
@@ -115,17 +147,19 @@ class TrustStore:
         info.last_connected = time.time()
         info.last_address = address
         info.last_port = port
-        atomic_write_bytes(
-            self._info_path(device_id), msgspec.json.encode(info), mode=0o644
-        )
+        self._write(device_id, info)
+
+    def peers(self, role: str) -> list[tuple[str, PeerInfo]]:
+        """Paired peers holding this role, as (device id, info)."""
+        return [
+            (device_id, info)
+            for device_id in self.device_ids()
+            if (info := self.get(device_id)) and role in info.roles
+        ]
 
     def count(self, role: str) -> int:
         """Number of paired peers with this role."""
-        return sum(
-            1
-            for device_id in self.device_ids()
-            if (info := self.get(device_id)) and info.role == role
-        )
+        return len(self.peers(role))
 
     def device_ids(self) -> list[str]:
         return sorted(p.stem for p in self._dir.glob("*.pem") if is_device_id(p.stem))
@@ -157,6 +191,11 @@ class TrustStore:
             if cert.subject == subject:
                 return device_id_from_pem(pem)
         return None
+
+    def _write(self, device_id: str, info: PeerInfo) -> None:
+        atomic_write_bytes(
+            self._info_path(device_id), msgspec.json.encode(info), mode=0o644
+        )
 
     def _pem_path(self, device_id: str) -> Path:
         return self._dir / f"{device_id}.pem"

@@ -402,11 +402,13 @@ class Server:
         return True, otp
 
     async def remove_client(self, uid: str, auto_save: bool = True) -> bool:
-        """Remove a client: its pinned certificate and its configuration."""
+        """Remove a client: its configuration and the client role of its pin."""
         client = self.config.get_client(uid=uid)
         if client is None:
             return False
-        self._trust.remove(uid)
+        # Only the client role: a device that is also our server stays pinned,
+        # and connecting as a client again goes through approval.
+        self._trust.revoke(uid, ROLE_CLIENT)
         if self.connection_handler is not None:
             self.connection_handler.reload_trust()
             if self._running:
@@ -1737,6 +1739,8 @@ class Server:
         return changed
 
     async def _on_client_connected(self, client: ClientObj, streams: list[int]):
+        # It may have been paired the other way round, as our server.
+        self._trust.grant(client.uid, ROLE_CLIENT)
         # Same binding list drives forward routing (server listener) and
         # reverse routing (pushed via the CLIENT_TOPOLOGY command).
         # Force a fresh monitor read: the watch loop only invalidates the
