@@ -1,0 +1,447 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 18 480 240" width="480" height="240" role="img" aria-labelledby="t">
+  <title id="t">A new device finds the server and is paired with a one-time code that never crosses the network; both sides prove they know it, the server allows the device, they exchange certificates and connect. Later the device goes offline and reconnects by itself, with no code.</title>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Ubuntu, Helvetica, Arial, sans-serif; }
+    .anim { animation-duration: 14s; animation-iteration-count: infinite; animation-timing-function: ease-in-out; }
+    .dot { animation: dot 1s ease-in-out infinite; }
+    .dot.d2 { animation-delay: 0.2s; }
+    .dot.d3 { animation-delay: 0.4s; }
+    @keyframes dot { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
+
+    /* Base styles are the final frame, shown when motion is reduced. */
+    .s-idle { opacity: 0; animation-name: s-idle; }
+    .s-code { opacity: 0; animation-name: s-code; }
+    .s-allow { opacity: 0; animation-name: s-allow; }
+    .s-ok { animation-name: s-ok; }
+    .s-wait { opacity: 0; animation-name: s-wait; }
+    .c-search { opacity: 0; animation-name: c-search; }
+    .c-code { opacity: 0; animation-name: c-code; }
+    .c-ok { animation-name: c-ok; }
+    .c-back { opacity: 0; animation-name: c-back; }
+    .c-off { opacity: 0; animation-name: c-off; }
+    .found { opacity: 0; animation-name: found; }
+    .lock-gray { opacity: 0; animation-name: lock-gray; }
+    .linked { animation-name: linked; }
+    .broken { opacity: 0; animation-name: broken; }
+    .pill { animation-name: pill; }
+    .half-l { opacity: 0; animation-name: half-l; }
+    .half-r { opacity: 0; animation-name: half-r; }
+    .cert-l { opacity: 0; animation-name: cert-l; }
+    .cert-r { opacity: 0; animation-name: cert-r; }
+    .cursor { opacity: 0; animation-name: cursor; }
+    .press { animation-name: press; }
+    .ring { opacity: 0; animation-name: ring; transform-box: fill-box; transform-origin: center; animation-timing-function: ease-out; }
+    .ring-late { opacity: 0; animation-name: ring-late; transform-box: fill-box; transform-origin: center; animation-timing-function: ease-out; }
+    .digit-1 { opacity: 0; animation-name: digit-1; }
+    .digit-2 { opacity: 0; animation-name: digit-2; }
+    .digit-3 { opacity: 0; animation-name: digit-3; }
+    .digit-4 { opacity: 0; animation-name: digit-4; }
+    .digit-5 { opacity: 0; animation-name: digit-5; }
+    .digit-6 { opacity: 0; animation-name: digit-6; }
+
+    @keyframes s-idle {
+      0% { opacity: 1; }
+      10.71% { opacity: 1; }
+      12.14% { opacity: 0; }
+      95.71% { opacity: 0; }
+      97.14% { opacity: 1; }
+      100% { opacity: 1; }
+    }
+    @keyframes s-code {
+      0% { opacity: 0; }
+      9.29% { opacity: 0; }
+      10.71% { opacity: 1; }
+      35% { opacity: 1; }
+      36.43% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes s-allow {
+      0% { opacity: 0; }
+      35% { opacity: 0; }
+      36.43% { opacity: 1; }
+      55.71% { opacity: 1; }
+      57.14% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes s-ok {
+      0% { opacity: 0; }
+      58.57% { opacity: 0; }
+      60% { opacity: 1; }
+      70% { opacity: 1; }
+      71.43% { opacity: 0; }
+      82.86% { opacity: 0; }
+      84.29% { opacity: 1; }
+      95.71% { opacity: 1; }
+      97.14% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes s-wait {
+      0% { opacity: 0; }
+      70% { opacity: 0; }
+      71.43% { opacity: 1; }
+      82.86% { opacity: 1; }
+      84.29% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes c-search {
+      0% { opacity: 1; }
+      10.71% { opacity: 1; }
+      12.14% { opacity: 0; }
+      95.71% { opacity: 0; }
+      97.14% { opacity: 1; }
+      100% { opacity: 1; }
+    }
+    @keyframes c-code {
+      0% { opacity: 0; }
+      9.29% { opacity: 0; }
+      10.71% { opacity: 1; }
+      57.14% { opacity: 1; }
+      58.57% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes c-ok {
+      0% { opacity: 0; }
+      58.57% { opacity: 0; }
+      60% { opacity: 1; }
+      68.57% { opacity: 1; }
+      70% { opacity: 0; }
+      82.86% { opacity: 0; }
+      84.29% { opacity: 1; }
+      95.71% { opacity: 1; }
+      97.14% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes c-back {
+      0% { opacity: 0; }
+      80% { opacity: 0; }
+      81.43% { opacity: 1; }
+      82.86% { opacity: 1; }
+      84.29% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes c-off {
+      0% { opacity: 0; }
+      67.14% { opacity: 0; }
+      68.57% { opacity: 0.88; }
+      78.57% { opacity: 0.88; }
+      80% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes found {
+      0% { opacity: 0; }
+      7.14% { opacity: 0; }
+      8.57% { opacity: 1; }
+      58.57% { opacity: 1; }
+      60% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes lock-gray {
+      0% { opacity: 0; }
+      33.57% { opacity: 0; }
+      35% { opacity: 1; }
+      58.57% { opacity: 1; }
+      60% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes linked {
+      0% { opacity: 0; }
+      57.14% { opacity: 0; }
+      58.57% { opacity: 1; }
+      70% { opacity: 1; }
+      71.43% { opacity: 0; }
+      82.86% { opacity: 0; }
+      84.29% { opacity: 1; }
+      95.71% { opacity: 1; }
+      97.14% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes broken {
+      0% { opacity: 0; }
+      68.57% { opacity: 0; }
+      70% { opacity: 1; }
+      84.29% { opacity: 1; }
+      85.71% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes pill {
+      0% { opacity: 0; }
+      84.29% { opacity: 0; }
+      85.71% { opacity: 1; }
+      95.71% { opacity: 1; }
+      97.14% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes half-l {
+      0% { transform: translate(130px, 140px); opacity: 0; }
+      26.43% { transform: translate(130px, 140px); opacity: 0; }
+      27.86% { transform: translate(130px, 140px); opacity: 1; }
+      34.29% { transform: translate(240px, 125px); opacity: 1; }
+      36.43% { transform: translate(240px, 125px); opacity: 0; }
+      100% { transform: translate(240px, 125px); opacity: 0; }
+    }
+    @keyframes half-r {
+      0% { transform: translate(356px, 138px); opacity: 0; }
+      26.43% { transform: translate(356px, 138px); opacity: 0; }
+      27.86% { transform: translate(356px, 138px); opacity: 1; }
+      34.29% { transform: translate(240px, 125px); opacity: 1; }
+      36.43% { transform: translate(240px, 125px); opacity: 0; }
+      100% { transform: translate(240px, 125px); opacity: 0; }
+    }
+    @keyframes cert-l {
+      0% { transform: translate(196px, 107px); opacity: 0; }
+      48.57% { transform: translate(196px, 107px); opacity: 0; }
+      50% { transform: translate(196px, 107px); opacity: 1; }
+      57.14% { transform: translate(270px, 107px); opacity: 1; }
+      58.57% { transform: translate(270px, 107px); opacity: 0; }
+      100% { transform: translate(270px, 107px); opacity: 0; }
+    }
+    @keyframes cert-r {
+      0% { transform: translate(270px, 137px); opacity: 0; }
+      48.57% { transform: translate(270px, 137px); opacity: 0; }
+      50% { transform: translate(270px, 137px); opacity: 1; }
+      57.14% { transform: translate(196px, 137px); opacity: 1; }
+      58.57% { transform: translate(196px, 137px); opacity: 0; }
+      100% { transform: translate(196px, 137px); opacity: 0; }
+    }
+    @keyframes cursor {
+      0% { transform: translate(196px, 182px); opacity: 0; }
+      38.57% { transform: translate(196px, 182px); opacity: 0; }
+      40% { transform: translate(196px, 182px); opacity: 1; }
+      45.71% { transform: translate(152px, 160px); opacity: 1; }
+      50% { transform: translate(152px, 160px); opacity: 1; }
+      52.14% { transform: translate(152px, 160px); opacity: 0; }
+      100% { transform: translate(152px, 160px); opacity: 0; }
+    }
+    @keyframes press {
+      0% { fill: #4f47e4; }
+      46.79% { fill: #4f47e4; }
+      47.14% { fill: #2e27b8; }
+      49.29% { fill: #2e27b8; }
+      50% { fill: #4f47e4; }
+      100% { fill: #4f47e4; }
+    }
+    @keyframes ring {
+      0% { opacity: 0.7; transform: scale(0.7); }
+      10.71% { opacity: 0; transform: scale(1.6); }
+      100% { opacity: 0; transform: scale(1.6); }
+    }
+    @keyframes ring-late {
+      0% { opacity: 0; transform: scale(0.7); }
+      3.57% { opacity: 0; transform: scale(0.7); }
+      4.29% { opacity: 0.7; }
+      14.29% { opacity: 0; transform: scale(1.6); }
+      100% { opacity: 0; transform: scale(1.6); }
+    }
+    @keyframes digit-1 {
+      0% { opacity: 0; }
+      12.14% { opacity: 0; }
+      13.57% { opacity: 1; }
+      57.14% { opacity: 1; }
+      58.57% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes digit-2 {
+      0% { opacity: 0; }
+      14.64% { opacity: 0; }
+      16.07% { opacity: 1; }
+      57.14% { opacity: 1; }
+      58.57% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes digit-3 {
+      0% { opacity: 0; }
+      17.14% { opacity: 0; }
+      18.57% { opacity: 1; }
+      57.14% { opacity: 1; }
+      58.57% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes digit-4 {
+      0% { opacity: 0; }
+      19.64% { opacity: 0; }
+      21.07% { opacity: 1; }
+      57.14% { opacity: 1; }
+      58.57% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes digit-5 {
+      0% { opacity: 0; }
+      22.14% { opacity: 0; }
+      23.57% { opacity: 1; }
+      57.14% { opacity: 1; }
+      58.57% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @keyframes digit-6 {
+      0% { opacity: 0; }
+      24.64% { opacity: 0; }
+      26.07% { opacity: 1; }
+      57.14% { opacity: 1; }
+      58.57% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .anim, .dot { animation: none; }
+    }
+  </style>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#15162e"/>
+      <stop offset="1" stop-color="#231f4a"/>
+    </linearGradient>
+    <linearGradient id="wall-s" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6d63ff"/>
+      <stop offset="1" stop-color="#c26dd8"/>
+    </linearGradient>
+    <linearGradient id="wall-c" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e95420"/>
+      <stop offset="1" stop-color="#77216f"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.2" fill="#fff" opacity="0.07"/>
+    </pattern>
+    <clipPath id="clip-s"><rect x="45" y="70" width="170" height="110" rx="3"/></clipPath>
+    <g id="check">
+      <circle r="11" fill="#28c840"/>
+      <path d="M-5 0.5 L-1.5 4 L5.5 -3.5" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="lock-glyph">
+      <rect x="-4.5" y="-1" width="9" height="7" rx="1.5"/>
+      <path d="M-2.5 -1 V-3.5 a2.5 2.5 0 0 1 5 0 V-1" fill="none" stroke-width="1.6"/>
+    </g>
+    <!-- Device certificate: a card with a seal. -->
+    <g id="cert">
+      <rect x="-9" y="-6.5" width="18" height="13" rx="2" fill="#fff"/>
+      <rect x="-6" y="-3.5" width="8" height="1.6" rx="0.8" fill="#b9b9c6"/>
+      <rect x="-6" y="-0.5" width="6" height="1.6" rx="0.8" fill="#b9b9c6"/>
+      <circle cx="4.5" cy="2" r="2.6" fill="#4f47e4"/>
+    </g>
+  </defs>
+
+  <rect y="18" width="480" height="240" rx="18" fill="url(#bg)"/>
+  <rect y="18" width="480" height="240" rx="18" fill="url(#dots)"/>
+
+  <!-- Server, macOS style. -->
+  <rect x="40" y="65" width="180" height="120" rx="8" fill="#2b2c48"/>
+  <rect x="45" y="70" width="170" height="110" rx="3" fill="url(#wall-s)"/>
+  <rect x="45" y="70" width="170" height="7" fill="#fff" opacity="0.4"/>
+  <rect x="62" y="88" width="136" height="80" rx="7" fill="#fff"/>
+  <circle cx="72" cy="97" r="3" fill="#ff5f57"/>
+  <circle cx="82" cy="97" r="3" fill="#febc2e"/>
+  <circle cx="92" cy="97" r="3" fill="#28c840"/>
+  <g class="s-idle anim">
+    <circle cx="130" cy="132" r="14" fill="none" stroke="#4f47e4" stroke-width="2.5"/>
+    <path d="M130 123 V132" stroke="#4f47e4" stroke-width="2.5" stroke-linecap="round"/>
+  </g>
+  <g class="s-code anim">
+    <text x="130" y="120" font-size="8.5" fill="#888" text-anchor="middle">Pairing code</text>
+    <text x="130" y="146" font-size="20" font-weight="700" fill="#1d1d1f" text-anchor="middle" letter-spacing="1.5">482 913</text>
+  </g>
+  <g class="s-allow anim">
+    <text x="130" y="116" font-size="8.5" fill="#888" text-anchor="middle">New device</text>
+    <text x="130" y="131" font-size="10" font-weight="600" fill="#1d1d1f" text-anchor="middle">ubuntu-laptop</text>
+    <rect x="87" y="141" width="38" height="16" rx="4" fill="#ececef"/>
+    <text x="106" y="152" font-size="8.5" fill="#444" text-anchor="middle">Deny</text>
+    <rect class="press anim" x="135" y="141" width="38" height="16" rx="4" fill="#4f47e4"/>
+    <text x="154" y="152" font-size="8.5" fill="#fff" text-anchor="middle">Allow</text>
+  </g>
+  <g class="s-ok anim">
+    <use href="#check" x="130" y="126"/>
+    <text x="130" y="154" font-size="9.5" fill="#1d1d1f" text-anchor="middle">Connected</text>
+  </g>
+  <g class="s-wait anim">
+    <circle cx="130" cy="126" r="11" fill="#d4d4da"/>
+    <text x="130" y="154" font-size="9.5" fill="#888" text-anchor="middle">Disconnected</text>
+  </g>
+  <text x="130" y="210" font-size="12" font-weight="600" fill="#fff" text-anchor="middle">Server</text>
+
+  <!-- New device, GNOME style. -->
+  <circle class="ring anim" cx="350" cy="125" r="62" fill="none" stroke="#8f89ff" stroke-width="1.5"/>
+  <circle class="ring-late anim" cx="350" cy="125" r="62" fill="none" stroke="#8f89ff" stroke-width="1.5"/>
+  <rect x="260" y="65" width="180" height="120" rx="8" fill="#2b2c48"/>
+  <rect x="265" y="70" width="170" height="110" rx="3" fill="url(#wall-c)"/>
+  <rect x="265" y="70" width="170" height="7" fill="#111" opacity="0.85"/>
+  <rect x="265" y="77" width="15" height="103" fill="#1d1d1d" opacity="0.7"/>
+  <rect x="268.5" y="83" width="8" height="8" rx="2" fill="#4a90d9"/>
+  <rect x="268.5" y="96" width="8" height="8" rx="2" fill="#f6d32d"/>
+  <rect x="268.5" y="109" width="8" height="8" rx="2" fill="#33d17a"/>
+  <rect x="288" y="88" width="136" height="80" rx="7" fill="#fff"/>
+  <path d="M288 104 V95 a7 7 0 0 1 7 -7 H417 a7 7 0 0 1 7 7 V104 Z" fill="#ebebeb"/>
+  <circle cx="415" cy="96" r="3.5" fill="#d0d0d0"/>
+  <g class="c-search anim">
+    <text x="356" y="127" font-size="8.5" fill="#666" text-anchor="middle">Looking for servers</text>
+    <circle class="dot" cx="348" cy="142" r="2.5" fill="#e95420"/>
+    <circle class="dot d2" cx="356" cy="142" r="2.5" fill="#e95420"/>
+    <circle class="dot d3" cx="364" cy="142" r="2.5" fill="#e95420"/>
+  </g>
+  <g class="c-code anim">
+    <text x="356" y="120" font-size="8.5" fill="#888" text-anchor="middle">Enter pairing code</text>
+    <g fill="#f4f4f6" stroke="#d6d6dc">
+      <rect x="304" y="129" width="14" height="19" rx="3"/>
+      <rect x="322" y="129" width="14" height="19" rx="3"/>
+      <rect x="340" y="129" width="14" height="19" rx="3"/>
+      <rect x="358" y="129" width="14" height="19" rx="3"/>
+      <rect x="376" y="129" width="14" height="19" rx="3"/>
+      <rect x="394" y="129" width="14" height="19" rx="3"/>
+    </g>
+    <g font-size="11" font-weight="700" fill="#1d1d1f" text-anchor="middle">
+      <text class="digit-1 anim" x="311" y="143">4</text>
+      <text class="digit-2 anim" x="329" y="143">8</text>
+      <text class="digit-3 anim" x="347" y="143">2</text>
+      <text class="digit-4 anim" x="365" y="143">9</text>
+      <text class="digit-5 anim" x="383" y="143">1</text>
+      <text class="digit-6 anim" x="401" y="143">3</text>
+    </g>
+  </g>
+  <g class="c-ok anim">
+    <use href="#check" x="356" y="126"/>
+    <text x="356" y="154" font-size="9.5" fill="#1d1d1f" text-anchor="middle">Connected</text>
+  </g>
+  <g class="c-back anim">
+    <text x="356" y="127" font-size="8.5" fill="#666" text-anchor="middle">Reconnecting</text>
+    <circle class="dot" cx="348" cy="142" r="2.5" fill="#e95420"/>
+    <circle class="dot d2" cx="356" cy="142" r="2.5" fill="#e95420"/>
+    <circle class="dot d3" cx="364" cy="142" r="2.5" fill="#e95420"/>
+  </g>
+  <!-- Device switched off. -->
+  <rect class="c-off anim" x="265" y="70" width="170" height="110" rx="3" fill="#0b0b14"/>
+  <text x="350" y="210" font-size="12" font-weight="600" fill="#fff" text-anchor="middle">New device</text>
+
+  <!-- Link: discovered, verified with the code, paired, dropped, back. -->
+  <path class="found anim" d="M222 125 H258" stroke="#8f89ff" stroke-width="2" stroke-dasharray="4 4"/>
+  <g class="lock-gray anim">
+    <circle cx="240" cy="125" r="10" fill="#15162e" stroke="#8f89ff" stroke-width="2"/>
+    <use href="#lock-glyph" x="240" y="125" fill="#8f89ff" stroke="#8f89ff"/>
+  </g>
+  <g class="linked anim">
+    <path d="M222 125 H258" stroke="#28c840" stroke-width="2.5"/>
+    <circle cx="240" cy="125" r="10" fill="#15162e" stroke="#28c840" stroke-width="2"/>
+    <use href="#lock-glyph" x="240" y="125" fill="#28c840" stroke="#28c840"/>
+  </g>
+  <g class="broken anim" stroke="#6b6b85" stroke-width="2" stroke-linecap="round">
+    <path d="M222 125 H232"/>
+    <path d="M248 125 H258"/>
+  </g>
+
+  <!-- Each side derives its half from the code it knows; only the halves meet. -->
+  <g class="half-l anim">
+    <path d="M-0.5 -12 A12 12 0 0 0 -0.5 12 Z" fill="#8f89ff" stroke="#fff" stroke-width="1.2"/>
+  </g>
+  <g class="half-r anim">
+    <path d="M0.5 -12 A12 12 0 0 1 0.5 12 Z" fill="#b3aeff" stroke="#fff" stroke-width="1.2"/>
+  </g>
+  <use class="cert-l anim" href="#cert"/>
+  <use class="cert-r anim" href="#cert"/>
+
+  <g class="pill anim">
+    <rect x="165" y="222" width="150" height="20" rx="10" fill="#28c840" opacity="0.18"/>
+    <text x="240" y="235.5" font-size="10" fill="#7ee08f" text-anchor="middle">Reconnected automatically</text>
+  </g>
+
+  <g clip-path="url(#clip-s)">
+    <g class="cursor anim">
+      <path d="M0 0 L0 15 L4 11.5 L6.8 17.5 L9.2 16.4 L6.4 10.6 L11 10.6 Z" fill="#fff" stroke="#111" stroke-width="1.1" stroke-linejoin="round"/>
+    </g>
+  </g>
+</svg>
