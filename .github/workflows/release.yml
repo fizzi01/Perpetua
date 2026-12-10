@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write
   contents: write
   issues: write
   pull-requests: write
@@ -49,12 +50,13 @@ jobs:
             git push --force origin "$PR_BRANCH"
           fi
 
-      - name: Create alpha pre-release
+      - name: Build alpha pre-release
         # A rerun sees no PR output (release-please finds the PR up to date),
         # so it falls back to looking the PR up instead of skipping.
         if: ${{ steps.release.outputs.pr != '' || github.event_name == 'workflow_dispatch' || github.run_attempt > 1 }}
         env:
           GH_TOKEN: ${{ secrets.PERPETUA_TOKEN }}
+          DISPATCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_PR: ${{ steps.release.outputs.pr }}
         run: |
           # Resolve the release PR branch
@@ -113,28 +115,41 @@ jobs:
             git push origin --delete "$branch" || true
           done
 
-          # Replace the previous alpha release
-          gh release delete "$ALPHA_TAG" --yes --cleanup-tag || true
           # Remove legacy versioned alpha releases (v*-alpha) from before the fixed tag
           gh release list --json tagName -q '.[].tagName' | { grep '\-alpha$' || true; } | while read -r tag; do
             echo "Deleting legacy alpha release: $tag"
             gh release delete "$tag" --yes --cleanup-tag || true
           done
 
-          # Create pre-release (triggers build.yml via 'release: published')
-          retry gh release create "$ALPHA_TAG" \
-            --target "$ALPHA_BRANCH" \
-            --title "v${ALPHA_VERSION}" \
-            --prerelease \
-            --generate-notes
+          # Build first: build.yml replaces the alpha release only once the
+          # assets exist, so the current alpha stays published until then.
+          retry env GH_TOKEN="$DISPATCH_TOKEN" gh workflow run build.yml \
+            --ref "$ALPHA_BRANCH" \
+            -f update-release=true \
+            -f release-tag="$ALPHA_TAG"
 
-      - name: Cleanup alpha pre-releases
+      - name: Retire alpha pre-release
         if: ${{ steps.release.outputs.releases_created == 'true' }}
         env:
-          GH_TOKEN: ${{ secrets.PERPETUA_TOKEN }}
+          # GITHUB_TOKEN: creating the placeholder must not trigger build.yml
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag_name }}
         run: |
-          # Delete the fixed alpha release and tag
-          gh release delete alpha --yes --cleanup-tag 2>/dev/null || true
+          # The alpha release is never deleted, so the README preview badge
+          # always resolves: it becomes an empty placeholder pointing at the
+          # stable release until the next alpha replaces it.
+          REPO_URL="${{ github.server_url }}/${{ github.repository }}"
+          TITLE="No preview available"
+          NOTES="The last preview was released as [${RELEASE_TAG}](${REPO_URL}/releases/tag/${RELEASE_TAG}). A new preview appears here when the next release is being prepared."
+          if gh release view alpha >/dev/null 2>&1; then
+            gh release view alpha --json assets -q '.assets[].name' | while read -r asset; do
+              gh release delete-asset alpha "$asset" --yes
+            done
+            gh release edit alpha --title "$TITLE" --notes "$NOTES" --prerelease
+          else
+            gh release create alpha --target "${{ github.sha }}" --title "$TITLE" --notes "$NOTES" --prerelease
+          fi
+
           # Delete any legacy versioned alpha releases (v*-alpha)
           gh release list --json tagName -q '.[].tagName' | { grep '\-alpha$' || true; } | while read -r tag; do
             echo "Deleting legacy alpha release: $tag"
