@@ -151,6 +151,7 @@ def _server(monkeypatch, *clients):
     server.save_config = AsyncMock()
     server.event_bus = MagicMock(dispatch=AsyncMock())
     server._send_notification = AsyncMock()
+    server._trust = MagicMock()
     server._client_locks = {}
     server._reset_layout_state()
     monkeypatch.setattr(Screen, "get_monitors_cached", classmethod(lambda cls: SERVER))

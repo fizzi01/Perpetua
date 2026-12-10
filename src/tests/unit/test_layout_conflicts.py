@@ -60,6 +60,7 @@ def _server(monkeypatch, monitors, clients):
     s.save_config = AsyncMock()
     s.event_bus = MagicMock(dispatch=AsyncMock())
     s._send_notification = AsyncMock()
+    s._trust = MagicMock()
     s._client_locks = {}
     s._reset_layout_state()
     monkeypatch.setattr(

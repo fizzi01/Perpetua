@@ -20,6 +20,7 @@ server trusts the client without a restart."""
 
 import asyncio
 import ssl
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -30,6 +31,7 @@ from network.connection.server import ConnectionHandler
 from service.client import Client
 from service.server import Server
 from utils.crypto.tls import build_context
+from utils.crypto.trust import ROLE_CLIENT, ROLE_SERVER
 from utils.net.channel import Channel, open_channel
 
 
@@ -225,6 +227,71 @@ async def test_unpairing_the_server_in_use_ends_the_session(services, monkeypatc
     assert await client.unpair_server(server._identity.device_id) is True
     await asyncio.sleep(0)
     stop.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Roles swapped: one pairing, used the other way round
+# ---------------------------------------------------------------------------
+
+
+async def test_a_client_turned_server_is_listed_once_connected(services, monkeypatch):
+    """The old server connects to its old client: the Servers list shows it."""
+    server, client = services
+    peer_id = client._trust.add(server._identity.cert_pem, "old-client", ROLE_CLIENT)
+    assert client.get_paired_servers() == []
+    for name in ("_initialize_components", "save_config", "_send_notification"):
+        monkeypatch.setattr(client, name, AsyncMock())
+    client.connection_handler = SimpleNamespace(
+        server_id=peer_id, host="10.0.0.7", port=55655
+    )
+
+    await client._on_connected(ClientObj(uid=client._identity.device_id))
+
+    [listed] = client.get_paired_servers()
+    assert listed["device_id"] == peer_id and listed["in_use"] is True
+    assert client.get_security_info()["server"]["device_id"] == peer_id
+    assert sorted(client._trust.get(peer_id).roles) == [ROLE_CLIENT, ROLE_SERVER]
+
+
+async def test_a_server_turned_client_is_counted_once_connected(services, monkeypatch):
+    server, client = services
+    peer_id = server._trust.add(client._identity.cert_pem, "old-server", ROLE_SERVER)
+    assert server.get_security_info()["paired_clients"] == 0
+    for name in ("save_config", "_send_notification"):
+        monkeypatch.setattr(server, name, AsyncMock())
+
+    await server._on_client_connected(ClientObj(uid=peer_id), streams=[])
+
+    assert server.get_security_info()["paired_clients"] == 1
+    assert sorted(server._trust.get(peer_id).roles) == [ROLE_CLIENT, ROLE_SERVER]
+
+
+async def test_removing_a_client_keeps_it_as_our_server(services):
+    """Only the client role goes: connecting as a client needs approval again."""
+    server, client = services
+    peer_id = server._trust.add(client._identity.cert_pem, "peer", ROLE_SERVER)
+    server._trust.grant(peer_id, ROLE_CLIENT)
+    server.config.add_client(client=ClientObj(uid=peer_id))
+
+    assert await server.remove_client(uid=peer_id, auto_save=False)
+    assert server._trust.get(peer_id).roles == [ROLE_SERVER]
+    assert server.config.get_client(uid=peer_id) is None
+
+
+async def test_unpairing_a_server_forgets_it_in_both_roles(services):
+    server, client = services
+    peer_id = client._trust.add(server._identity.cert_pem, "peer", ROLE_SERVER)
+    client._trust.grant(peer_id, ROLE_CLIENT)
+
+    assert await client.unpair_server(peer_id) is True
+    assert not client._trust.contains(peer_id)
+
+
+async def test_a_peer_that_was_only_our_client_cannot_be_unpaired_as_server(services):
+    server, client = services
+    peer_id = client._trust.add(server._identity.cert_pem, "peer", ROLE_CLIENT)
+    assert await client.unpair_server(peer_id) is False
+    assert client._trust.contains(peer_id)
 
 
 async def test_security_info_before_and_after_pairing(services):

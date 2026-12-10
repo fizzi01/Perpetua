@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from utils.crypto.identity import DeviceIdentity, device_id_from_pem
-from utils.crypto.trust import ROLE_SERVER, TrustStore, is_device_id
+from utils.crypto.trust import ROLE_CLIENT, ROLE_SERVER, TrustStore, is_device_id
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 
@@ -167,6 +167,55 @@ def test_records_without_the_new_fields_still_load(tmp_path, peer_pem):
     )
     info = store.get(device_id)
     assert (info.hostname, info.last_address, info.last_port) == ("old", "", 0)
+
+
+def test_a_single_role_record_reads_as_roles(tmp_path, peer_pem):
+    store = TrustStore(tmp_path)
+    device_id = store.add(peer_pem, "peer", ROLE_SERVER)
+    (tmp_path / "peers" / f"{device_id}.json").write_text(
+        '{"hostname": "old", "role": "client", "added_at": 1.0}'
+    )
+    assert store.get(device_id).roles == [ROLE_CLIENT]
+    assert store.count(ROLE_CLIENT) == 1 and store.count(ROLE_SERVER) == 0
+
+
+def test_pairing_in_the_other_role_keeps_both(tmp_path, peer_pem):
+    store = TrustStore(tmp_path)
+    device_id = store.add(peer_pem, "peer", ROLE_SERVER)
+    store.mark_connected(device_id, "10.0.0.7", 55655)
+    store.add(peer_pem, "renamed", ROLE_CLIENT)
+    info = TrustStore(tmp_path).get(device_id)
+    assert sorted(info.roles) == [ROLE_CLIENT, ROLE_SERVER]
+    assert info.hostname == "renamed"
+    assert (info.last_address, info.last_port) == ("10.0.0.7", 55655)
+
+
+def test_a_role_is_granted_only_to_a_paired_peer(tmp_path, peer_pem):
+    store = TrustStore(tmp_path)
+    device_id = store.add(peer_pem, "peer", ROLE_CLIENT)
+    assert [d for d, _ in store.peers(ROLE_SERVER)] == []
+    assert store.grant(device_id, ROLE_SERVER) is True
+    assert store.grant(device_id, ROLE_SERVER) is True  # already held
+    assert TrustStore(tmp_path).get(device_id).roles == [ROLE_CLIENT, ROLE_SERVER]
+    assert [d for d, _ in store.peers(ROLE_SERVER)] == [device_id]
+
+    assert store.grant("A" * 52, ROLE_SERVER) is False
+    assert store.device_ids() == [device_id]
+
+
+def test_the_last_revoked_role_unpins_the_peer(tmp_path, peer_pem):
+    store = TrustStore(tmp_path)
+    device_id = store.add(peer_pem, "peer", ROLE_CLIENT)
+    store.grant(device_id, ROLE_SERVER)
+
+    assert store.revoke(device_id, ROLE_CLIENT) is True
+    assert TrustStore(tmp_path).get(device_id).roles == [ROLE_SERVER]
+    assert store.all_pems() == [peer_pem]
+    assert store.revoke(device_id, ROLE_CLIENT) is False
+
+    assert store.revoke(device_id, ROLE_SERVER) is True
+    assert not store.contains(device_id)
+    assert store.revoke(device_id, ROLE_SERVER) is False
 
 
 def test_subject_of_another_device_is_refused(tmp_path, peer_pem):

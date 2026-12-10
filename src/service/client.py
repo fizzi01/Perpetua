@@ -461,27 +461,27 @@ class Client:
 
     def get_paired_servers(self) -> list[Dict[str, object]]:
         """Paired servers for the GUI, most recently used first."""
-        servers = []
-        for device_id in self._trust.device_ids():
-            info = self._trust.get(device_id)
-            if info is None or info.role != ROLE_SERVER:
-                continue
-            servers.append(
-                {
-                    "device_id": device_id,
-                    "name": info.hostname,
-                    "added_at": info.added_at,
-                    "last_connected": info.last_connected,
-                    "last_address": info.last_address,
-                    "in_use": self._connected and device_id == self._target_id,
-                }
-            )
+        servers = [
+            {
+                "device_id": device_id,
+                "name": info.hostname,
+                "added_at": info.added_at,
+                "last_connected": info.last_connected,
+                "last_address": info.last_address,
+                "in_use": self._connected and device_id == self._target_id,
+            }
+            for device_id, info in self._trust.peers(ROLE_SERVER)
+        ]
         return sorted(servers, key=lambda server: -server["last_connected"])
 
     async def unpair_server(self, device_id: str) -> bool:
-        """Forget a paired server. A session with it ends."""
+        """Forget a paired server, in both roles. A session with it ends.
+
+        The client has no other gate: a pin left as "client" would let it
+        connect to the same server again without an OTP.
+        """
         info = self._trust.get(device_id)
-        if info is None or info.role != ROLE_SERVER:
+        if info is None or ROLE_SERVER not in info.roles:
             return False
         self._trust.remove(device_id)
         if self.connection_handler is not None:
@@ -691,8 +691,7 @@ class Client:
             return self._target_id
         servers = [
             (info.last_connected, device_id)
-            for device_id in self._trust.device_ids()
-            if (info := self._trust.get(device_id)) and info.role == ROLE_SERVER
+            for device_id, info in self._trust.peers(ROLE_SERVER)
         ]
         return max(servers)[1] if servers else ""
 
@@ -732,15 +731,8 @@ class Client:
             for svc in self._found_services or []
             if svc.uid and svc.port and self._trust.contains(svc.uid)
         }
-        for device_id in self._trust.device_ids():
-            info = self._trust.get(device_id)
-            if (
-                device_id not in entries
-                and info is not None
-                and info.role == ROLE_SERVER
-                and info.last_address
-                and info.last_port
-            ):
+        for device_id, info in self._trust.peers(ROLE_SERVER):
+            if device_id not in entries and info.last_address and info.last_port:
                 entries[device_id] = (device_id, [info.last_address], info.last_port)
 
         def rank(entry: tuple[str, list[str], int]) -> tuple[bool, float]:
@@ -1705,6 +1697,8 @@ class Client:
         handler = self.connection_handler
         if handler is not None and handler.server_id:
             self._target_id = handler.server_id
+            # It may have been paired the other way round, as our client.
+            self._trust.grant(handler.server_id, ROLE_SERVER)
             self._trust.mark_connected(handler.server_id, handler.host, handler.port)
         # Initialize components
         try:
