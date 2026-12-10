@@ -362,7 +362,7 @@ class TestConfigCacheInvalidation:
 
     async def test_save_invalidates_cache(self, server_config, temp_dir):
         """After save() the cached parse for the same file is dropped."""
-        from config import _config_cache
+        from config.store import _config_cache
 
         config_file = os.path.join(str(temp_dir), "cache_inval.json")
         server_config.set_connection_params(host="1.2.3.4", port=4242)
@@ -401,7 +401,11 @@ class TestConfigCacheInvalidation:
 
     def test_cache_evicts_lru_when_over_capacity(self, server_config, temp_dir):
         """OrderedDict eviction kicks in once `_CONFIG_CACHE_MAX` is exceeded."""
-        from config import _CONFIG_CACHE_MAX, _config_cache, _get_cached_or_load_sync
+        from config.store import (
+            _CONFIG_CACHE_MAX,
+            _config_cache,
+            _get_cached_or_load_sync,
+        )
 
         _config_cache.clear()
 
@@ -422,7 +426,7 @@ class TestConfigCacheInvalidation:
 
     def test_cache_hit_promotes_entry(self, temp_dir):
         """Touching an entry moves it to most-recently-used end of the LRU."""
-        from config import _config_cache, _get_cached_or_load_sync
+        from config.store import _config_cache, _get_cached_or_load_sync
 
         _config_cache.clear()
 
@@ -808,3 +812,40 @@ class TestSharedConfigFileWrites:
         assert cfg.init_config_file() is False
         config_dir = cfg.get_config_dir()
         assert not os.path.isdir(config_dir) or os.listdir(config_dir) == []
+
+
+# ============================================================================
+# Test the obsolete ``general`` section: written by earlier versions, never read
+# ============================================================================
+
+
+@pytest.mark.anyio
+class TestObsoleteGeneralSection:
+    async def test_save_drops_the_general_section(self, server_config, temp_dir):
+        config_file = temp_dir / "config.json"
+        config_file.write_text(
+            json.dumps(
+                {
+                    "general": {"default_port": 1234},
+                    "client": {"client_hostname": "kept"},
+                }
+            )
+        )
+
+        await server_config.save(str(config_file))
+
+        saved = json.loads(config_file.read_text())
+        assert "general" not in saved
+        assert saved["client"] == {"client_hostname": "kept"}
+        assert server_config.app_config.server_key in saved
+
+    def test_new_config_has_only_server_and_client(self, temp_dir):
+        cfg = ApplicationConfig(auto_init=False)
+        cfg.set_save_path(str(temp_dir))
+
+        assert cfg.init_config_file() is True
+
+        config_file = os.path.join(cfg.get_config_dir(), cfg.config_file)
+        with open(config_file) as f:
+            saved = json.load(f)
+        assert sorted(saved) == sorted([cfg.server_key, cfg.client_key])
