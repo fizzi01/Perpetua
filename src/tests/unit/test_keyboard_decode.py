@@ -1,0 +1,169 @@
+#  Perpetua - open-source and cross-platform KVM software.
+#  Copyright (c) 2026 Federico Izzi.
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+"""Raw capture events -> key transitions, for every platform."""
+
+from input.keyboard.decode import (
+    DarwinDecoder,
+    DarwinRawEvent,
+    EvdevDecoder,
+    EvdevRawEvent,
+    Win32Decoder,
+    Win32RawEvent,
+)
+from input.keyboard.decode import darwin as d
+from input.keyboard.decode import win32 as w
+from input.keyboard.keys import KeyAction as A
+from input.keyboard.keys import KeyTransition as T
+from input.keyboard.keys import PhysicalKey as K
+from input.keyboard.keys import Platform, keymap_for
+
+SHIFT_GENERIC = 0x20000
+
+
+def _flags(*device_bits: int) -> int:
+    bits = 0
+    for b in device_bits:
+        bits |= b
+    return bits | (SHIFT_GENERIC if bits & 0x06 else 0)
+
+
+class TestDarwin:
+    def setup_method(self):
+        self.dec = DarwinDecoder(keymap_for(Platform.MAC))
+
+    def test_key_down_up_and_repeat(self):
+        assert self.dec.decode(DarwinRawEvent(d.KEY_DOWN, 0x0D)) == [T(K.KEY_W, A.DOWN)]
+        assert self.dec.decode(DarwinRawEvent(d.KEY_DOWN, 0x0D, autorepeat=True)) == [
+            T(K.KEY_W, A.REPEAT)
+        ]
+        assert self.dec.decode(DarwinRawEvent(d.KEY_UP, 0x0D)) == [T(K.KEY_W, A.UP)]
+
+    def test_key_identity_ignores_modifier_flags(self):
+        shifted = DarwinRawEvent(d.KEY_UP, 0x0D, flags=_flags(0x02))
+        assert self.dec.decode(shifted) == [T(K.KEY_W, A.UP)]
+
+    def test_both_shifts_release_the_right_side(self):
+        """Releasing one Shift while the other is held is a release."""
+        fc = d.FLAGS_CHANGED
+        assert self.dec.decode(DarwinRawEvent(fc, 0x38, _flags(0x02))) == [
+            T(K.SHIFT_LEFT, A.DOWN)
+        ]
+        assert self.dec.decode(DarwinRawEvent(fc, 0x3C, _flags(0x02, 0x04))) == [
+            T(K.SHIFT_RIGHT, A.DOWN)
+        ]
+        assert self.dec.decode(DarwinRawEvent(fc, 0x38, _flags(0x04))) == [
+            T(K.SHIFT_LEFT, A.UP)
+        ]
+        assert self.dec.decode(DarwinRawEvent(fc, 0x3C, 0)) == [T(K.SHIFT_RIGHT, A.UP)]
+
+    def test_caps_lock_is_a_press_and_release(self):
+        caps = DarwinRawEvent(d.FLAGS_CHANGED, 0x39, 0x10000)
+        assert self.dec.decode(caps) == [T(K.CAPS_LOCK, A.DOWN), T(K.CAPS_LOCK, A.UP)]
+
+    def test_generic_flags_only_fall_back_to_keycode(self):
+        down = DarwinRawEvent(d.FLAGS_CHANGED, 0x3E, 0x40000)
+        up = DarwinRawEvent(d.FLAGS_CHANGED, 0x3E, 0)
+        assert self.dec.decode(down) == [T(K.CONTROL_RIGHT, A.DOWN)]
+        assert self.dec.decode(up) == [T(K.CONTROL_RIGHT, A.UP)]
+
+    def test_generic_bit_keeps_the_side_already_down(self):
+        fc = d.FLAGS_CHANGED
+        assert self.dec.decode(DarwinRawEvent(fc, 0x3B, 0x40000)) == [
+            T(K.CONTROL_LEFT, A.DOWN)
+        ]
+        # Another Ctrl event, group bit still set: nothing changes for left.
+        assert self.dec.decode(DarwinRawEvent(fc, 0x3E, 0x40000)) == [
+            T(K.CONTROL_RIGHT, A.DOWN)
+        ]
+        assert self.dec.decode(DarwinRawEvent(fc, 0x3B, 0)) == [
+            T(K.CONTROL_LEFT, A.UP),
+            T(K.CONTROL_RIGHT, A.UP),
+        ]
+
+    def test_fn_flags_change_is_ignored(self):
+        assert self.dec.decode(DarwinRawEvent(d.FLAGS_CHANGED, 0x3F, 0x800000)) == []
+
+    def test_media_keys(self):
+        down = (16 << 16) | (0x0A << 8)
+        up = (16 << 16) | (0x0B << 8)
+        sd = d.SYSTEM_DEFINED
+        assert self.dec.decode(DarwinRawEvent(sd, subtype=8, data1=down)) == [
+            T(K.MEDIA_PLAY_PAUSE, A.DOWN)
+        ]
+        assert self.dec.decode(DarwinRawEvent(sd, subtype=8, data1=up)) == [
+            T(K.MEDIA_PLAY_PAUSE, A.UP)
+        ]
+        assert self.dec.decode(DarwinRawEvent(sd, subtype=7, data1=down)) == []
+
+    def test_unknown_keycode(self):
+        assert self.dec.decode(DarwinRawEvent(d.KEY_DOWN, 0x7F)) == []
+
+
+class TestWin32:
+    def setup_method(self):
+        self.dec = Win32Decoder(keymap_for(Platform.WIN))
+
+    def test_down_up(self):
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x11, 0)) == [
+            T(K.KEY_W, A.DOWN)
+        ]
+        assert self.dec.decode(Win32RawEvent(w.WM_SYSKEYUP, 0x11, 0)) == [
+            T(K.KEY_W, A.UP)
+        ]
+
+    def test_extended_keys(self):
+        ext = w.LLKHF_EXTENDED
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x1D, ext)) == [
+            T(K.CONTROL_RIGHT, A.DOWN)
+        ]
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x1D, 0)) == [
+            T(K.CONTROL_LEFT, A.DOWN)
+        ]
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x45, ext)) == [
+            T(K.NUM_LOCK, A.DOWN)
+        ]
+
+    def test_injected_events_are_ignored(self):
+        assert (
+            self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x11, w.LLKHF_INJECTED)) == []
+        )
+
+    def test_altgr_fake_ctrl_is_dropped(self):
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x21D, 0)) == []
+
+    def test_numlock_fake_shifts_are_dropped(self):
+        ext = w.LLKHF_EXTENDED
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYUP, 0x2A, ext)) == []
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x36, ext)) == []
+        # The real right Shift is not extended.
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x36, 0)) == [
+            T(K.SHIFT_RIGHT, A.DOWN)
+        ]
+
+
+class TestEvdev:
+    def setup_method(self):
+        self.dec = EvdevDecoder(keymap_for(Platform.EVDEV))
+
+    def test_values_map_to_actions(self):
+        assert self.dec.decode(EvdevRawEvent(17, 1)) == [T(K.KEY_W, A.DOWN)]
+        assert self.dec.decode(EvdevRawEvent(17, 2)) == [T(K.KEY_W, A.REPEAT)]
+        assert self.dec.decode(EvdevRawEvent(17, 0)) == [T(K.KEY_W, A.UP)]
+
+    def test_unknown_code_or_value(self):
+        assert self.dec.decode(EvdevRawEvent(0x2FF, 1)) == []
+        assert self.dec.decode(EvdevRawEvent(17, 7)) == []
