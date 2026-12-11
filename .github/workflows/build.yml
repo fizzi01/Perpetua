@@ -583,13 +583,6 @@ jobs:
     needs: [build-desktop, build-linux, build-linux-rpm, smoke-test-linux]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v7
-        with:
-          pattern: Perpetua-*
-          path: artifacts
-          merge-multiple: true
-
       - name: Resolve release tag
         id: release-tag
         env:
@@ -613,6 +606,15 @@ jobs:
         with:
           sparse-checkout: src-gui/src-tauri/tauri.conf.json
           sparse-checkout-cone-mode: false
+
+      # After the checkout: actions/checkout cleans the workspace and would
+      # delete the downloaded assets.
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: Perpetua-*
+          path: artifacts
+          merge-multiple: true
 
       # The alpha is replaced only once its assets exist, so the README
       # preview badge never points at a missing or empty release for longer
