@@ -17,6 +17,7 @@
 """Windows low-level keyboard hook events -> key transitions."""
 
 from dataclasses import dataclass
+from typing import Callable
 
 from ..keys import KeyAction, KeyTransition, NativeKeymap
 
@@ -26,7 +27,6 @@ WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 
 LLKHF_EXTENDED = 0x01
-LLKHF_INJECTED = 0x10
 
 _DOWN = frozenset({WM_KEYDOWN, WM_SYSKEYDOWN})
 _UP = frozenset({WM_KEYUP, WM_SYSKEYUP})
@@ -42,20 +42,31 @@ class Win32RawEvent:
     msg: int
     scan: int
     flags: int
+    vk: int = 0
 
 
 class Win32Decoder:
     """Stateless: Windows repeats a held key as more key downs, which
-    ``PressedKeys`` turns into ``REPEAT``."""
+    ``PressedKeys`` turns into ``REPEAT``.
 
-    def __init__(self, keymap: NativeKeymap):
+    Injected events are keys too: remappers, macros and the media keys
+    Windows itself injects. Those may come by virtual key alone, with no scan
+    code; ``scan_for_vk`` then gives the scan code (0xE0xx when extended) of
+    the virtual key on the active layout, 0 when there is none.
+    """
+
+    def __init__(
+        self,
+        keymap: NativeKeymap,
+        scan_for_vk: Callable[[int], int] = lambda vk: 0,
+    ):
         self._keymap = keymap
+        self._scan_for_vk = scan_for_vk
 
     def decode(self, raw: Win32RawEvent) -> list[KeyTransition]:
-        if raw.flags & LLKHF_INJECTED or raw.scan in SYNTHETIC_SCANS:
+        if raw.scan in SYNTHETIC_SCANS:
             return []
-        code = raw.scan | 0xE000 if raw.flags & LLKHF_EXTENDED else raw.scan
-        key = self._keymap.to_key(code)
+        key = self._keymap.to_key(self._native_code(raw))
         if key is None:
             return []
         if raw.msg in _DOWN:
@@ -63,3 +74,8 @@ class Win32Decoder:
         if raw.msg in _UP:
             return [KeyTransition(key, KeyAction.UP)]
         return []
+
+    def _native_code(self, raw: Win32RawEvent) -> int:
+        if raw.scan == 0:
+            return self._scan_for_vk(raw.vk) or 0
+        return raw.scan | 0xE000 if raw.flags & LLKHF_EXTENDED else raw.scan

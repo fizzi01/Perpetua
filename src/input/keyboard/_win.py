@@ -18,20 +18,23 @@
 
 from . import _base
 from .backend import KeyboardHook
+from .backend._sendinput import scan_for_virtual_key
 from .decode import Win32Decoder, Win32RawEvent
 from .keys import Platform, keymap_for
 
 
 class ServerKeyboardListener(_base.ServerKeyboardListener):
     def _create_decoder(self) -> Win32Decoder:
-        return Win32Decoder(keymap_for(Platform.WIN))
+        return Win32Decoder(keymap_for(Platform.WIN), scan_for_vk=scan_for_virtual_key)
 
     def _create_hook(self):
         return KeyboardHook(win32_event_filter=self._filter)
 
     def _filter(self, msg, data):
         """Hook filter: decide suppression here, keep pynput's own decoding off."""
-        keep = self._handle_raw(Win32RawEvent(msg, data.scanCode, data.flags))
+        keep = self._handle_raw(
+            Win32RawEvent(msg, data.scanCode, data.flags, data.vkCode)
+        )
         if self._hook is not None:
             self._hook._suppress = not keep
         return False

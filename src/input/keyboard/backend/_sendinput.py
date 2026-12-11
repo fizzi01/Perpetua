@@ -14,7 +14,7 @@
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
-"""Windows key injection (SendInput by scan code) and lock state."""
+"""Windows key injection (SendInput by scan code), lock state, scan lookup."""
 
 import ctypes
 from typing import Optional
@@ -46,6 +46,16 @@ _LOCK_VIRTUAL_KEYS: dict[Locks, int] = {
 }
 
 _GetKeyState = ctypes.windll.user32.GetKeyState  # ty:ignore[unresolved-attribute]
+
+_MAPVK_VK_TO_VSC_EX = 4
+_MapVirtualKeyW = ctypes.windll.user32.MapVirtualKeyW  # ty:ignore[unresolved-attribute]
+_MapVirtualKeyW.argtypes = (ctypes.c_uint, ctypes.c_uint)
+_MapVirtualKeyW.restype = ctypes.c_uint
+
+
+def scan_for_virtual_key(vk: int) -> int:
+    """Scan code of ``vk`` on the active layout, 0xE0xx when extended, 0 if none."""
+    return _MapVirtualKeyW(vk, _MAPVK_VK_TO_VSC_EX)
 
 
 class SendInputKeyInjector:

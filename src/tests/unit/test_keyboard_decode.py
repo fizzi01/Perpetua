@@ -16,6 +16,8 @@
 #
 """Raw capture events -> key transitions, for every platform."""
 
+import sys
+
 import pytest
 
 from input.keyboard.decode import (
@@ -133,6 +135,20 @@ class TestDarwin:
         assert self.dec.decode(DarwinRawEvent(d.KEY_DOWN, 0x7F)) == []
 
 
+INJECTED = 0x10  # LLKHF_INJECTED
+
+# MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) as recorded on Windows.
+RECORDED_SCANS = {
+    0xAD: 0xE020,
+    0xAE: 0xE02E,
+    0xAF: 0xE030,
+    0xB0: 0xE019,
+    0xB1: 0xE010,
+    0xB2: 0xE024,
+    0xB3: 0xE022,
+}
+
+
 class TestWin32:
     def setup_method(self):
         self.dec = Win32Decoder(keymap_for(Platform.WIN))
@@ -157,10 +173,43 @@ class TestWin32:
             T(K.NUM_LOCK, A.DOWN)
         ]
 
-    def test_injected_events_are_ignored(self):
-        assert (
-            self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x11, w.LLKHF_INJECTED)) == []
-        )
+    def test_injected_events_are_keys(self):
+        # Remappers, macros and on-screen keyboards inject keys on the server.
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x11, INJECTED)) == [
+            T(K.KEY_W, A.DOWN)
+        ]
+
+    @pytest.mark.parametrize(
+        "msg, flags, vk, expected",
+        [
+            # Values recorded on Windows: consumer media keys arrive injected,
+            # by virtual key, with no scan code.
+            (w.WM_KEYDOWN, 0x11, 0xAF, T(K.AUDIO_VOLUME_UP, A.DOWN)),
+            (w.WM_KEYUP, 0x91, 0xAF, T(K.AUDIO_VOLUME_UP, A.UP)),
+            (w.WM_KEYDOWN, 0x11, 0xAE, T(K.AUDIO_VOLUME_DOWN, A.DOWN)),
+            (w.WM_KEYDOWN, 0x11, 0xAD, T(K.AUDIO_VOLUME_MUTE, A.DOWN)),
+            (w.WM_KEYDOWN, 0x11, 0xB0, T(K.MEDIA_TRACK_NEXT, A.DOWN)),
+            (w.WM_KEYDOWN, 0x11, 0xB1, T(K.MEDIA_TRACK_PREVIOUS, A.DOWN)),
+            (w.WM_KEYDOWN, 0x11, 0xB2, T(K.MEDIA_STOP, A.DOWN)),
+            (w.WM_KEYUP, 0x91, 0xB3, T(K.MEDIA_PLAY_PAUSE, A.UP)),
+        ],
+    )
+    def test_a_key_without_scan_code_is_found_by_virtual_key(
+        self, msg, flags, vk, expected
+    ):
+        dec = Win32Decoder(keymap_for(Platform.WIN), scan_for_vk=RECORDED_SCANS.get)
+        assert dec.decode(Win32RawEvent(msg, 0, flags, vk)) == [expected]
+
+    def test_a_virtual_key_with_no_scan_code_is_not_a_key(self):
+        dec = Win32Decoder(keymap_for(Platform.WIN), scan_for_vk=lambda vk: 0)
+        assert dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0, 0x11, 0xAF)) == []
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows API")
+    def test_windows_maps_virtual_keys_to_scan_codes(self):
+        from input.keyboard.backend._sendinput import scan_for_virtual_key
+
+        for vk, scan in RECORDED_SCANS.items():
+            assert scan_for_virtual_key(vk) == scan
 
     def test_altgr_fake_ctrl_is_dropped(self):
         assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x21D, 0)) == []
