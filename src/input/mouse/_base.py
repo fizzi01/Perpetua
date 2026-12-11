@@ -715,12 +715,11 @@ class ServerMouseListener(object):
             self._edge_push = 0
             self._edge_push_edge = None
             return None
+        held = EdgeDetector.outer_edges(self._monitor_layout, x, y)
         edge = self._edge_push_edge
-        if edge is None or edge not in EdgeDetector.outer_edges(
-            self._monitor_layout, x, y
-        ):
+        if edge is None or edge not in held:
             self._edge_push = 0
-            edge = EdgeDetector.pushed_edge(x, y, dx, dy, self._monitor_layout)
+            edge = EdgeDetector.pushed_edge(held, dx, dy)
             self._edge_push_edge = edge
             if edge is None:
                 return None
@@ -1322,14 +1321,14 @@ class ClientMouseController(object):
     # Gap (seconds) in the incoming move stream beyond which the position
     # history is dropped. The history only grows while moves arrive, so a
     # pause (typing with the mouse still, a game grab) would otherwise leave
-    # it frozen with pre-pause samples and let ``_detect_directed_edge`` vote
-    # on a direction that no longer applies on the very next move.
-    # ``_detect_edge_via_delta`` still covers the current tick.
+    # it frozen with pre-pause samples and let the direction vote decide on
+    # a direction that no longer applies on the very next move. The delta
+    # check (``EdgeDetector.pushed_edge``) still covers the current tick.
     MOVE_STREAM_GAP_SECONDS = 0.15
     # Consecutive forwarded moves that the OS did not apply to the cursor
     # before edge routing is suspended. A foreground app holding the pointer
     # (a game's cursor grab) produces an unbounded run of these: the cursor is
-    # not where routing thinks it is, and ``_detect_edge_via_delta`` would
+    # not where routing thinks it is, and ``EdgeDetector.pushed_edge`` would
     # happily read "pushing at the edge" from deltas that move nothing, then
     # clamp - warping the cursor the game is trying to keep still. Routing
     # resumes the moment the cursor moves again. Backends that always apply
@@ -1803,111 +1802,6 @@ class ClientMouseController(object):
             self._cached_monitor = m
         return m
 
-    def _detect_edge_via_delta(
-        self,
-        x: float,
-        y: float,
-        monitor,
-    ) -> Optional[Edge]:
-        """Edge detection via the latest forwarded delta.
-
-        Fallback for when the OS clamps the cursor against a monitor
-        bound - the position history stalls but the delta still reveals
-        which edge the user is pushing toward.
-
-        Boundary convention: "cursor sits ON the inner edge pixel, still
-        inside the monitor" - ``x <= min_x`` (column 0) / ``x >= max_x-1``
-        (last valid column, since a monitor occupies ``[min, max)``). This
-        is deliberately different from :meth:`_infer_exit_edge`, which
-        tests "already OUTSIDE the box". Do not unify the two - they run
-        in different contexts and merging the comparisons breaks the drift
-        handler.
-        """
-        if monitor is None:
-            return None
-        dx, dy = self._last_move_delta
-        if dx == 0 and dy == 0:
-            return None
-        if x <= monitor.min_x and dx < 0:
-            return Edge.LEFT
-        if x >= monitor.max_x - 1 and dx > 0:
-            return Edge.RIGHT
-        if y <= monitor.min_y and dy < 0:
-            return Edge.TOP
-        if y >= monitor.max_y - 1 and dy > 0:
-            return Edge.BOTTOM
-        return None
-
-    @staticmethod
-    def _detect_directed_edge(
-        movement_history,
-        x: float,
-        y: float,
-        monitor,
-        direction_ratio: float = 0.85,
-    ) -> Optional[Edge]:
-        """Edge approach detection on a single monitor, ignoring OS adjacency.
-
-        :meth:`EdgeDetector.is_at_edge` filters edges with an OS-level
-        neighbour, which is right on the server (OS layout = intent)
-        but wrong on the client when the workspace topology contradicts
-        the OS one.
-
-        Boundary convention: "cursor ON the inner edge pixel, still
-        inside" (``x <= min_x`` / ``x >= max_x-1``) - same as
-        :meth:`_detect_edge_via_delta` and distinct from
-        :meth:`_infer_exit_edge` (which tests "already outside").
-        """
-        size = len(movement_history)
-        if size < 2 or monitor is None:
-            return None
-
-        x_edge = None
-        x_axis_sign = 0
-        if x <= monitor.min_x:
-            x_edge = Edge.LEFT
-            x_axis_sign = -1
-        elif x >= monitor.max_x - 1:
-            x_edge = Edge.RIGHT
-            x_axis_sign = 1
-
-        y_edge = None
-        y_axis_sign = 0
-        if y <= monitor.min_y:
-            y_edge = Edge.TOP
-            y_axis_sign = -1
-        elif y >= monitor.max_y - 1:
-            y_edge = Edge.BOTTOM
-            y_axis_sign = 1
-
-        if x_edge is None and y_edge is None:
-            return None
-
-        pairs = size - 1
-        min_agreements = int(pairs * direction_ratio)
-
-        if x_edge is not None:
-            agreements = 0
-            for i in range(pairs):
-                if (
-                    movement_history[i + 1][0] - movement_history[i][0]
-                ) * x_axis_sign > 0:
-                    agreements += 1
-            if agreements >= min_agreements:
-                return x_edge
-
-        if y_edge is not None:
-            agreements = 0
-            for i in range(pairs):
-                if (
-                    movement_history[i + 1][1] - movement_history[i][1]
-                ) * y_axis_sign > 0:
-                    agreements += 1
-            if agreements >= min_agreements:
-                return y_edge
-
-        return None
-
     def _resolve_intra_client_warp(
         self,
         edge: Edge,
@@ -1949,9 +1843,8 @@ class ClientMouseController(object):
         Boundary convention: "cursor is already OUTSIDE ``previous``" -
         ``x < min_x`` / ``x >= max_x`` (the box is half-open ``[min,
         max)``, so ``max`` itself is outside). This is intentionally NOT
-        the same as :meth:`_detect_edge_via_delta` /
-        :meth:`_detect_directed_edge` ("at the inner edge, still inside",
-        ``x >= max-1``): this helper only runs after the OS has already
+        the same as :meth:`EdgeDetector.monitor_edges` ("at the inner
+        edge, still inside", ``x >= max-1``): this helper only runs after the OS has already
         moved the cursor onto an adjacent monitor, so ``x == min_x`` is
         still inside ``previous`` and correctly returns no edge here.
         """
@@ -2080,16 +1973,14 @@ class ClientMouseController(object):
                 if current_monitor is not None:
                     self._last_known_monitor_id = current_monitor.monitor_id
 
+                # Every edge of the current monitor: the workspace topology,
+                # not the OS layout, decides where an edge leads.
+                held = EdgeDetector.monitor_edges(current_monitor, x, y)
                 edge = None
                 if len(self._movement_history) >= self.MOVEMENT_HISTORY_N_THRESHOLD:
-                    edge = self._detect_directed_edge(
-                        movement_history=self._movement_history,
-                        x=x,
-                        y=y,
-                        monitor=current_monitor,
-                    )
+                    edge = EdgeDetector.voted_edge(self._movement_history, held)
                 if edge is None:
-                    edge = self._detect_edge_via_delta(x, y, current_monitor)
+                    edge = EdgeDetector.pushed_edge(held, *self._last_move_delta)
 
                 # The push only counts while the cursor is still held against
                 # the edge it was asked to leave through. ``edge`` says exactly
@@ -2199,7 +2090,7 @@ class ClientMouseController(object):
         """Detect/consume unauthorised OS-driven monitor transitions.
 
         ``True`` ⇒ drift was handled (caller must return). The fast-motion
-        case bypasses ``_detect_directed_edge`` so the exit edge has to be
+        case bypasses the direction vote so the exit edge has to be
         re-inferred to honour workspace return-to-server/intra-warp bindings.
         """
         if not (
@@ -2371,7 +2262,7 @@ class ClientMouseController(object):
 
             # Cached so ``_check_edge`` can detect a push toward an edge
             # when OS clamping has stalled the position history. Stays the
-            # RAW delta: it is a direction hint for ``_detect_edge_via_delta``,
+            # RAW delta: it is a direction hint for ``EdgeDetector.pushed_edge``,
             # not a measure of displacement.
             self._last_move_delta = (dx, dy)
             self._inject_relative(dx, dy)

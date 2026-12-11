@@ -246,27 +246,63 @@ class TestEdgeDetector:
     def test_pushed_edge_needs_the_bound_and_an_outward_delta(self):
         """A clamped cursor reports its bound; only the delta says it pushes on."""
         layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080)])
-        assert EdgeDetector.pushed_edge(960, 0, 0, -5, layout) == Edge.TOP
-        assert EdgeDetector.pushed_edge(960, 1079, 0, 5, layout) == Edge.BOTTOM
-        assert EdgeDetector.pushed_edge(0, 500, -5, 0, layout) == Edge.LEFT
-        assert EdgeDetector.pushed_edge(1919, 500, 5, 0, layout) == Edge.RIGHT
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 960, 0), 0, -5)
+            == Edge.TOP
+        )
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 960, 1079), 0, 5)
+            == Edge.BOTTOM
+        )
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 0, 500), -5, 0)
+            == Edge.LEFT
+        )
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 1919, 500), 5, 0)
+            == Edge.RIGHT
+        )
         # On the bound but sliding along it, or pulling back in.
-        assert EdgeDetector.pushed_edge(960, 0, 7, 0, layout) is None
-        assert EdgeDetector.pushed_edge(960, 0, 0, 3, layout) is None
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 960, 0), 7, 0)
+            is None
+        )
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 960, 0), 0, 3)
+            is None
+        )
         # Pushing outward one pixel short of the bound.
-        assert EdgeDetector.pushed_edge(960, 1, 0, -5, layout) is None
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 960, 1), 0, -5)
+            is None
+        )
 
     def test_pushed_edge_ignores_an_edge_shared_with_a_neighbour(self):
         layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080), (1920, 0, 3840, 1080)])
-        assert EdgeDetector.pushed_edge(1919, 500, 5, 0, layout) is None
-        assert EdgeDetector.pushed_edge(3839, 500, 5, 0, layout) == Edge.RIGHT
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 1919, 500), 5, 0)
+            is None
+        )
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 3839, 500), 5, 0)
+            == Edge.RIGHT
+        )
 
     def test_pushed_edge_in_a_corner_follows_the_delta(self):
         layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080)])
-        assert EdgeDetector.pushed_edge(0, 0, 0, -5, layout) == Edge.TOP
-        assert EdgeDetector.pushed_edge(0, 0, -5, 0, layout) == Edge.LEFT
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 0, 0), 0, -5)
+            == Edge.TOP
+        )
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 0, 0), -5, 0)
+            == Edge.LEFT
+        )
         # Both outward: the horizontal edge wins, as in the direction vote.
-        assert EdgeDetector.pushed_edge(0, 0, -5, -5, layout) == Edge.LEFT
+        assert (
+            EdgeDetector.pushed_edge(EdgeDetector.outer_edges(layout, 0, 0), -5, -5)
+            == Edge.LEFT
+        )
 
 
 # ============================================================================
@@ -1197,7 +1233,7 @@ class TestClientMouseController:
             assert c._outward_push == 4, f"backend reported {reported!r}"
 
         # The raw delta is still cached - it is a direction hint for
-        # ``_detect_edge_via_delta``, not a displacement.
+        # ``EdgeDetector.pushed_edge``, not a displacement.
         assert c._last_move_delta == (-4, 0)
 
     def test_only_the_outward_component_counts(
@@ -2777,7 +2813,7 @@ class TestDarwinClientMouseController:
     ):
         """A pointer the OS won't move is counted, so routing can stand down.
 
-        While an app holds the cursor, ``_detect_edge_via_delta`` would read
+        While an app holds the cursor, ``EdgeDetector.pushed_edge`` would read
         "pushing at the edge" off deltas that move nothing and then clamp -
         warping the very cursor the game is keeping still.
         """
