@@ -93,7 +93,11 @@ jobs:
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
-        run: brew install automake autoconf libtool ccache
+        run: |
+          brew install automake autoconf libtool
+          # Homebrew has no bottles for Intel: ccache would build from source
+          # with llvm and rust. There Nuitka downloads its own ccache.
+          if [ "$(uname -m)" = arm64 ]; then brew install ccache; fi
 
       - name: Install Python dependencies
         run: poetry install --only main,build --no-interaction -v
@@ -104,26 +108,13 @@ jobs:
           workspaces: src-gui/src-tauri -> target
           shared-key: build-${{ matrix.platform }}
 
-      - name: Cache Tauri CLI
-        id: cache-tauri-cli
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/cargo-tauri
-            ~/.cargo/bin/cargo-tauri.exe
-          key: tauri-cli-${{ matrix.platform }}-v2
-
-      - name: Install Tauri CLI
-        if: steps.cache-tauri-cli.outputs.cache-hit != 'true'
-        run: cargo install tauri-cli --version "^2.0.0" --locked
-
       - name: Install npm dependencies
         working-directory: src-gui
         run: npm install
 
       - name: Build GUI
         working-directory: src-gui
-        run: cargo tauri build --target ${{ matrix.rust-target }}
+        run: npm run tauri -- build --target ${{ matrix.rust-target }}
 
       - name: Decode and import certificate
         if: runner.os == 'macOS'
@@ -157,7 +148,20 @@ jobs:
           fi
           echo "PERPETUA_MACOS_SIGN_IDENTITY=$MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
 
+      # Nuitka's cache: ccache (clcache on Windows), module cache, downloads.
+      # A cache entry is immutable, so each run saves a new key and restores
+      # the newest one by prefix.
+      - name: Cache Nuitka
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/nuitka-cache
+          key: nuitka-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nuitka-${{ matrix.platform }}-
+
       - name: Build daemon
+        env:
+          NUITKA_CACHE_DIR: ${{ runner.temp }}/nuitka-cache
+          CCACHE_MAXSIZE: 1G
         run: poetry run python build.py --skip-gui --gui-external --nuitka-args --assume-yes-for-downloads
 
       - name: Clean Nuitka build cache
@@ -227,7 +231,7 @@ jobs:
             build-essential pkg-config \
             libssl-dev libtiff-dev libgtk-3-dev libxdo-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            automake libtool fakeroot patchelf \
+            automake libtool fakeroot patchelf ccache \
             python3.12 python3.12-venv python3.12-dev python3-pip pipx \
             libei1 kbd appstream
           # Build deps: make_appimage.sh copies them into the bundle. Nothing
@@ -263,17 +267,6 @@ jobs:
           workspaces: src-gui/src-tauri -> target
           shared-key: build-Linux-${{ matrix.arch }}
 
-      - name: Cache Tauri CLI
-        id: cache-tauri-cli
-        uses: actions/cache@v5
-        with:
-          path: ${{ env.CARGO_HOME }}/bin/cargo-tauri
-          key: tauri-cli-Linux-${{ matrix.arch }}-v2
-
-      - name: Install Tauri CLI
-        if: steps.cache-tauri-cli.outputs.cache-hit != 'true'
-        run: cargo install tauri-cli --version "^2.0.0" --locked
-
       - name: Install Python dependencies
         run: poetry install --only main,build --no-interaction -v
 
@@ -283,9 +276,20 @@ jobs:
 
       - name: Build GUI
         working-directory: src-gui
-        run: cargo tauri build --target ${{ matrix.rust-target }}
+        run: npm run tauri -- build --target ${{ matrix.rust-target }}
+
+      # A fixed path: inside a container runner.temp names the host path.
+      - name: Cache Nuitka
+        uses: actions/cache@v5
+        with:
+          path: /root/.cache/nuitka-cache
+          key: nuitka-Linux-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nuitka-Linux-${{ matrix.arch }}-
 
       - name: Build daemon
+        env:
+          NUITKA_CACHE_DIR: /root/.cache/nuitka-cache
+          CCACHE_MAXSIZE: 1G
         run: poetry run python build.py --skip-gui --gui-external --nuitka-args --assume-yes-for-downloads
 
       - name: Clean Nuitka build cache
