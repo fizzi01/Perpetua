@@ -54,7 +54,6 @@ from ._routing import (
     EdgeGate,
     Position,
     Return,
-    accumulate_push,
     lookup_return_to_server,
     resolve_intra_warp,
 )
@@ -175,19 +174,16 @@ class ServerMouseListener(object):
 
         self._movement_history = deque(maxlen=self.MOVEMENT_HISTORY_LEN)
         self._is_dragging = False
-        # Server edge the cursor just returned to; crossings through it are
-        # suppressed until the cursor moves inward (see the re-cross guard in
-        # ``on_move`` / ``_on_active_screen_changed``). ``None`` = no lock.
+        # The server edge the cursor returned through is the gate's entry: a
+        # crossing through it needs a full outward device push, or the cursor
+        # moving inward first (``_release_recross_lock``). The gate also
+        # measures the push on backends that report a delta.
         # ``_recross_locked_monitor`` pins the monitor whose edge is locked so
         # the inward check uses the right bbox on multi-monitor servers.
-        self._recross_locked_edge: Optional[Edge] = None
+        self._edge_gate = EdgeGate()
         self._recross_locked_monitor = None
         # Rate limit for the recurring ``[RECROSS_GATE]`` diagnostic.
         self._last_recross_gate_log: float = 0.0
-        # Outward device push against the edge the cursor is held on, for
-        # backends that report a delta (see ``_track_edge_push``).
-        self._edge_push: float = 0
-        self._edge_push_edge: Optional[Edge] = None
 
         self._logger = get_logger(self.__class__.__name__)
 
@@ -545,16 +541,11 @@ class ServerMouseListener(object):
         if self._tracked_client is not None and active_screen != self._tracked_client:
             self._stop_tracking()
 
-        self._edge_push = 0
-        self._edge_push_edge = None
         if active_screen is not None:
             with self._server_state_lock:
                 self._movement_history.clear()
             self._listening = True
             self._active_client_uid = active_screen
-            # Crossing forward clears any pending return-lock.
-            self._recross_locked_edge = None
-            self._recross_locked_monitor = None
         else:
             # Don't clear movement history on return-to-server: the
             # samples accumulated before the original crossing describe
@@ -605,16 +596,15 @@ class ServerMouseListener(object):
 
         ``(x, y)`` is the absolute return-landing point supplied by the
         client. Resolves the nearest server monitor and the edge the point
-        sits against (within ``RECROSS_UNLOCK_MARGIN``); a no-op when the
-        landing carries no coords (legacy path) or isn't near an edge.
+        sits against (within ``RECROSS_UNLOCK_MARGIN``). Every return calls
+        it, so it also drops the gate state of the previous session: no lock
+        when the landing carries no coords (legacy path) or isn't near an edge.
         """
-        if x < 0 or y < 0:
-            self._recross_locked_edge = None
-            self._recross_locked_monitor = None
-            return
-        monitor = self._monitor_layout.nearest_monitor(x, y)
+        monitor = None
+        if x >= 0 and y >= 0:
+            monitor = self._monitor_layout.nearest_monitor(x, y)
         if monitor is None:
-            self._recross_locked_edge = None
+            self._edge_gate.enter(None)
             self._recross_locked_monitor = None
             return
         m = self.RECROSS_UNLOCK_MARGIN
@@ -627,7 +617,7 @@ class ServerMouseListener(object):
             edge = Edge.TOP
         elif y >= monitor.max_y - 1 - m:
             edge = Edge.BOTTOM
-        self._recross_locked_edge = edge
+        self._edge_gate.enter(edge)
         self._recross_locked_monitor = monitor if edge is not None else None
         self._log_recross_gate("ARMED" if edge else "not armed", x, y, throttle=False)
 
@@ -661,7 +651,7 @@ class ServerMouseListener(object):
             self._last_recross_gate_log = now
         monitor = self._recross_locked_monitor
         self._logger.debug(
-            f"[RECROSS_GATE] {state} locked={self._recross_locked_edge} "
+            f"[RECROSS_GATE] {state} locked={self._edge_gate.entry} "
             f"pos=({int(x)}, {int(y)}) margin={self.RECROSS_UNLOCK_MARGIN} "
             f"monitor={getattr(monitor, 'monitor_id', None)}"
         )
@@ -674,7 +664,7 @@ class ServerMouseListener(object):
         Releasing it only on an edge-detected tick made the edge the cursor
         returned through uncrossable until some *other* edge was touched.
         """
-        locked = self._recross_locked_edge
+        locked = self._edge_gate.entry
         if locked is None:
             return
         monitor = self._recross_locked_monitor
@@ -694,12 +684,12 @@ class ServerMouseListener(object):
             return
         # Log before clearing, so the line still names the edge it released.
         self._log_recross_gate("RELEASED", x, y, throttle=False)
-        self._recross_locked_edge = None
+        self._edge_gate.release()
         self._recross_locked_monitor = None
 
     def _recross_lock_blocks(self, edge: Edge) -> bool:
         """Whether a crossing through ``edge`` is currently suppressed."""
-        return edge is not None and edge == self._recross_locked_edge
+        return edge is not None and not self._edge_gate.allows(edge)
 
     def _track_edge_push(
         self, x: float, y: float, dx: Optional[int], dy: Optional[int]
@@ -712,20 +702,16 @@ class ServerMouseListener(object):
         ``EDGE_PUSH_MARGIN`` against the edge the cursor is held on crosses
         it; leaving the edge or pulling back starts over.
         """
+        gate = self._edge_gate
         if dx is None or dy is None or self._is_dragging:
-            self._edge_push = 0
-            self._edge_push_edge = None
+            gate.track(None, 0, 0)
             return None
         held = EdgeDetector.outer_edges(self._monitor_layout, x, y)
-        edge = self._edge_push_edge
+        edge = gate.pushing
         if edge is None or edge not in held:
-            self._edge_push = 0
             edge = EdgeDetector.pushed_edge(held, dx, dy)
-            self._edge_push_edge = edge
-            if edge is None:
-                return None
-        self._edge_push = accumulate_push(self._edge_push, edge, dx, dy)
-        return edge if self._edge_push >= EDGE_PUSH_MARGIN else None
+        gate.track(edge, dx, dy)
+        return gate.pushed
 
     def _screen_size_valid(self) -> bool:
         return self._screen_size[0] > 0 and self._screen_size[1] > 0

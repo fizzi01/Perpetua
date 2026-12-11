@@ -544,20 +544,20 @@ class TestServerMouseListener:
                     position=(1913 / 1920, 500 / 1080),
                 )
                 await listener._on_active_screen_changed(event)
-                assert listener._recross_locked_edge == Edge.RIGHT
+                assert listener._edge_gate.entry == Edge.RIGHT
 
                 # Still near the edge -> a RIGHT crossing is suppressed, while a
                 # crossing through a different edge is not (and leaves the lock).
                 listener._release_recross_lock(1913, 500)
                 assert listener._recross_lock_blocks(Edge.RIGHT)
                 assert not listener._recross_lock_blocks(Edge.LEFT)
-                assert listener._recross_locked_edge == Edge.RIGHT
+                assert listener._edge_gate.entry == Edge.RIGHT
 
                 # Cursor moves inward past the margin -> lock clears, RIGHT
                 # crossings are allowed again.
                 listener._release_recross_lock(1900, 500)
                 assert not listener._recross_lock_blocks(Edge.RIGHT)
-                assert listener._recross_locked_edge is None
+                assert listener._edge_gate.entry is None
 
     async def _returned_through_the_top_edge(
         self, event_bus, mock_stream_handler, mock_mouse_listener
@@ -577,7 +577,7 @@ class TestServerMouseListener:
                 active_screen=None, source="server", position=(0.5, 6 / 1080)
             )
         )
-        assert listener._recross_locked_edge == Edge.TOP
+        assert listener._edge_gate.entry == Edge.TOP
         return listener
 
     @pytest.mark.anyio
@@ -599,7 +599,7 @@ class TestServerMouseListener:
         with _ScreenGeometry(1920, 1080):
             listener.on_move(960, 540)
 
-        assert listener._recross_locked_edge is None
+        assert listener._edge_gate.entry is None
         assert not listener._recross_lock_blocks(Edge.TOP)
 
     @pytest.mark.anyio
@@ -638,7 +638,7 @@ class TestServerMouseListener:
         with _ScreenGeometry(1920, 1080):
             listener.on_move(960, 3)
 
-        assert listener._recross_locked_edge == Edge.TOP
+        assert listener._edge_gate.entry == Edge.TOP
         assert listener._recross_lock_blocks(Edge.TOP)
 
     @pytest.mark.anyio
@@ -693,7 +693,7 @@ class TestServerMouseListener:
                 )
 
                 assert listener._last_server_cursor_pos == (300.0, 400.0)
-                assert listener._recross_locked_edge is None
+                assert listener._edge_gate.entry is None
 
     @pytest.mark.anyio
     async def test_on_click_sends_event_when_listening(
@@ -793,6 +793,21 @@ _CLAMPED_TOP_PUSH = [
 ]
 
 
+#: The same capture, right after a return that landed at ``(1073, 6)``: the
+#: cursor dips 3 px and pushes back up. The re-cross lock still holds (it opens
+#: 12 px inward) while the push against it reaches the margin.
+_RETURNED_TOP_PUSH = [
+    (1052, 9.5, -11, 0),
+    (1044, 9.5, -7, 0),
+    (1038, 6.6, -7, -3),
+    (1028, 0, -9, -11),
+    (1025, 0, -4, -10),
+    (1024, 0, -1, -14),
+    (1024, 0, 0, -13),
+    (1025, 0, 0, -12),
+]
+
+
 class TestServerEdgePush:
     """Crossing from the server when the OS clamps the cursor at the bound."""
 
@@ -880,6 +895,20 @@ class TestServerEdgePush:
         assert scheduled == []
 
     @pytest.mark.anyio
+    async def test_a_move_without_a_delta_starts_the_push_over(
+        self, event_bus, mock_stream_handler
+    ):
+        """A position alone (our own placement) says nothing about the push."""
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+        margin = ClientMouseController.RETURN_PUSH_MARGIN
+
+        listener._on_server_motion(900, 0, 0, -(margin - 1))
+        listener._on_server_motion(900, 0)
+        listener._on_server_motion(900, 0, 0, -1)
+
+        assert scheduled == []
+
+    @pytest.mark.anyio
     async def test_a_push_counts_only_while_held_on_an_outer_edge(
         self, event_bus, mock_stream_handler
     ):
@@ -927,23 +956,53 @@ class TestServerEdgePush:
 
         assert scheduled == []
 
+    async def _returned_through_the_top(self, listener, x):
+        await listener._on_active_screen_changed(
+            ActiveScreenChangedEvent(
+                active_screen=None, source="server", position=(x / self.W, 6 / self.H)
+            )
+        )
+        assert listener._edge_gate.entry == Edge.TOP
+
     @pytest.mark.anyio
-    async def test_the_recross_lock_holds_against_a_push(
+    async def test_a_full_push_reopens_the_edge_it_returned_through(
+        self, event_bus, mock_stream_handler
+    ):
+        """Same gate as the client's entry edge: a deliberate push opens it."""
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+        await self._returned_through_the_top(listener, 1073)
+
+        for x, y, dx, dy in _RETURNED_TOP_PUSH:
+            listener._on_server_motion(x, y, dx, dy)
+
+        assert scheduled == [Edge.TOP]
+
+    @pytest.mark.anyio
+    async def test_the_recross_lock_holds_short_of_the_margin(
         self, event_bus, mock_stream_handler
     ):
         listener, scheduled = self._listener(event_bus, mock_stream_handler)
-        await listener._on_active_screen_changed(
-            ActiveScreenChangedEvent(
-                active_screen=None, source="server", position=(0.5, 6 / self.H)
-            )
-        )
-        assert listener._recross_locked_edge == Edge.TOP
+        await self._returned_through_the_top(listener, 864)
+        margin = ClientMouseController.RETURN_PUSH_MARGIN
 
-        for _ in range(5):
-            listener._on_server_motion(864, 0, 0, -30)
+        listener._on_server_motion(864, 0, 0, -(margin - 1))
 
         assert scheduled == []
-        assert listener._recross_locked_edge == Edge.TOP
+        assert listener._edge_gate.entry == Edge.TOP
+
+    @pytest.mark.anyio
+    async def test_the_recross_lock_holds_against_the_vote_alone(
+        self, event_bus, mock_stream_handler
+    ):
+        """Backends without a delta still need to move inward first."""
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+        await self._returned_through_the_top(listener, 864)
+
+        for y in (11, 9, 7, 5, 3, 1, 0, 0):
+            listener.on_move(864, y)
+
+        assert scheduled == []
+        assert listener._edge_gate.entry == Edge.TOP
 
     @pytest.mark.anyio
     async def test_a_crossing_with_a_short_history_reaches_the_guard(

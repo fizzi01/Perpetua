@@ -251,6 +251,16 @@ class TestEdgeGate:
         assert gate.entry == Edge.RIGHT
         assert not gate.allows(Edge.RIGHT)
 
+    def test_release_opens_the_entry_and_keeps_the_push(self):
+        gate = EdgeGate()
+        gate.enter(Edge.TOP)
+        gate.track(Edge.TOP, 0, -5)
+        gate.release()
+        assert gate.entry is None
+        assert gate.allows(Edge.TOP)
+        assert gate.pushing == Edge.TOP
+        assert gate.push == 5
+
     def test_the_margin_is_a_parameter(self):
         gate = EdgeGate(margin=30)
         gate.enter(Edge.BOTTOM)

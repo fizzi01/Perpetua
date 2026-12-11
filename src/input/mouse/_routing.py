@@ -79,6 +79,10 @@ class EdgeGate:
         """The gesture is over: the cursor let go of the edge."""
         self.push = 0
 
+    def release(self) -> None:
+        """Open ``entry`` again; a push in progress keeps counting."""
+        self.entry = None
+
     def track(self, edge: Optional[Edge], dx: float, dy: float) -> None:
         """A move of ``(dx, dy)`` while held on ``edge`` (``None``: on no edge)."""
         if edge != self.pushing:
