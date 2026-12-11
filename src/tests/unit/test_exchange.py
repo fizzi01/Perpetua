@@ -83,10 +83,11 @@ class TestMessageExchange:
         send_cb.reset_mock()
 
         # Keyboard
-        await exchange.send_keyboard_data(key="a", event="up")
+        await exchange.send_keyboard_data(op="key", code=0x7001A, action=0)
         assert send_cb.call_count == 1
         msg = ProtocolMessage.from_bytes(send_cb.call_args[0][0])
         assert msg.message_type == MessageType.KEYBOARD
+        assert msg.payload == {"op": "key", "code": 0x7001A, "action": 0}
 
         send_cb.reset_mock()
 

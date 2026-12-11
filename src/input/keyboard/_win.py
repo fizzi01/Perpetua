@@ -14,50 +14,30 @@
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
-
-from event.bus import EventBus
-from network.stream.handler import StreamHandler
+"""Windows: decode the low-level keyboard hook's raw events."""
 
 from . import _base
+from .backend import KeyboardHook
+from .backend._sendinput import scan_for_virtual_key
+from .decode import Win32Decoder, Win32RawEvent
+from .keys import Platform, keymap_for
 
 
 class ServerKeyboardListener(_base.ServerKeyboardListener):
-    def __init__(
-        self,
-        event_bus: EventBus,
-        stream_handler: StreamHandler,
-        command_stream: StreamHandler,
-        filtering: bool = True,
-    ):
-        super().__init__(
-            event_bus,
-            stream_handler,
-            command_stream,
-            filtering,
+    def _create_decoder(self) -> Win32Decoder:
+        return Win32Decoder(keymap_for(Platform.WIN), scan_for_vk=scan_for_virtual_key)
+
+    def _create_hook(self):
+        return KeyboardHook(win32_event_filter=self._filter)
+
+    def _filter(self, msg, data):
+        """Hook filter: decide suppression here, keep pynput's own decoding off."""
+        keep = self._handle_raw(
+            Win32RawEvent(msg, data.scanCode, data.flags, data.vkCode)
         )
-
-    # Windows emits a synthetic LCtrl (scan code 0x21D) together with AltGr.
-    # Forwarding it makes clients see Ctrl+AltGr+<key>, which is a shortcut
-    # on Linux/macOS instead of the AltGr character (e.g. "@", "~").
-    _VK_LCONTROL = 0xA2
-    _ALTGR_FAKE_CTRL_SCAN = 0x21D
-
-    def _win32_suppress_filter(self, msg, data):
-        if self._listener is not None:
-            self._listener._suppress = self._listening
-        if (
-            data.vkCode == self._VK_LCONTROL
-            and data.scanCode == self._ALTGR_FAKE_CTRL_SCAN
-        ):
-            # Still suppressed while forwarding, just not sent to the client.
-            return False
+        if self._hook is not None:
+            self._hook._suppress = not keep
+        return False
 
 
-class ClientKeyboardController(_base.ClientKeyboardController):
-    def __init__(
-        self,
-        event_bus: EventBus,
-        stream_handler: StreamHandler,
-        command_stream: StreamHandler,
-    ):
-        super().__init__(event_bus, stream_handler, command_stream)
+ClientKeyboardController = _base.ClientKeyboardController

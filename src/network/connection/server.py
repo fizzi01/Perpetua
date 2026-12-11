@@ -30,6 +30,7 @@ from model.client import ClientsManager, ClientObj
 from model.monitor import MonitorInfo
 
 from network.data.exchange import MessageExchange, MessageExchangeConfig
+from network.protocol import capabilities
 from network.protocol.message import MessageType, ProtocolMessage
 from network.stream import StreamType
 from utils.crypto.identity import DeviceIdentity
@@ -573,6 +574,27 @@ class ConnectionHandler(BaseConnectionHandler):
                         await cur_stream.close()
                         return False
 
+                peer_caps = response.payload.get("capabilities") or {}
+                if (
+                    capabilities.keyboard_version(peer_caps)
+                    < capabilities.KEYBOARD_VERSION
+                ):
+                    # The old keyboard protocol leaves keys stuck: force the update.
+                    await self._notify_rejection(
+                        client_addr,
+                        tmp_host_name,
+                        tmp_uid,
+                        "client outdated: update Perpetua on this device",
+                    )
+                    await client_msg_exchange.send_handshake_message(
+                        ack=False,
+                        source="server",
+                    )
+                    await asyncio.sleep(self.HANDSHAKE_DELAY)
+                    await client_msg_exchange.stop()
+                    await cur_stream.close()
+                    return False
+
                 # Address and name are information, not identity.
                 if not client.has_ip(client_addr):
                     client.add_ip(client_addr)
@@ -587,8 +609,9 @@ class ConnectionHandler(BaseConnectionHandler):
                 client.additional_params = response.payload.get("additional_params", {})
                 # Runtime, not persisted: a client that can't read its own cursor
                 # gets absolute positions from the server (see _routing).
-                capabilities = response.payload.get("capabilities") or {}
-                client.cursor_feedback = bool(capabilities.get("cursor_feedback", True))
+                client.cursor_feedback = bool(
+                    peer_caps.get(capabilities.CURSOR_FEEDBACK, True)
+                )
                 # TLS state is the server's policy, not the client's assertion.
                 client.ssl = self.ssl_enabled
                 # Parse monitor list once at ingress; malformed entries are

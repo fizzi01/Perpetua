@@ -29,6 +29,7 @@ from network.connection.client import ConnectionHandler as ClientHandler
 from network.connection.client import StaleCertificateError
 from network.connection.server import ConnectionHandler as ServerHandler
 from network.data.exchange import MessageExchange, MessageExchangeConfig
+from network.protocol import capabilities
 from network.protocol.message import MessageBuilder
 from network.stream import StreamType
 from utils.crypto.identity import DeviceIdentity
@@ -82,11 +83,14 @@ async def server(devices):
     await handler.stop()
 
 
-async def handshake(port, device, uid, hostname, tls=True, source=None):
+CURRENT = {capabilities.KEYBOARD: capabilities.KEYBOARD_VERSION}
+
+
+async def handshake(port, device, uid, hostname, tls=True, source=None, caps=CURRENT):
     """Answer the server handshake as ``device``, declaring ``uid``.
 
     ``hostname`` is the name in the payload, ``source`` what the frame
-    claims to come from. Returns the server answer, or None when the
+    claims to come from, ``caps`` its capabilities. Returns the server answer, or None when the
     connection is closed first.
     """
     context = device.client_context() if tls else None
@@ -101,7 +105,11 @@ async def handshake(port, device, uid, hostname, tls=True, source=None):
         if await asyncio.wait_for(exchange.get_received_message(), 5) is None:
             return None
         response = MessageBuilder().create_handshake_message(
-            client_name=uid, screen_resolution=None, source=source, target="server"
+            client_name=uid,
+            screen_resolution=None,
+            source=source,
+            target="server",
+            capabilities=caps,
         )
         response.payload["host_name"] = hostname
         await exchange._send_message(response)
@@ -156,6 +164,21 @@ async def test_without_tls_the_same_listener_serves_plaintext(devices):
         assert ack is not None and ack.payload["ack"] is True
     finally:
         await handler.stop()
+
+
+@pytest.mark.parametrize(
+    "caps",
+    [{}, {capabilities.KEYBOARD: 1}, {capabilities.KEYBOARD: "2"}],
+    ids=["none", "v1", "malformed"],
+)
+async def test_a_client_with_the_old_keyboard_protocol_is_rejected(
+    devices, server, caps
+):
+    _, victim, _ = devices
+    ack = await handshake(server._listener.port, victim, victim.id, "victim", caps=caps)
+    assert ack is None or ack.payload["ack"] is False
+    assert server.rejections == ["client outdated: update Perpetua on this device"]
+    assert server.connections == {}
 
 
 async def test_declaring_another_uid_is_rejected(devices, server):

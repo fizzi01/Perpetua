@@ -34,7 +34,6 @@ from event import (
     CommandEvent,
     CrossScreenCommandEvent,
     MouseEvent,
-    KeyboardEvent,
     ClipboardEvent,
     ScreenEvent,
 )
@@ -303,24 +302,6 @@ def mouse_click_event():
 
 
 @pytest.fixture
-def keyboard_event():
-    """Provide a sample KeyboardEvent."""
-    return KeyboardEvent(
-        key="a",
-        action=KeyboardEvent.PRESS_ACTION,
-    )
-
-
-@pytest.fixture
-def keyboard_release_event():
-    """Provide a sample keyboard release event."""
-    return KeyboardEvent(
-        key="a",
-        action=KeyboardEvent.RELEASE_ACTION,
-    )
-
-
-@pytest.fixture
 def clipboard_event():
     """Provide a sample ClipboardEvent."""
     return ClipboardEvent(
@@ -391,20 +372,6 @@ def protocol_message_mouse():
             "button": 1,
             "event": "move",
             "is_pressed": False,
-        },
-    )
-
-
-@pytest.fixture
-def protocol_message_keyboard():
-    """Provide a sample keyboard ProtocolMessage."""
-    return create_protocol_message(
-        message_type=MessageType.KEYBOARD,
-        source="client1",
-        target="server",
-        payload={
-            "key": "a",
-            "event": "press",
         },
     )
 

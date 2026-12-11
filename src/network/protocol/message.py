@@ -444,17 +444,16 @@ class MessageBuilder:
 
     def create_keyboard_message(
         self,
-        key: str,
-        event: str,
+        payload: Dict[str, Any],
         source: Optional[str] = None,
         target: Optional[str] = None,
     ) -> ProtocolMessage:
-        """Create a keyboard event message with timestamp."""
+        """Create a keyboard stream message; ``payload`` is a ``KeyboardEvent``'s."""
         return ProtocolMessage(
             message_type=MessageType.KEYBOARD,
             timestamp=time.time(),
             sequence_id=self._next_sequence_id(),
-            payload={"key": key, "event": event},
+            payload=payload,
             source=source,
             target=target,
         )
