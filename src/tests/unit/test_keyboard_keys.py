@@ -82,11 +82,40 @@ class TestTable:
         assert keymap.to_native(K.AUDIO_VOLUME_UP) == MAC_SYSTEM_DEFINED | 0
         assert keymap.to_key(MAC_SYSTEM_DEFINED | 16) is K.MEDIA_PLAY_PAUSE
 
+    @pytest.mark.parametrize("iso", [False, True])
+    def test_mac_fast_and_rewind_read_as_track_keys(self, iso):
+        # Apple keyboards send NX_KEYTYPE_FAST / REWIND for the track keys.
+        keymap = keymap_for(Platform.MAC, iso=iso)
+        assert keymap.to_key(MAC_SYSTEM_DEFINED | 19) is K.MEDIA_TRACK_NEXT
+        assert keymap.to_key(MAC_SYSTEM_DEFINED | 20) is K.MEDIA_TRACK_PREVIOUS
+        # Injection keeps NX_KEYTYPE_NEXT / PREVIOUS.
+        assert keymap.to_native(K.MEDIA_TRACK_NEXT) == MAC_SYSTEM_DEFINED | 17
+        assert keymap.to_native(K.MEDIA_TRACK_PREVIOUS) == MAC_SYSTEM_DEFINED | 18
+
+    def test_brightness_keys(self):
+        mac = keymap_for(Platform.MAC)
+        evdev = keymap_for(Platform.EVDEV)
+        assert mac.to_key(MAC_SYSTEM_DEFINED | 2) is K.BRIGHTNESS_UP
+        assert mac.to_key(MAC_SYSTEM_DEFINED | 3) is K.BRIGHTNESS_DOWN
+        assert evdev.to_native(K.BRIGHTNESS_UP) == 225
+        assert evdev.to_native(K.BRIGHTNESS_DOWN) == 224
+        # No keyboard scan code on Windows: neither captured nor injected.
+        assert keymap_for(Platform.WIN).to_native(K.BRIGHTNESS_UP) is None
+
 
 class TestKeymap:
     def test_duplicate_native_code_is_refused(self):
         with pytest.raises(ValueError, match="maps to both"):
             NativeKeymap([(K.KEY_A, 1), (K.KEY_B, 1)])
+
+    def test_an_alias_reads_but_never_writes(self):
+        keymap = NativeKeymap([(K.KEY_A, 1)], aliases={2: K.KEY_A})
+        assert keymap.to_key(2) is K.KEY_A
+        assert keymap.to_native(K.KEY_A) == 1
+
+    def test_an_alias_cannot_shadow_a_code(self):
+        with pytest.raises(ValueError, match="maps to both"):
+            NativeKeymap([(K.KEY_A, 1), (K.KEY_B, 2)], aliases={2: K.KEY_A})
 
     def test_unknown_code_maps_to_none(self):
         assert keymap_for(Platform.EVDEV).to_key(0xFFFF) is None

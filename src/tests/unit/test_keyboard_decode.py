@@ -16,6 +16,8 @@
 #
 """Raw capture events -> key transitions, for every platform."""
 
+import pytest
+
 from input.keyboard.decode import (
     DarwinDecoder,
     DarwinRawEvent,
@@ -108,6 +110,24 @@ class TestDarwin:
             T(K.MEDIA_PLAY_PAUSE, A.UP)
         ]
         assert self.dec.decode(DarwinRawEvent(sd, subtype=7, data1=down)) == []
+
+    @pytest.mark.parametrize(
+        "data1, expected",
+        [
+            # Values recorded from an Apple keyboard.
+            (0x00140A00, T(K.MEDIA_TRACK_PREVIOUS, A.DOWN)),
+            (0x00140B00, T(K.MEDIA_TRACK_PREVIOUS, A.UP)),
+            (0x00130A00, T(K.MEDIA_TRACK_NEXT, A.DOWN)),
+            (0x00130B00, T(K.MEDIA_TRACK_NEXT, A.UP)),
+            (0x00110A00, T(K.MEDIA_TRACK_NEXT, A.DOWN)),
+            (0x00120A00, T(K.MEDIA_TRACK_PREVIOUS, A.DOWN)),
+            (0x00020A00, T(K.BRIGHTNESS_UP, A.DOWN)),
+            (0x00030B00, T(K.BRIGHTNESS_DOWN, A.UP)),
+        ],
+    )
+    def test_apple_media_keys(self, data1, expected):
+        raw = DarwinRawEvent(d.SYSTEM_DEFINED, subtype=8, data1=data1)
+        assert self.dec.decode(raw) == [expected]
 
     def test_unknown_keycode(self):
         assert self.dec.decode(DarwinRawEvent(d.KEY_DOWN, 0x7F)) == []

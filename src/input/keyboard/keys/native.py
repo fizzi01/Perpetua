@@ -20,7 +20,7 @@ from enum import Enum
 from functools import lru_cache
 from typing import Iterable, Mapping, Optional
 
-from .table import KEY_TABLE, MAC_ISO_OVERRIDES, KeyRow
+from .table import KEY_TABLE, MAC_CAPTURE_ALIASES, MAC_ISO_OVERRIDES, KeyRow
 from .usage import PhysicalKey
 
 
@@ -33,21 +33,33 @@ class Platform(str, Enum):
 
 
 class NativeKeymap:
-    """Maps physical keys to one platform's native codes and back."""
+    """Maps physical keys to one platform's native codes and back.
+
+    ``aliases`` are extra native codes read as a key, never written.
+    """
 
     __slots__ = ("_to_native", "_to_key")
 
-    def __init__(self, pairs: Iterable[tuple[PhysicalKey, int]]):
+    def __init__(
+        self,
+        pairs: Iterable[tuple[PhysicalKey, int]],
+        aliases: Optional[Mapping[int, PhysicalKey]] = None,
+    ):
         self._to_native: dict[PhysicalKey, int] = {}
         self._to_key: dict[int, PhysicalKey] = {}
         for key, code in pairs:
-            if code in self._to_key:
-                raise ValueError(
-                    f"native code {code:#x} maps to both "
-                    f"{self._to_key[code].name} and {key.name}"
-                )
+            self._read_as(code, key)
             self._to_native[key] = code
-            self._to_key[code] = key
+        for code, key in (aliases or {}).items():
+            self._read_as(code, key)
+
+    def _read_as(self, code: int, key: PhysicalKey) -> None:
+        if code in self._to_key:
+            raise ValueError(
+                f"native code {code:#x} maps to both "
+                f"{self._to_key[code].name} and {key.name}"
+            )
+        self._to_key[code] = key
 
     @classmethod
     def from_table(
@@ -55,6 +67,7 @@ class NativeKeymap:
         platform: Platform,
         table: Iterable[KeyRow] = KEY_TABLE,
         overrides: Optional[Mapping[PhysicalKey, int]] = None,
+        aliases: Optional[Mapping[int, PhysicalKey]] = None,
     ) -> "NativeKeymap":
         overrides = overrides or {}
         pairs = []
@@ -62,7 +75,7 @@ class NativeKeymap:
             code = overrides.get(row.key, getattr(row, platform.value))
             if code is not None:
                 pairs.append((row.key, code))
-        return cls(pairs)
+        return cls(pairs, aliases)
 
     def to_native(self, key: PhysicalKey) -> Optional[int]:
         return self._to_native.get(key)
@@ -77,5 +90,10 @@ class NativeKeymap:
 @lru_cache(maxsize=None)
 def keymap_for(platform: Platform, iso: bool = False) -> NativeKeymap:
     """The keymap of a platform. ``iso`` selects the macOS ISO keyboard swap."""
-    overrides = MAC_ISO_OVERRIDES if iso and platform is Platform.MAC else None
-    return NativeKeymap.from_table(platform, overrides=overrides)
+    if platform is not Platform.MAC:
+        return NativeKeymap.from_table(platform)
+    return NativeKeymap.from_table(
+        platform,
+        overrides=MAC_ISO_OVERRIDES if iso else None,
+        aliases=MAC_CAPTURE_ALIASES,
+    )

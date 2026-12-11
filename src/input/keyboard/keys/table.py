@@ -189,6 +189,9 @@ KEY_TABLE: tuple[KeyRow, ...] = (
     KeyRow(K.AUDIO_VOLUME_MUTE, MAC_SYSTEM_DEFINED | 7, 0xE020, 113),
     KeyRow(K.AUDIO_VOLUME_UP, MAC_SYSTEM_DEFINED | 0, 0xE030, 115),
     KeyRow(K.AUDIO_VOLUME_DOWN, MAC_SYSTEM_DEFINED | 1, 0xE02E, 114),
+    # No keyboard scan code on Windows: brightness goes through the display.
+    KeyRow(K.BRIGHTNESS_UP, MAC_SYSTEM_DEFINED | 2, None, 225),
+    KeyRow(K.BRIGHTNESS_DOWN, MAC_SYSTEM_DEFINED | 3, None, 224),
 )
 
 # ISO Apple keyboards report the key left of 1 as kVK_ISO_Section and the key
@@ -196,4 +199,11 @@ KEY_TABLE: tuple[KeyRow, ...] = (
 MAC_ISO_OVERRIDES: dict[K, int] = {
     K.BACKQUOTE: 0x0A,
     K.INTL_BACKSLASH: 0x32,
+}
+
+# Native codes read as a key but never written. Apple keyboards send
+# NX_KEYTYPE_FAST / REWIND for the track keys; injection keeps NEXT / PREVIOUS.
+MAC_CAPTURE_ALIASES: dict[int, K] = {
+    MAC_SYSTEM_DEFINED | 19: K.MEDIA_TRACK_NEXT,
+    MAC_SYSTEM_DEFINED | 20: K.MEDIA_TRACK_PREVIOUS,
 }
