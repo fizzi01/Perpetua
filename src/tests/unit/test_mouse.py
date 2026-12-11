@@ -1055,6 +1055,134 @@ class TestServerEdgePush:
         assert dispatched == []
         listener._send_activation_packets.assert_not_awaited()
 
+    def _logged(self, listener):
+        listener._logger = MagicMock()
+        listener._logger.is_enabled_for.return_value = True
+        return listener._logger.debug.call_args_list
+
+    @staticmethod
+    def _cross_gate_lines(calls):
+        return [c for c in calls if c.args[0].startswith("[CROSS_GATE]")]
+
+    @pytest.mark.anyio
+    async def test_cross_gate_names_the_crossing_and_how_it_was_decided(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, _ = self._listener(event_bus, mock_stream_handler)
+        calls = self._logged(listener)
+
+        for x, y, dx, dy in _CLAMPED_TOP_PUSH:
+            listener._on_server_motion(x, y, (dx, dy))
+
+        last = self._cross_gate_lines(calls)[-1]
+        assert last.args[0] == "[CROSS_GATE] CROSS edge=top"
+        assert last.kwargs["vote"] is None
+        assert last.kwargs["pushing"] == Edge.TOP
+        margin = listener._edge_gate.margin
+        assert last.kwargs["push"] == f"{margin:g}/{margin:g}"
+
+    @pytest.mark.anyio
+    async def test_cross_gate_shows_a_push_short_of_the_margin(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, crossed = self._listener(event_bus, mock_stream_handler)
+        calls = self._logged(listener)
+
+        listener._on_server_motion(900, 0, (0, -5))
+
+        assert crossed == []
+        (line,) = self._cross_gate_lines(calls)
+        assert line.args[0] == "[CROSS_GATE] held"
+        assert line.kwargs["push"] == f"5/{listener._edge_gate.margin:g}"
+
+    @pytest.mark.anyio
+    async def test_cross_gate_is_rate_limited_while_held(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, _ = self._listener(event_bus, mock_stream_handler)
+        calls = self._logged(listener)
+
+        listener._on_server_motion(900, 0, (0, -5))
+        for x in range(901, 950):
+            listener._on_server_motion(x, 0, (1, 0))
+
+        assert [c.args[0] for c in self._cross_gate_lines(calls)] == [
+            "[CROSS_GATE] held"
+        ]
+
+    @pytest.mark.anyio
+    async def test_cross_gate_always_names_the_crossing(
+        self, event_bus, mock_stream_handler
+    ):
+        """The rate limit spent on ``held`` must not hide the ``CROSS``."""
+        listener, crossed = self._listener(event_bus, mock_stream_handler)
+        calls = self._logged(listener)
+
+        listener._on_server_motion(900, 0, (0, -5))
+        listener._on_server_motion(900, 0, (0, -7))
+
+        assert crossed == [Edge.TOP]
+        assert [c.args[0] for c in self._cross_gate_lines(calls)] == [
+            "[CROSS_GATE] held",
+            "[CROSS_GATE] CROSS edge=top",
+        ]
+
+    @pytest.mark.anyio
+    async def test_cross_gate_costs_nothing_above_debug(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, _ = self._listener(event_bus, mock_stream_handler)
+        calls = self._logged(listener)
+        listener._logger.is_enabled_for.return_value = False
+
+        listener._on_server_motion(900, 0, (0, -5))
+
+        assert self._cross_gate_lines(calls) == []
+
+    @pytest.mark.anyio
+    async def test_cross_gate_is_silent_off_the_edge(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, _ = self._listener(event_bus, mock_stream_handler)
+        calls = self._logged(listener)
+
+        listener._on_server_motion(900, 500, (0, -30))
+
+        assert self._cross_gate_lines(calls) == []
+
+    @pytest.mark.anyio
+    async def test_cross_gate_names_an_edge_with_no_client(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, crossed = self._listener(event_bus, mock_stream_handler)
+        listener._resolve_cross_screen_target.return_value = None
+        calls = self._logged(listener)
+
+        for x, y, dx, dy in _CLAMPED_TOP_PUSH:
+            listener._on_server_motion(x, y, (dx, dy))
+
+        assert crossed == []
+        lines = [c.args[0] for c in self._cross_gate_lines(calls)]
+        assert "[CROSS_GATE] NO TARGET edge=top" in lines
+
+    @pytest.mark.anyio
+    async def test_cross_gate_names_a_crossing_overtaken_by_a_switch(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, _ = self._listener(
+            event_bus, mock_stream_handler, record_crossings=False
+        )
+        listener._listening = True
+        calls = self._logged(listener)
+
+        await listener._handle_cross_screen(
+            Edge.TOP,
+            MouseEvent(x=974, y=0, action=MouseEvent.POSITION_ACTION),
+            "client1",
+        )
+
+        assert [c.args[0] for c in calls] == ["[CROSS_GATE] OVERTAKEN edge=top"]
+
     @pytest.mark.anyio
     async def test_a_crossing_runs_on_the_service_loop(
         self, event_bus, mock_stream_handler

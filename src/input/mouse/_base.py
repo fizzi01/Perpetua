@@ -42,7 +42,7 @@ from event.bus import EventBus
 from network.stream import StreamType
 from network.stream.handler import StreamHandler
 
-from utils.logging import Logger, get_logger
+from utils.logging import Logger, RateLimit, get_logger
 from utils.screen import Screen
 from input.utils import EdgeDetector, ButtonMapping
 from model.geometry import Edge
@@ -85,10 +85,10 @@ class ServerMouseListener(object):
     # (px) the server cursor must move inward off the just-returned edge
     # before a crossing through it is allowed again.
     RECROSS_UNLOCK_MARGIN = 12
-    # Minimum spacing between the recurring ``[RECROSS_GATE]`` lines. The lock
-    # is evaluated on every cursor tick (>100 Hz); the transitions (armed,
-    # released, blocked) are logged regardless of it.
-    RECROSS_GATE_LOG_INTERVAL = 0.25
+    # Minimum spacing between the recurring ``[CROSS_GATE]`` and
+    # ``[RECROSS_GATE]`` lines. Both are evaluated on every cursor tick
+    # (>100 Hz); transitions are logged regardless of it.
+    GATE_LOG_INTERVAL = 0.25
 
     def __init__(
         self,
@@ -181,8 +181,9 @@ class ServerMouseListener(object):
         # the inward check uses the right bbox on multi-monitor servers.
         self._edge_gate = EdgeGate()
         self._recross_locked_monitor = None
-        # Rate limit for the recurring ``[RECROSS_GATE]`` diagnostic.
-        self._last_recross_gate_log: float = 0.0
+        # Rate limits for the recurring gate diagnostics.
+        self._cross_gate_log = RateLimit(self.GATE_LOG_INTERVAL)
+        self._recross_gate_log = RateLimit(self.GATE_LOG_INTERVAL)
 
         self._logger = get_logger(self.__class__.__name__)
 
@@ -643,16 +644,58 @@ class ServerMouseListener(object):
         """
         if not self._logger.is_enabled_for(Logger.DEBUG):
             return
-        if throttle:
-            now = time()
-            if now - self._last_recross_gate_log < self.RECROSS_GATE_LOG_INTERVAL:
-                return
-            self._last_recross_gate_log = now
+        if throttle and not self._recross_gate_log.allow():
+            return
         monitor = self._recross_locked_monitor
         self._logger.debug(
             f"[RECROSS_GATE] {state} locked={self._edge_gate.entry} "
             f"pos=({int(x)}, {int(y)}) margin={self.RECROSS_UNLOCK_MARGIN} "
             f"monitor={getattr(monitor, 'monitor_id', None)}"
+        )
+
+    def _log_cross_gate(
+        self,
+        state: str,
+        x: float,
+        y: float,
+        vote: Optional[Edge],
+        *,
+        throttle: bool = True,
+    ) -> None:
+        """Emit why the server cursor held on an outer edge did or did not cross.
+
+        The counterpart of ``[RETURN_GATE]`` for the crossing out of the server.
+        A crossing needs the direction vote or a full device push (``vote``,
+        ``pushing``, ``push``), an open re-cross lock (``entry``; the
+        ``[RECROSS_GATE]`` line says why it holds) and a client bound to the
+        edge. Logged while the cursor is held on an outer edge, rate-limited
+        except for ``CROSS``.
+
+        Reading the line, in the order the values fail:
+
+        - ``held`` with ``push`` short of the margin and no ``CROSS`` after it -
+          the gesture ended first: the cursor slid along the edge or pulled
+          back. ``vote=None`` here is the clamped position at work.
+        - ``NO TARGET`` - the edge was decided but no client is bound there;
+          look at the layout placements.
+        - ``CROSS`` followed by ``OVERTAKEN`` - a switch gave the cursor to a
+          client before the handler ran; no line after ``CROSS`` at all means
+          the handler failed (error log) or the loop never ran it.
+        - no line while the cursor sits on the edge - the backend reports no
+          delta and the vote did not fire, or the edge has a neighbour monitor.
+        """
+        if not self._logger.is_enabled_for(Logger.DEBUG):
+            return
+        if throttle and not self._cross_gate_log.allow():
+            return
+        gate = self._edge_gate
+        self._logger.debug(
+            f"[CROSS_GATE] {state}",
+            vote=vote,
+            pushing=gate.pushing,
+            push=f"{gate.push:g}/{gate.margin:g}",
+            entry=gate.entry,
+            pos=(int(x), int(y)),
         )
 
     def _release_recross_lock(self, x: float, y: float) -> None:
@@ -1023,18 +1066,19 @@ class ServerMouseListener(object):
             # moving inward, which happens where no edge is detected.
             self._release_recross_lock(x, y)
             pushed = self._track_edge_push(x, y, delta)
-            edge = None
+            vote = None
             if history_ready:
-                edge = EdgeDetector.is_at_edge(
+                vote = EdgeDetector.is_at_edge(
                     movement_history=self._movement_history,
                     x=x,
                     y=y,
                     layout=self._monitor_layout,
                     is_dragging=self._is_dragging,
                 )
+            edge = vote if vote is not None else pushed
             if edge is None:
-                edge = pushed
-            if edge is None:
+                if self._edge_gate.pushing is not None:
+                    self._log_cross_gate("held", x, y, vote)
                 return True
 
             # Suppress an immediate re-cross through the edge the cursor
@@ -1051,6 +1095,7 @@ class ServerMouseListener(object):
                 cursor_y=y,
             )
             if resolved is None:
+                self._log_cross_gate(f"NO TARGET edge={edge}", x, y, vote)
                 return True
             target_screen, binding, server_axis_norm = resolved
             target_monitor_id, client_entry_edge = self._apply_landing_to_event(
@@ -1065,6 +1110,7 @@ class ServerMouseListener(object):
             # handler. ``_handle_cross_screen`` resets it when done;
             # we reset it here only if scheduling fails, otherwise a
             # dead loop would leave the listener wedged.
+            self._log_cross_gate(f"CROSS edge={edge}", x, y, vote, throttle=False)
             with self._server_state_lock:
                 self._handling_cross_screen = True
             if not self._schedule_async(
@@ -1115,6 +1161,7 @@ class ServerMouseListener(object):
             # A switch that landed after scheduling already gave the cursor
             # to a client.
             if self._listening:
+                self._logger.debug(f"[CROSS_GATE] OVERTAKEN edge={edge}")
                 return
 
             with self._server_state_lock:
@@ -1371,7 +1418,7 @@ class ClientMouseController(object):
         # fed with the requested delta (see ``_accumulate_outward_push``).
         self._edge_gate = EdgeGate(self.RETURN_PUSH_MARGIN)
         # Rate limit for the ``[RETURN_GATE]`` diagnostic.
-        self._last_return_gate_log: float = 0.0
+        self._return_gate_log = RateLimit(self.RETURN_GATE_LOG_INTERVAL)
         # Server's virtual desktop bbox - return-to-server (x, y) is
         # normalised over this.
         self._server_bbox: Optional[tuple[int, int, int, int]] = None
@@ -2019,12 +2066,8 @@ class ClientMouseController(object):
           edge binding matched, typically the binding's ``client_monitor_id``
           not matching this client's real ``monitor``.
         """
-        if self._edge_gate.entry is None:
+        if self._edge_gate.entry is None or not self._return_gate_log.allow():
             return
-        now = time()
-        if now - self._last_return_gate_log < self.RETURN_GATE_LOG_INTERVAL:
-            return
-        self._last_return_gate_log = now
         try:
             resolved = self._resolve_return_to_server(edge, x, y)
         except Exception:
