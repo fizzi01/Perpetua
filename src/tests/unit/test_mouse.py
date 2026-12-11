@@ -813,7 +813,8 @@ class TestServerEdgePush:
 
     W, H = 1728, 1117
 
-    def _listener(self, event_bus, stream):
+    def _listener(self, event_bus, stream, *, record_crossings=True):
+        """A listener whose crossings, if recorded, only report their edge."""
         with _ScreenGeometry(self.W, self.H):
             listener = ServerMouseListener(event_bus, stream, stream, filtering=False)
         listener._resolve_cross_screen_target = MagicMock(  # type: ignore[method-assign]
@@ -822,15 +823,15 @@ class TestServerEdgePush:
         listener._apply_landing_to_event = MagicMock(  # type: ignore[method-assign]
             return_value=(None, "bottom")
         )
-        scheduled = []
+        crossed = []
+        if record_crossings:
 
-        def schedule(coro):
-            scheduled.append(coro.cr_frame.f_locals["edge"])
-            coro.close()
-            return True
+            def handle(edge, *_):
+                crossed.append(edge)
 
-        listener._schedule_async = schedule  # type: ignore[method-assign]
-        return listener, scheduled
+            listener._handle_cross_screen = handle  # type: ignore[method-assign]
+            listener._schedule_async = lambda _: True  # type: ignore[method-assign]
+        return listener, crossed
 
     @pytest.mark.anyio
     async def test_a_push_held_at_a_clamped_edge_crosses(
@@ -839,7 +840,7 @@ class TestServerEdgePush:
         listener, scheduled = self._listener(event_bus, mock_stream_handler)
 
         for x, y, dx, dy in _CLAMPED_TOP_PUSH:
-            listener._on_server_motion(x, y, dx, dy)
+            listener._on_server_motion(x, y, (dx, dy))
 
         assert scheduled == [Edge.TOP]
 
@@ -862,7 +863,7 @@ class TestServerEdgePush:
         listener, scheduled = self._listener(event_bus, mock_stream_handler)
 
         for x in range(400, 1000, 20):
-            listener._on_server_motion(x, 0, 20, 0)
+            listener._on_server_motion(x, 0, (20, 0))
 
         assert scheduled == []
 
@@ -873,10 +874,10 @@ class TestServerEdgePush:
         listener, scheduled = self._listener(event_bus, mock_stream_handler)
         margin = ClientMouseController.RETURN_PUSH_MARGIN
 
-        listener._on_server_motion(900, 0, 0, -(margin - 1))
-        listener._on_server_motion(900, 1, 0, 1)
-        listener._on_server_motion(900, 0, 0, -1)
-        listener._on_server_motion(900, 0, 0, -(margin - 2))
+        listener._on_server_motion(900, 0, (0, -(margin - 1)))
+        listener._on_server_motion(900, 1, (0, 1))
+        listener._on_server_motion(900, 0, (0, -1))
+        listener._on_server_motion(900, 0, (0, -(margin - 2)))
 
         assert scheduled == []
 
@@ -888,9 +889,9 @@ class TestServerEdgePush:
         listener, scheduled = self._listener(event_bus, mock_stream_handler)
         margin = ClientMouseController.RETURN_PUSH_MARGIN
 
-        listener._on_server_motion(900, 0, 0, -(margin - 1))
-        listener._on_server_motion(900, 0, 3, 1)
-        listener._on_server_motion(900, 0, 0, -(margin - 1))
+        listener._on_server_motion(900, 0, (0, -(margin - 1)))
+        listener._on_server_motion(900, 0, (3, 1))
+        listener._on_server_motion(900, 0, (0, -(margin - 1)))
 
         assert scheduled == []
 
@@ -902,9 +903,9 @@ class TestServerEdgePush:
         listener, scheduled = self._listener(event_bus, mock_stream_handler)
         margin = ClientMouseController.RETURN_PUSH_MARGIN
 
-        listener._on_server_motion(900, 0, 0, -(margin - 1))
+        listener._on_server_motion(900, 0, (0, -(margin - 1)))
         listener._on_server_motion(900, 0)
-        listener._on_server_motion(900, 0, 0, -1)
+        listener._on_server_motion(900, 0, (0, -1))
 
         assert scheduled == []
 
@@ -920,8 +921,8 @@ class TestServerEdgePush:
         )
         margin = ClientMouseController.RETURN_PUSH_MARGIN
 
-        listener._on_server_motion(500, 0, 0, -(margin - 1))
-        listener._on_server_motion(1200, -200, 700, -200)
+        listener._on_server_motion(500, 0, (0, -(margin - 1)))
+        listener._on_server_motion(1200, -200, (700, -200))
 
         assert scheduled == []
 
@@ -934,7 +935,7 @@ class TestServerEdgePush:
         listener._is_dragging = True
 
         for x, y, dx, dy in _CLAMPED_TOP_PUSH:
-            listener._on_server_motion(x, y, dx, dy)
+            listener._on_server_motion(x, y, (dx, dy))
 
         assert scheduled == []
 
@@ -945,14 +946,14 @@ class TestServerEdgePush:
         listener, scheduled = self._listener(event_bus, mock_stream_handler)
         margin = ClientMouseController.RETURN_PUSH_MARGIN
 
-        listener._on_server_motion(900, 0, 0, -(margin - 1))
+        listener._on_server_motion(900, 0, (0, -(margin - 1)))
         await listener._on_active_screen_changed(
             ActiveScreenChangedEvent(active_screen="client1", source="server")
         )
         await listener._on_active_screen_changed(
             ActiveScreenChangedEvent(active_screen=None, source="server")
         )
-        listener._on_server_motion(900, 0, 0, -1)
+        listener._on_server_motion(900, 0, (0, -1))
 
         assert scheduled == []
 
@@ -973,7 +974,7 @@ class TestServerEdgePush:
         await self._returned_through_the_top(listener, 1073)
 
         for x, y, dx, dy in _RETURNED_TOP_PUSH:
-            listener._on_server_motion(x, y, dx, dy)
+            listener._on_server_motion(x, y, (dx, dy))
 
         assert scheduled == [Edge.TOP]
 
@@ -985,7 +986,7 @@ class TestServerEdgePush:
         await self._returned_through_the_top(listener, 864)
         margin = ClientMouseController.RETURN_PUSH_MARGIN
 
-        listener._on_server_motion(864, 0, 0, -(margin - 1))
+        listener._on_server_motion(864, 0, (0, -(margin - 1)))
 
         assert scheduled == []
         assert listener._edge_gate.entry == Edge.TOP
@@ -1009,7 +1010,9 @@ class TestServerEdgePush:
         self, event_bus, mock_stream_handler
     ):
         """A push can cross before the history is long enough for a vote."""
-        listener, _ = self._listener(event_bus, mock_stream_handler)
+        listener, _ = self._listener(
+            event_bus, mock_stream_handler, record_crossings=False
+        )
         listener._send_activation_packets = AsyncMock()  # type: ignore[method-assign]
         listener._movement_history.append((974, 0))
         dispatched = []
@@ -1032,7 +1035,9 @@ class TestServerEdgePush:
         self, event_bus, mock_stream_handler
     ):
         """A hotkey switch may land between scheduling and running."""
-        listener, _ = self._listener(event_bus, mock_stream_handler)
+        listener, _ = self._listener(
+            event_bus, mock_stream_handler, record_crossings=False
+        )
         listener._send_activation_packets = AsyncMock()  # type: ignore[method-assign]
         listener._listening = True
         dispatched = []
@@ -1049,6 +1054,52 @@ class TestServerEdgePush:
 
         assert dispatched == []
         listener._send_activation_packets.assert_not_awaited()
+
+    @pytest.mark.anyio
+    async def test_a_crossing_runs_on_the_service_loop(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, _ = self._listener(
+            event_bus, mock_stream_handler, record_crossings=False
+        )
+        ran = asyncio.Event()
+
+        async def crossing():
+            ran.set()
+
+        assert listener._schedule_async(crossing())
+        await asyncio.wait_for(ran.wait(), 1)
+
+    @pytest.mark.anyio
+    async def test_without_a_loop_a_crossing_is_dropped_not_leaked(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, _ = self._listener(
+            event_bus, mock_stream_handler, record_crossings=False
+        )
+        listener._loop = None
+
+        async def crossing():
+            pass
+
+        coro = crossing()
+        assert not listener._schedule_async(coro)
+        assert coro.cr_frame is None  # closed, so never "never awaited"
+
+    @pytest.mark.anyio
+    async def test_a_crossing_that_cannot_be_scheduled_frees_the_guard(
+        self, event_bus, mock_stream_handler
+    ):
+        """Otherwise a dead loop would leave every later crossing blocked."""
+        listener, _ = self._listener(
+            event_bus, mock_stream_handler, record_crossings=False
+        )
+        listener._loop = None
+
+        for x, y, dx, dy in _CLAMPED_TOP_PUSH:
+            listener._on_server_motion(x, y, (dx, dy))
+
+        assert not listener._handling_cross_screen
 
 
 # ============================================================================
@@ -3136,7 +3187,7 @@ class TestDarwinServerMotion:
         passed = listener._darwin_mouse_suppress_filter(kCGEventMouseMoved, event)
 
         assert passed is event
-        listener._on_server_motion.assert_called_once_with(974.0, 0.0, 0, -78)
+        listener._on_server_motion.assert_called_once_with(974.0, 0.0, (0, -78))
 
     @pytest.mark.anyio
     async def test_our_own_placement_is_not_a_push(
@@ -3153,7 +3204,7 @@ class TestDarwinServerMotion:
         listener.on_move(974, 0)
         listener._darwin_mouse_suppress_filter(kCGEventMouseMoved, event)
 
-        listener._on_server_motion.assert_called_once_with(974.0, 0.0)
+        listener._on_server_motion.assert_called_once_with(974.0, 0.0, None)
 
     @pytest.mark.anyio
     async def test_a_crossing_hides_the_cursor_on_the_tap_thread(

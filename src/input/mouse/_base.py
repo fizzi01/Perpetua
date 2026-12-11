@@ -141,7 +141,6 @@ class ServerMouseListener(object):
             self._monitor_layout,
             self._screen_bbox,
         ) = self._load_local_geometry()
-        self._cross_screen_lock = asyncio.Lock()
         # Set synchronously on the pynput thread the instant a crossing is
         # scheduled, and reset by ``_handle_cross_screen`` when it finishes
         # (or here if scheduling fails). This is the ONLY guard against a
@@ -692,7 +691,7 @@ class ServerMouseListener(object):
         return edge is not None and not self._edge_gate.allows(edge)
 
     def _track_edge_push(
-        self, x: float, y: float, dx: Optional[int], dy: Optional[int]
+        self, x: float, y: float, delta: Optional[tuple[int, int]]
     ) -> Optional[Edge]:
         """The outer edge a held outward push has crossed, if any.
 
@@ -703,9 +702,10 @@ class ServerMouseListener(object):
         it; leaving the edge or pulling back starts over.
         """
         gate = self._edge_gate
-        if dx is None or dy is None or self._is_dragging:
+        if delta is None or self._is_dragging:
             gate.track(None, 0, 0)
             return None
+        dx, dy = delta
         held = EdgeDetector.outer_edges(self._monitor_layout, x, y)
         edge = gate.pushing
         if edge is None or edge not in held:
@@ -993,12 +993,10 @@ class ServerMouseListener(object):
     def on_move(self, x, y):
         return self._on_server_motion(x, y)
 
-    def _on_server_motion(
-        self, x, y, dx: Optional[int] = None, dy: Optional[int] = None
-    ) -> bool:
+    def _on_server_motion(self, x, y, delta: Optional[tuple[int, int]] = None) -> bool:
         """Track the server cursor and cross when it leaves through an edge.
 
-        ``dx``/``dy`` is the device delta, from backends that read it.
+        ``delta`` is the device delta ``(dx, dy)``, from backends that read it.
         """
         if not self._screen_size_valid():
             return True
@@ -1024,7 +1022,7 @@ class ServerMouseListener(object):
             # Unconditionally, and before the edge test: the lock is released by
             # moving inward, which happens where no edge is detected.
             self._release_recross_lock(x, y)
-            pushed = self._track_edge_push(x, y, dx, dy)
+            pushed = self._track_edge_push(x, y, delta)
             edge = None
             if history_ready:
                 edge = EdgeDetector.is_at_edge(
@@ -1084,37 +1082,23 @@ class ServerMouseListener(object):
         return True
 
     def _schedule_async(self, coro) -> bool:
-        """Schedule an async coroutine from the pynput thread.
+        """Schedule an async coroutine on the service loop from the pynput thread.
 
-        Returns ``True`` when the coroutine was handed to a running loop,
-        ``False`` otherwise - the cross-screen guard relies on this to
-        avoid wedging itself when no loop is available.
+        The loop is the one ``start()`` captured: the listener thread has none
+        of its own. Returns ``True`` when the coroutine was handed over,
+        ``False`` otherwise - the cross-screen guard relies on this to avoid
+        wedging itself when no loop is available.
         """
-        if self._loop is not None and not self._loop.is_closed():
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            self._logger.warning("no event loop to schedule on")
+        else:
             try:
-                asyncio.run_coroutine_threadsafe(coro, self._loop)
+                asyncio.run_coroutine_threadsafe(coro, loop)
                 return True
             except Exception as e:
                 self._logger.error("failed to schedule coroutine", error=str(e))
-
-        try:
-            loop = asyncio.get_running_loop()
-            asyncio.run_coroutine_threadsafe(coro, loop)
-            return True
-        except RuntimeError:
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    asyncio.run_coroutine_threadsafe(coro, loop)
-                    return True
-                else:
-                    self._logger.warning(
-                        "Event loop not running. Cannot schedule async operation"
-                    )
-            except Exception as e:
-                self._logger.warning(
-                    f"No event loop available for async operation ({e})"
-                )
+        coro.close()
         return False
 
     async def _handle_cross_screen(
@@ -1125,31 +1109,30 @@ class ServerMouseListener(object):
         client_monitor_id: Optional[int] = None,
         client_entry_edge: Optional[str] = None,
     ):
-        with self._server_state_lock:
-            self._handling_cross_screen = True
+        # ``_handling_cross_screen`` is already set by the caller, before
+        # scheduling: it is what keeps a second handler from being scheduled.
         try:
-            async with self._cross_screen_lock:
-                # A switch that landed after scheduling already gave the
-                # cursor to a client.
-                if self._listening:
-                    return
+            # A switch that landed after scheduling already gave the cursor
+            # to a client.
+            if self._listening:
+                return
 
-                with self._server_state_lock:
-                    self._movement_history.clear()
+            with self._server_state_lock:
+                self._movement_history.clear()
 
-                await self.event_bus.dispatch(
-                    event_type=BusEventType.SCREEN_CHANGE_GUARD,
-                    data=ActiveScreenChangedEvent(active_screen=screen),
-                )
+            await self.event_bus.dispatch(
+                event_type=BusEventType.SCREEN_CHANGE_GUARD,
+                data=ActiveScreenChangedEvent(active_screen=screen),
+            )
 
-                # Topology push + activation packet + landing position.
-                await self._send_activation_packets(
-                    screen,
-                    mouse_event,
-                    client_monitor_id,
-                    client_entry_edge,
-                )
-                await asyncio.sleep(0)
+            # Topology push + activation packet + landing position.
+            await self._send_activation_packets(
+                screen,
+                mouse_event,
+                client_monitor_id,
+                client_entry_edge,
+            )
+            await asyncio.sleep(0)
 
         except Exception as e:
             self._logger.error("failed to handle cross-screen", error=str(e))

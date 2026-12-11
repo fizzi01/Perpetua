@@ -801,16 +801,14 @@ class ServerMouseListener(_base.ServerMouseListener):
     def _on_local_motion(self, event) -> None:
         """Feed a server-side move, with its device delta, to edge crossing."""
         loc = CGEventGetLocation(event)
-        if CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) == self._pid:
-            # Our own return placement: a position, not a push.
-            self._on_server_motion(loc.x, loc.y)
-        else:
-            self._on_server_motion(
-                loc.x,
-                loc.y,
+        delta = None
+        # Our own return placement is a position, not a push.
+        if CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) != self._pid:
+            delta = (
                 int(CGEventGetIntegerValueField(event, kCGMouseEventDeltaX)),
                 int(CGEventGetIntegerValueField(event, kCGMouseEventDeltaY)),
             )
+        self._on_server_motion(loc.x, loc.y, delta)
         # A crossing committed on this event set ``_handling_cross_screen``
         # synchronously. Hide here, on the tap thread: the event-bus round
         # trip to ``_on_screen_change_guard`` adds a visible hide lag.

@@ -875,9 +875,6 @@ class ClientMouseController(_base.ClientMouseController):
     Its main purpose is to move the mouse cursor and perform clicks.
     """
 
-    MOVEMENT_HISTORY_N_THRESHOLD = 4
-    MOVEMENT_HISTORY_LEN = 5
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # Private user32 handle so our SendInput argtypes don't clobber the
