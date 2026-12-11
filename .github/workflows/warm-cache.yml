@@ -86,23 +86,10 @@ jobs:
           workspaces: src-gui/src-tauri -> target
           shared-key: build-${{ matrix.platform }}
 
-      - name: Cache Tauri CLI
-        id: cache-tauri-cli
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/cargo-tauri
-            ~/.cargo/bin/cargo-tauri.exe
-          key: tauri-cli-${{ matrix.platform }}-v2
-
-      - name: Install Tauri CLI
-        if: steps.cache-tauri-cli.outputs.cache-hit != 'true'
-        run: cargo install tauri-cli --version "^2.0.0" --locked
-
       - name: Install npm dependencies
         working-directory: src-gui
         run: npm install
 
       - name: Build GUI
         working-directory: src-gui
-        run: cargo tauri build --target ${{ matrix.rust-target }}
+        run: npm run tauri -- build --target ${{ matrix.rust-target }}
