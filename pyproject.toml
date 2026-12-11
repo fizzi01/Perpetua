@@ -23,7 +23,7 @@ dependencies = [
     "copykitten (==2.1.0)",
     "cryptography (>=48.0.0,<49.0.0) ; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "cryptography (>=50.0.2,<51.0.0) ; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "uvloop @ git+https://github.com/fizzi01/uvloop.git@perpetua ; sys_platform == 'darwin' or sys_platform == 'linux'",
+    "uvloop (>=0.24.0,<0.25.0) ; sys_platform == 'darwin' or sys_platform == 'linux'",
     "python-xlib @ git+https://github.com/fizzi01/python-xlib.git ; sys_platform == 'linux'",
     "python-wayland (== 1.0.0) ; sys_platform == 'linux'",
     "snegg @ git+http://gitlab.freedesktop.org/whot/snegg ; sys_platform == 'linux'",
