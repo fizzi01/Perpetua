@@ -2658,17 +2658,25 @@ class TestMonitorHotplug:
 class TestDarwinClientMouseController:
     """Regression cover for the macOS relative-injection backend."""
 
-    def _make_client(self, event_bus, mock_stream_handler, mock_mouse_controller):
+    def _make_client(
+        self, event_bus, mock_stream_handler, mock_mouse_controller, suppress=None
+    ):
         from input.mouse import _darwin
 
         # The controller self-tests the HID path on init (see
         # ``_HIDRelativeInjector.verify``); that must not post real events - nor
-        # disable the module-wide injector - during a test run.
+        # disable the module-wide injector - during a test run. Its init also
+        # zeroes the session's local-events suppression interval: OS state,
+        # so it goes to ``suppress`` instead.
         with (
             patch(
                 "input.mouse._base.MouseController", return_value=mock_mouse_controller
             ),
             patch("input.mouse._darwin._hid_injector", MagicMock()),
+            patch(
+                "input.mouse._darwin.CGSetLocalEventsSuppressionInterval",
+                suppress or MagicMock(),
+            ),
         ):
             return _darwin.ClientMouseController(
                 event_bus, mock_stream_handler, mock_stream_handler
@@ -2815,17 +2823,18 @@ class TestDarwinClientMouseController:
         injection *is* local hardware input - that was the multi-second dead
         cursor at the crossing point. A failure must not stop the client.
         """
-        with patch(
-            "input.mouse._darwin.CGSetLocalEventsSuppressionInterval"
-        ) as suppress:
-            self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
+        suppress = MagicMock()
+        self._make_client(
+            event_bus, mock_stream_handler, mock_mouse_controller, suppress
+        )
         suppress.assert_called_once_with(0.0)
 
-        with patch(
-            "input.mouse._darwin.CGSetLocalEventsSuppressionInterval",
-            side_effect=RuntimeError("gone"),
-        ):
-            self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
+        self._make_client(
+            event_bus,
+            mock_stream_handler,
+            mock_mouse_controller,
+            MagicMock(side_effect=RuntimeError("gone")),
+        )
 
     def test_the_injection_reports_no_displacement_to_shared_code(
         self, event_bus, mock_stream_handler, mock_mouse_controller
@@ -3041,9 +3050,13 @@ class TestDarwinClientMouseController:
             await c._on_client_active(ClientActiveEvent(client_uid="server"))
             injector.retry.assert_called_once()
 
-            # ...and it must stay off the hot path.
+            # ...and it must stay off the hot path. With HID down the move
+            # takes the CGEvent fallback, which must not reach the OS.
             injector.retry.reset_mock()
-            with patch.object(c, "_cursor_position", return_value=(1.0, 2.0)):
+            with (
+                patch.object(c, "_cursor_position", return_value=(1.0, 2.0)),
+                patch("input.mouse._darwin.CGEventPost"),
+            ):
                 c._inject_relative(3, 0)
             injector.retry.assert_not_called()
         await c.stop()
