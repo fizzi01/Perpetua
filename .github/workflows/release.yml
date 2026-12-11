@@ -50,15 +50,21 @@ jobs:
             git push --force origin "$PR_BRANCH"
           fi
 
-      - name: Build alpha pre-release
-        # A rerun sees no PR output (release-please finds the PR up to date),
-        # so it falls back to looking the PR up instead of skipping.
-        if: ${{ steps.release.outputs.pr != '' || github.event_name == 'workflow_dispatch' || github.run_attempt > 1 }}
+      # The alpha branch follows master on every push: release-please updates
+      # its PR only for commits that enter the changelog, so the PR branch
+      # misses ci/chore/docs commits. The build still starts only when the
+      # PR changes, on a manual run or on a rerun.
+      - name: Sync alpha pre-release
+        if: ${{ steps.release.outputs.releases_created != 'true' }}
         env:
           GH_TOKEN: ${{ secrets.PERPETUA_TOKEN }}
           DISPATCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_PR: ${{ steps.release.outputs.pr }}
+          # A rerun sees no PR output (release-please finds the PR up to date),
+          # so it falls back to looking the PR up instead of skipping.
+          START_BUILD: ${{ steps.release.outputs.pr != '' || github.event_name == 'workflow_dispatch' || github.run_attempt > 1 }}
         run: |
+          set -eu
           # Resolve the release PR branch
           if [ -n "$RELEASE_PR" ]; then
             PR_BRANCH=$(echo "$RELEASE_PR" | jq -r '.headBranchName')
@@ -73,11 +79,9 @@ jobs:
             fi
           fi
 
-          # Checkout the PR branch to read the bumped version
-          git fetch origin "$PR_BRANCH"
-          git checkout "$PR_BRANCH"
-
-          VERSION=$(grep -m1 '^version' pyproject.toml | sed 's/version = "\(.*\)"/\1/')
+          # Read the bumped version from the PR branch; the code comes from master
+          git fetch --depth 1 origin "$PR_BRANCH" master
+          VERSION=$(git show "origin/$PR_BRANCH:pyproject.toml" | grep -m1 '^version' | sed 's/version = "\(.*\)"/\1/')
           echo "Detected version from PR branch: $VERSION"
 
           TAURI_CONF="src-gui/src-tauri/tauri.conf.json"
@@ -99,12 +103,14 @@ jobs:
 
           # Publish the alpha branch first: if this fails, the previous alpha
           # release is still there. Force-push instead of delete and recreate.
-          git checkout -B "$ALPHA_BRANCH"
+          git checkout -B "$ALPHA_BRANCH" origin/master
+          # build.py reads the version from pyproject.toml
+          sed -i "0,/^version = .*/s//version = \"${VERSION}\"/" pyproject.toml
           jq --arg v "$ALPHA_VERSION" '.version = $v' "$TAURI_CONF" > tmp.json && mv tmp.json "$TAURI_CONF"
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add "$TAURI_CONF"
+          git add pyproject.toml "$TAURI_CONF"
           git commit -m "chore: set version to ${ALPHA_VERSION}"
           retry git push --force origin "HEAD:refs/heads/$ALPHA_BRANCH"
 
@@ -120,6 +126,11 @@ jobs:
             echo "Deleting legacy alpha release: $tag"
             gh release delete "$tag" --yes --cleanup-tag || true
           done
+
+          if [ "$START_BUILD" != "true" ]; then
+            echo "Release PR unchanged: alpha branch synced, no build"
+            exit 0
+          fi
 
           # Build first: build.yml replaces the alpha release only once the
           # assets exist, so the current alpha stays published until then.
