@@ -51,6 +51,7 @@ from Quartz import (
     kCGEventMouseMoved,  # ty:ignore[unresolved-import]
     kCGEventTapDisabledByTimeout,  # ty:ignore[unresolved-import]
     kCGEventTapDisabledByUserInput,  # ty:ignore[unresolved-import]
+    kCGEventSourceUnixProcessID,  # ty:ignore[unresolved-import]
     kCGHIDEventTap,  # ty:ignore[unresolved-import]
     kCGMouseButtonLeft,  # ty:ignore[unresolved-import]
     kCGMouseButtonRight,  # ty:ignore[unresolved-import]
@@ -557,6 +558,8 @@ class ServerMouseListener(_base.ServerMouseListener):
         super().__init__(*args, **kwargs)
 
         self._cursor_hidden: bool = False
+        # Source pid of the events this process posts (the return placement).
+        self._pid = os.getpid()
 
         # Coalescing buffer for HID deltas: a high-rate mouse generates ~1 kHz
         # move events on the tap thread, but we enqueue a single drain onto the
@@ -791,20 +794,28 @@ class ServerMouseListener(_base.ServerMouseListener):
             self._restore_cursor()
 
     def on_move(self, x, y):
-        # While a client is active the suppress filter owns the delta-capture
-        # path; skip the base edge-detection work entirely.
-        if self._listening:
-            return True
-        result = super().on_move(x, y)
-        # If super() committed a screen crossing on THIS event it set
-        # ``_handling_cross_screen`` synchronously (before scheduling the async
-        # handler). Hide right here, on the pynput thread, instead of waiting for
-        # the loop round-trip -> event-bus -> _on_screen_change_guard chain: that
-        # chain's scheduling jitter is what left an intermittent hide lag. The
-        # guard still runs _hide_and_pin() (idempotent) + starts the re-assert.
+        # The suppress filter gets the same event right after this and owns
+        # the motion path: only the event carries the device delta.
+        return True
+
+    def _on_local_motion(self, event) -> None:
+        """Feed a server-side move, with its device delta, to edge crossing."""
+        loc = CGEventGetLocation(event)
+        if CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) == self._pid:
+            # Our own return placement: a position, not a push.
+            self._on_server_motion(loc.x, loc.y)
+        else:
+            self._on_server_motion(
+                loc.x,
+                loc.y,
+                int(CGEventGetIntegerValueField(event, kCGMouseEventDeltaX)),
+                int(CGEventGetIntegerValueField(event, kCGMouseEventDeltaY)),
+            )
+        # A crossing committed on this event set ``_handling_cross_screen``
+        # synchronously. Hide here, on the tap thread: the event-bus round
+        # trip to ``_on_screen_change_guard`` adds a visible hide lag.
         if self._handling_cross_screen and not self._cursor_hidden:
             self._hide_and_pin()
-        return result
 
     def _darwin_mouse_suppress_filter(self, event_type, event):
         """pynput ``darwin_intercept``: called after on_move/on_click/on_scroll.
@@ -853,6 +864,8 @@ class ServerMouseListener(_base.ServerMouseListener):
             return event
 
         if not self._listening:
+            if event_type in _DARWIN_DELTA_EVENT_TYPES:
+                self._on_local_motion(event)
             return event
 
         if event_type in _DARWIN_DELTA_EVENT_TYPES:

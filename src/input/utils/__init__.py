@@ -162,14 +162,12 @@ class EdgeDetector:
         return None
 
     @staticmethod
-    def _is_at_edge_layout(
-        movement_history,
-        x: float | int,
-        y: float | int,
-        layout,
-        direction_ratio: float,
-    ) -> Optional[Edge]:
-        """Per-monitor variant of :meth:`is_at_edge` for MonitorLayout."""
+    def outer_edges(layout, x: float | int, y: float | int):
+        """Outer edges of the monitor under ``(x, y)`` that the point sits on.
+
+        Returns ``(x_edge, y_edge)``. An edge counts only if no neighbouring
+        monitor abuts it at the point's other coordinate.
+        """
         # Cursor may sit in a dead zone (L-shaped layout) or just shy of
         # a monitor edge — snap to the closest monitor.
         monitor = layout.find_monitor_at(x, y)
@@ -185,40 +183,57 @@ class EdgeDetector:
                     best_dist = dist
             monitor = best
         if monitor is None:
-            return None
+            return None, None
 
-        # Candidate edge = past the monitor's bound AND no neighbour
-        # in that direction at the orthogonal coordinate.
         x_edge = None
-        x_axis_sign = 0
         if x <= monitor.min_x and not layout.has_neighbor(monitor, Edge.LEFT, y):
             x_edge = Edge.LEFT
-            x_axis_sign = -1
         elif x >= monitor.max_x - 1 and not layout.has_neighbor(monitor, Edge.RIGHT, y):
             x_edge = Edge.RIGHT
-            x_axis_sign = 1
 
         y_edge = None
-        y_axis_sign = 0
         if y <= monitor.min_y and not layout.has_neighbor(monitor, Edge.TOP, x):
             y_edge = Edge.TOP
-            y_axis_sign = -1
         elif y >= monitor.max_y - 1 and not layout.has_neighbor(
             monitor, Edge.BOTTOM, x
         ):
             y_edge = Edge.BOTTOM
-            y_axis_sign = 1
+        return x_edge, y_edge
 
-        if x_edge is None and y_edge is None:
-            return None
-
+    @staticmethod
+    def _is_at_edge_layout(
+        movement_history,
+        x: float | int,
+        y: float | int,
+        layout,
+        direction_ratio: float,
+    ) -> Optional[Edge]:
+        """Per-monitor variant of :meth:`is_at_edge` for MonitorLayout."""
+        x_edge, y_edge = EdgeDetector.outer_edges(layout, x, y)
         if x_edge is not None and _check_direction(
-            movement_history, 0, x_axis_sign, direction_ratio
+            movement_history, 0, x_edge.outward[0], direction_ratio
         ):
             return x_edge
         if y_edge is not None and _check_direction(
-            movement_history, 1, y_axis_sign, direction_ratio
+            movement_history, 1, y_edge.outward[1], direction_ratio
         ):
+            return y_edge
+        return None
+
+    @staticmethod
+    def pushed_edge(
+        x: float | int, y: float | int, dx: float, dy: float, layout
+    ) -> Optional[Edge]:
+        """The outer edge a cursor held on its bound is pushed against.
+
+        The OS clamps the position at a bound, so the position history stalls
+        there; the device delta still shows the user pushing on. Same edge
+        rules as :meth:`is_at_edge`, horizontal edge first.
+        """
+        x_edge, y_edge = EdgeDetector.outer_edges(layout, x, y)
+        if x_edge is not None and dx * x_edge.outward[0] > 0:
+            return x_edge
+        if y_edge is not None and dy * y_edge.outward[1] > 0:
             return y_edge
         return None
 

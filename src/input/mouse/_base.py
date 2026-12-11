@@ -183,6 +183,10 @@ class ServerMouseListener(object):
         self._recross_locked_monitor = None
         # Rate limit for the recurring ``[RECROSS_GATE]`` diagnostic.
         self._last_recross_gate_log: float = 0.0
+        # Outward device push against the edge the cursor is held on, for
+        # backends that report a delta (see ``_track_edge_push``).
+        self._edge_push: float = 0
+        self._edge_push_edge: Optional[Edge] = None
 
         self._logger = get_logger(self.__class__.__name__)
 
@@ -540,6 +544,8 @@ class ServerMouseListener(object):
         if self._tracked_client is not None and active_screen != self._tracked_client:
             self._stop_tracking()
 
+        self._edge_push = 0
+        self._edge_push_edge = None
         if active_screen is not None:
             with self._server_state_lock:
                 self._movement_history.clear()
@@ -693,6 +699,33 @@ class ServerMouseListener(object):
     def _recross_lock_blocks(self, edge: Edge) -> bool:
         """Whether a crossing through ``edge`` is currently suppressed."""
         return edge is not None and edge == self._recross_locked_edge
+
+    def _track_edge_push(
+        self, x: float, y: float, dx: Optional[int], dy: Optional[int]
+    ) -> Optional[Edge]:
+        """The outer edge a held outward push has crossed, if any.
+
+        The OS clamps the cursor at a bound, so the position history stops
+        moving there and the direction vote gets a single sample to decide.
+        The device delta keeps reporting the push. One continuous push of
+        ``EDGE_PUSH_MARGIN`` against the edge the cursor is held on crosses
+        it; leaving the edge or pulling back starts over.
+        """
+        if dx is None or dy is None or self._is_dragging:
+            self._edge_push = 0
+            self._edge_push_edge = None
+            return None
+        edge = self._edge_push_edge
+        if edge is None or edge not in EdgeDetector.outer_edges(
+            self._monitor_layout, x, y
+        ):
+            self._edge_push = 0
+            edge = EdgeDetector.pushed_edge(x, y, dx, dy, self._monitor_layout)
+            self._edge_push_edge = edge
+            if edge is None:
+                return None
+        self._edge_push = accumulate_push(self._edge_push, edge, dx, dy)
+        return edge if self._edge_push >= EDGE_PUSH_MARGIN else None
 
     def _screen_size_valid(self) -> bool:
         return self._screen_size[0] > 0 and self._screen_size[1] > 0
@@ -972,6 +1005,15 @@ class ServerMouseListener(object):
         raise NotImplementedError("Mouse suppress filter not implemented yet.")
 
     def on_move(self, x, y):
+        return self._on_server_motion(x, y)
+
+    def _on_server_motion(
+        self, x, y, dx: Optional[int] = None, dy: Optional[int] = None
+    ) -> bool:
+        """Track the server cursor and cross when it leaves through an edge.
+
+        ``dx``/``dy`` is the device delta, from backends that read it.
+        """
         if not self._screen_size_valid():
             return True
         # Snapshot the cross-screen guard atomically: ``_handling_cross_screen``
@@ -996,6 +1038,8 @@ class ServerMouseListener(object):
             # Unconditionally, and before the edge test: the lock is released by
             # moving inward, which happens where no edge is detected.
             self._release_recross_lock(x, y)
+            pushed = self._track_edge_push(x, y, dx, dy)
+            edge = None
             if history_ready:
                 edge = EdgeDetector.is_at_edge(
                     movement_history=self._movement_history,
@@ -1004,50 +1048,52 @@ class ServerMouseListener(object):
                     screen_size=self._monitor_layout,
                     is_dragging=self._is_dragging,
                 )
-                if edge is None:
-                    return True
+            if edge is None:
+                edge = pushed
+            if edge is None:
+                return True
 
-                # Suppress an immediate re-cross through the edge the cursor
-                # just returned to: the retained history is still edge-ward.
-                if self._recross_lock_blocks(edge):
-                    self._log_recross_gate(f"BLOCKED edge={edge}", x, y)
-                    return True
+            # Suppress an immediate re-cross through the edge the cursor
+            # just returned to: the retained history is still edge-ward.
+            if self._recross_lock_blocks(edge):
+                self._log_recross_gate(f"BLOCKED edge={edge}", x, y)
+                return True
 
-                mouse_event = MouseEvent(x=x, y=y, action=MouseEvent.POSITION_ACTION)
+            mouse_event = MouseEvent(x=x, y=y, action=MouseEvent.POSITION_ACTION)
 
-                resolved = self._resolve_cross_screen_target(
-                    edge=edge,
-                    cursor_x=x,
-                    cursor_y=y,
+            resolved = self._resolve_cross_screen_target(
+                edge=edge,
+                cursor_x=x,
+                cursor_y=y,
+            )
+            if resolved is None:
+                return True
+            target_screen, binding, server_axis_norm = resolved
+            target_monitor_id, client_entry_edge = self._apply_landing_to_event(
+                mouse_event, edge, binding, server_axis_norm
+            )
+
+            # Mark the crossing in-flight synchronously BEFORE
+            # scheduling: pynput fires ``on_move`` back to back, and
+            # the coroutine only flips this flag once it actually
+            # runs on the loop. Setting it here closes the window in
+            # which a second sample could schedule a duplicate
+            # handler. ``_handle_cross_screen`` resets it when done;
+            # we reset it here only if scheduling fails, otherwise a
+            # dead loop would leave the listener wedged.
+            with self._server_state_lock:
+                self._handling_cross_screen = True
+            if not self._schedule_async(
+                self._handle_cross_screen(
+                    edge,
+                    mouse_event,
+                    target_screen,
+                    target_monitor_id,
+                    client_entry_edge,
                 )
-                if resolved is None:
-                    return True
-                target_screen, binding, server_axis_norm = resolved
-                target_monitor_id, client_entry_edge = self._apply_landing_to_event(
-                    mouse_event, edge, binding, server_axis_norm
-                )
-
-                # Mark the crossing in-flight synchronously BEFORE
-                # scheduling: pynput fires ``on_move`` back to back, and
-                # the coroutine only flips this flag once it actually
-                # runs on the loop. Setting it here closes the window in
-                # which a second sample could schedule a duplicate
-                # handler. ``_handle_cross_screen`` resets it when done;
-                # we reset it here only if scheduling fails, otherwise a
-                # dead loop would leave the listener wedged.
+            ):
                 with self._server_state_lock:
-                    self._handling_cross_screen = True
-                if not self._schedule_async(
-                    self._handle_cross_screen(
-                        edge,
-                        mouse_event,
-                        target_screen,
-                        target_monitor_id,
-                        client_entry_edge,
-                    )
-                ):
-                    with self._server_state_lock:
-                        self._handling_cross_screen = False
+                    self._handling_cross_screen = False
 
         return True
 
@@ -1097,9 +1143,9 @@ class ServerMouseListener(object):
             self._handling_cross_screen = True
         try:
             async with self._cross_screen_lock:
-                with self._server_state_lock:
-                    history_len = len(self._movement_history)
-                if history_len < self.MOVEMENT_HISTORY_N_THRESHOLD:
+                # A switch that landed after scheduling already gave the
+                # cursor to a client.
+                if self._listening:
                     return
 
                 with self._server_state_lock:

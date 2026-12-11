@@ -249,6 +249,31 @@ class TestEdgeDetector:
         edge = EdgeDetector.is_at_edge(movement_history, 0, 500, screen_size, False)
         assert edge is None
 
+    def test_pushed_edge_needs_the_bound_and_an_outward_delta(self):
+        """A clamped cursor reports its bound; only the delta says it pushes on."""
+        layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080)])
+        assert EdgeDetector.pushed_edge(960, 0, 0, -5, layout) == Edge.TOP
+        assert EdgeDetector.pushed_edge(960, 1079, 0, 5, layout) == Edge.BOTTOM
+        assert EdgeDetector.pushed_edge(0, 500, -5, 0, layout) == Edge.LEFT
+        assert EdgeDetector.pushed_edge(1919, 500, 5, 0, layout) == Edge.RIGHT
+        # On the bound but sliding along it, or pulling back in.
+        assert EdgeDetector.pushed_edge(960, 0, 7, 0, layout) is None
+        assert EdgeDetector.pushed_edge(960, 0, 0, 3, layout) is None
+        # Pushing outward one pixel short of the bound.
+        assert EdgeDetector.pushed_edge(960, 1, 0, -5, layout) is None
+
+    def test_pushed_edge_ignores_an_edge_shared_with_a_neighbour(self):
+        layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080), (1920, 0, 3840, 1080)])
+        assert EdgeDetector.pushed_edge(1919, 500, 5, 0, layout) is None
+        assert EdgeDetector.pushed_edge(3839, 500, 5, 0, layout) == Edge.RIGHT
+
+    def test_pushed_edge_in_a_corner_follows_the_delta(self):
+        layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080)])
+        assert EdgeDetector.pushed_edge(0, 0, 0, -5, layout) == Edge.TOP
+        assert EdgeDetector.pushed_edge(0, 0, -5, 0, layout) == Edge.LEFT
+        # Both outward: the horizontal edge wins, as in the direction vote.
+        assert EdgeDetector.pushed_edge(0, 0, -5, -5, layout) == Edge.LEFT
+
     def test_detect_edge_calls_callback(self, edge_detector, screen_size):
         """Test that detect_edge calls the appropriate callback."""
         movement_history = [
@@ -793,6 +818,226 @@ class TestServerMouseListener:
 
         assert len(listener._movement_history) == 1
         assert listener._movement_history[0] == (100, 200)
+
+
+#: A missed crossing recorded on a macOS server (top edge, 1728x1117, 124 Hz):
+#: ``(x, y, dx, dy)`` per event. The cursor turns back up right after a dip, so
+#: the direction vote at the first contact is 3/7, and from there on the OS
+#: holds ``y`` at 0 while the device delta keeps pushing up.
+_CLAMPED_TOP_PUSH = [
+    (947, 114, 4, 15),
+    (951, 124, 4, 10),
+    (957, 148, 6, 24),
+    (961, 161, 4, 14),
+    (967, 174, 6, 12),
+    (969, 175, 1, 1),
+    (970, 172, 2, -2),
+    (972, 132, 2, -39),
+    (974, 73, 2, -60),
+    (974, 0, 0, -78),
+    (974, 0, 0, -88),
+    (974, 0, 0, -33),
+    (972, 0, -1, -24),
+]
+
+
+class TestServerEdgePush:
+    """Crossing from the server when the OS clamps the cursor at the bound."""
+
+    W, H = 1728, 1117
+
+    def _listener(self, event_bus, stream):
+        with _ScreenGeometry(self.W, self.H):
+            listener = ServerMouseListener(event_bus, stream, stream, filtering=False)
+        listener._resolve_cross_screen_target = MagicMock(  # type: ignore[method-assign]
+            return_value=("client1", {}, 0.5)
+        )
+        listener._apply_landing_to_event = MagicMock(  # type: ignore[method-assign]
+            return_value=(None, "bottom")
+        )
+        scheduled = []
+
+        def schedule(coro):
+            scheduled.append(coro.cr_frame.f_locals["edge"])
+            coro.close()
+            return True
+
+        listener._schedule_async = schedule  # type: ignore[method-assign]
+        return listener, scheduled
+
+    @pytest.mark.anyio
+    async def test_a_push_held_at_a_clamped_edge_crosses(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+
+        for x, y, dx, dy in _CLAMPED_TOP_PUSH:
+            listener._on_server_motion(x, y, dx, dy)
+
+        assert scheduled == [Edge.TOP]
+
+    @pytest.mark.anyio
+    async def test_without_a_delta_the_direction_vote_alone_decides(
+        self, event_bus, mock_stream_handler
+    ):
+        """Backends that read no delta keep exactly the old decision."""
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+
+        for x, y, _, _ in _CLAMPED_TOP_PUSH:
+            listener.on_move(x, y)
+
+        assert scheduled == []
+
+    @pytest.mark.anyio
+    async def test_sliding_along_the_edge_does_not_cross(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+
+        for x in range(400, 1000, 20):
+            listener._on_server_motion(x, 0, 20, 0)
+
+        assert scheduled == []
+
+    @pytest.mark.anyio
+    async def test_leaving_the_edge_starts_the_push_over(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+        margin = ClientMouseController.RETURN_PUSH_MARGIN
+
+        listener._on_server_motion(900, 0, 0, -(margin - 1))
+        listener._on_server_motion(900, 1, 0, 1)
+        listener._on_server_motion(900, 0, 0, -1)
+        listener._on_server_motion(900, 0, 0, -(margin - 2))
+
+        assert scheduled == []
+
+    @pytest.mark.anyio
+    async def test_an_inward_delta_starts_the_push_over(
+        self, event_bus, mock_stream_handler
+    ):
+        """Still held on the bound, but the user pulled back: not a request."""
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+        margin = ClientMouseController.RETURN_PUSH_MARGIN
+
+        listener._on_server_motion(900, 0, 0, -(margin - 1))
+        listener._on_server_motion(900, 0, 3, 1)
+        listener._on_server_motion(900, 0, 0, -(margin - 1))
+
+        assert scheduled == []
+
+    @pytest.mark.anyio
+    async def test_a_push_counts_only_while_held_on_an_outer_edge(
+        self, event_bus, mock_stream_handler
+    ):
+        """Sliding onto a monitor above leaves the edge: the push is over."""
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+        # The top edge is outer only left of x=960; a monitor sits above the rest.
+        listener._monitor_layout = MonitorLayout.from_bboxes(
+            [(0, 0, 1920, 1080), (960, -1080, 2880, 0)]
+        )
+        margin = ClientMouseController.RETURN_PUSH_MARGIN
+
+        listener._on_server_motion(500, 0, 0, -(margin - 1))
+        listener._on_server_motion(1200, -200, 700, -200)
+
+        assert scheduled == []
+
+    @pytest.mark.anyio
+    async def test_a_push_while_dragging_does_not_cross(
+        self, event_bus, mock_stream_handler
+    ):
+        """Same rule as the direction vote: a drag never crosses."""
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+        listener._is_dragging = True
+
+        for x, y, dx, dy in _CLAMPED_TOP_PUSH:
+            listener._on_server_motion(x, y, dx, dy)
+
+        assert scheduled == []
+
+    @pytest.mark.anyio
+    async def test_a_screen_change_starts_the_push_over(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+        margin = ClientMouseController.RETURN_PUSH_MARGIN
+
+        listener._on_server_motion(900, 0, 0, -(margin - 1))
+        await listener._on_active_screen_changed(
+            ActiveScreenChangedEvent(active_screen="client1", source="server")
+        )
+        await listener._on_active_screen_changed(
+            ActiveScreenChangedEvent(active_screen=None, source="server")
+        )
+        listener._on_server_motion(900, 0, 0, -1)
+
+        assert scheduled == []
+
+    @pytest.mark.anyio
+    async def test_the_recross_lock_holds_against_a_push(
+        self, event_bus, mock_stream_handler
+    ):
+        listener, scheduled = self._listener(event_bus, mock_stream_handler)
+        await listener._on_active_screen_changed(
+            ActiveScreenChangedEvent(
+                active_screen=None, source="server", position=(0.5, 6 / self.H)
+            )
+        )
+        assert listener._recross_locked_edge == Edge.TOP
+
+        for _ in range(5):
+            listener._on_server_motion(864, 0, 0, -30)
+
+        assert scheduled == []
+        assert listener._recross_locked_edge == Edge.TOP
+
+    @pytest.mark.anyio
+    async def test_a_crossing_with_a_short_history_reaches_the_guard(
+        self, event_bus, mock_stream_handler
+    ):
+        """A push can cross before the history is long enough for a vote."""
+        listener, _ = self._listener(event_bus, mock_stream_handler)
+        listener._send_activation_packets = AsyncMock()  # type: ignore[method-assign]
+        listener._movement_history.append((974, 0))
+        dispatched = []
+
+        async def dispatch(event_type, data=None, **_):
+            dispatched.append(event_type)
+
+        with patch.object(event_bus, "dispatch", side_effect=dispatch):
+            await listener._handle_cross_screen(
+                Edge.TOP,
+                MouseEvent(x=974, y=0, action=MouseEvent.POSITION_ACTION),
+                "client1",
+            )
+
+        assert dispatched == [BusEventType.SCREEN_CHANGE_GUARD]
+        listener._send_activation_packets.assert_awaited_once()
+
+    @pytest.mark.anyio
+    async def test_a_crossing_overtaken_by_a_switch_does_not_fire(
+        self, event_bus, mock_stream_handler
+    ):
+        """A hotkey switch may land between scheduling and running."""
+        listener, _ = self._listener(event_bus, mock_stream_handler)
+        listener._send_activation_packets = AsyncMock()  # type: ignore[method-assign]
+        listener._listening = True
+        dispatched = []
+
+        async def dispatch(event_type, data=None, **_):
+            dispatched.append(event_type)
+
+        with patch.object(event_bus, "dispatch", side_effect=dispatch):
+            await listener._handle_cross_screen(
+                Edge.TOP,
+                MouseEvent(x=974, y=0, action=MouseEvent.POSITION_ACTION),
+                "client1",
+            )
+
+        assert dispatched == []
+        listener._send_activation_packets.assert_not_awaited()
 
 
 # ============================================================================
@@ -2833,6 +3078,93 @@ class TestDarwinClientMouseController:
 # ============================================================================
 # macOS HID injector Tests
 # ============================================================================
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Quartz event tap")
+class TestDarwinServerMotion:
+    """The server reads position and device delta off the same tap event."""
+
+    def _listener(self, event_bus, stream):
+        from input.mouse import _darwin
+
+        with (
+            _ScreenGeometry(1728, 1117),
+            patch.object(_darwin, "_enable_cursor_hide_in_background"),
+        ):
+            listener = _darwin.ServerMouseListener(event_bus, stream, stream)
+        listener._on_server_motion = MagicMock(return_value=True)  # type: ignore[method-assign]
+        return listener
+
+    @staticmethod
+    def _move(x, y, dx, dy, pid=0):
+        from Quartz import (
+            CGEventCreateMouseEvent,
+            CGEventSetIntegerValueField,
+            kCGEventMouseMoved,
+            kCGEventSourceUnixProcessID,
+            kCGMouseEventDeltaX,
+            kCGMouseEventDeltaY,
+        )
+
+        event = CGEventCreateMouseEvent(None, kCGEventMouseMoved, (x, y), 0)
+        CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, dx)
+        CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, dy)
+        CGEventSetIntegerValueField(event, kCGEventSourceUnixProcessID, pid)
+        return event
+
+    @pytest.mark.anyio
+    async def test_a_move_carries_its_device_delta(
+        self, event_bus, mock_stream_handler
+    ):
+        from Quartz import kCGEventMouseMoved
+
+        listener = self._listener(event_bus, mock_stream_handler)
+        event = self._move(974, 0, 0, -78, pid=4242)
+
+        listener.on_move(974, 0)
+        passed = listener._darwin_mouse_suppress_filter(kCGEventMouseMoved, event)
+
+        assert passed is event
+        listener._on_server_motion.assert_called_once_with(974.0, 0.0, 0, -78)
+
+    @pytest.mark.anyio
+    async def test_our_own_placement_is_not_a_push(
+        self, event_bus, mock_stream_handler
+    ):
+        """The return landing is posted by this process: a position only."""
+        import os
+
+        from Quartz import kCGEventMouseMoved
+
+        listener = self._listener(event_bus, mock_stream_handler)
+        event = self._move(974, 0, 0, -30, pid=os.getpid())
+
+        listener.on_move(974, 0)
+        listener._darwin_mouse_suppress_filter(kCGEventMouseMoved, event)
+
+        listener._on_server_motion.assert_called_once_with(974.0, 0.0)
+
+    @pytest.mark.anyio
+    async def test_a_crossing_hides_the_cursor_on_the_tap_thread(
+        self, event_bus, mock_stream_handler
+    ):
+        from Quartz import kCGEventMouseMoved
+
+        listener = self._listener(event_bus, mock_stream_handler)
+
+        def crossing(*_):
+            listener._handling_cross_screen = True
+            return True
+
+        listener._on_server_motion.side_effect = crossing
+        listener._hide_and_pin = MagicMock()  # type: ignore[method-assign]
+
+        listener.on_move(974, 0)
+        listener._darwin_mouse_suppress_filter(
+            kCGEventMouseMoved, self._move(974, 0, 0, -78)
+        )
+
+        listener._hide_and_pin.assert_called_once()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="IOKit-backed HID injection")
