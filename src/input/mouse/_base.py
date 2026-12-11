@@ -1045,7 +1045,7 @@ class ServerMouseListener(object):
                     movement_history=self._movement_history,
                     x=x,
                     y=y,
-                    screen_size=self._monitor_layout,
+                    layout=self._monitor_layout,
                     is_dragging=self._is_dragging,
                 )
             if edge is None:

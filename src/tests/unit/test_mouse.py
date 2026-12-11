@@ -126,15 +126,9 @@ def mock_mouse_controller():
 
 
 @pytest.fixture
-def edge_detector():
-    """Provide EdgeDetector instance."""
-    return EdgeDetector()
-
-
-@pytest.fixture
-def screen_size():
-    """Standard screen size for testing."""
-    return (1920, 1080)
+def layout():
+    """A single 1920x1080 monitor at the origin."""
+    return MonitorLayout.from_bboxes([(0, 0, 1920, 1080)])
 
 
 # ============================================================================
@@ -145,7 +139,7 @@ def screen_size():
 class TestEdgeDetector:
     """Test EdgeDetector functionality."""
 
-    def test_is_at_edge_left_moving_left(self, screen_size):
+    def test_is_at_edge_left_moving_left(self, layout):
         """Test detection of left edge when moving left."""
         movement_history = [
             (10, 500),
@@ -155,10 +149,10 @@ class TestEdgeDetector:
             (2, 500),
             (0, 500),
         ]
-        edge = EdgeDetector.is_at_edge(movement_history, 0, 500, screen_size, False)
+        edge = EdgeDetector.is_at_edge(movement_history, 0, 500, layout, False)
         assert edge == Edge.LEFT
 
-    def test_is_at_edge_right_moving_right(self, screen_size):
+    def test_is_at_edge_right_moving_right(self, layout):
         """Test detection of right edge when moving right."""
         movement_history = [
             (1910, 500),
@@ -168,10 +162,10 @@ class TestEdgeDetector:
             (1918, 500),
             (1919, 500),
         ]
-        edge = EdgeDetector.is_at_edge(movement_history, 1919, 500, screen_size, False)
+        edge = EdgeDetector.is_at_edge(movement_history, 1919, 500, layout, False)
         assert edge == Edge.RIGHT
 
-    def test_is_at_edge_top_moving_top(self, screen_size):
+    def test_is_at_edge_top_moving_top(self, layout):
         """Test detection of top edge when moving up."""
         movement_history = [
             (500, 10),
@@ -181,10 +175,10 @@ class TestEdgeDetector:
             (500, 2),
             (500, 0),
         ]
-        edge = EdgeDetector.is_at_edge(movement_history, 500, 0, screen_size, False)
+        edge = EdgeDetector.is_at_edge(movement_history, 500, 0, layout, False)
         assert edge == Edge.TOP
 
-    def test_is_at_edge_bottom_moving_bottom(self, screen_size):
+    def test_is_at_edge_bottom_moving_bottom(self, layout):
         """Test detection of bottom edge when moving down."""
         movement_history = [
             (500, 1070),
@@ -194,10 +188,10 @@ class TestEdgeDetector:
             (500, 1078),
             (500, 1079),
         ]
-        edge = EdgeDetector.is_at_edge(movement_history, 500, 1079, screen_size, False)
+        edge = EdgeDetector.is_at_edge(movement_history, 500, 1079, layout, False)
         assert edge == Edge.BOTTOM
 
-    def test_is_at_edge_at_left_but_moving_right(self, screen_size):
+    def test_is_at_edge_at_left_but_moving_right(self, layout):
         """Test no detection when at left edge but moving right."""
         movement_history = [
             (0, 500),
@@ -207,10 +201,10 @@ class TestEdgeDetector:
             (8, 500),
             (10, 500),
         ]
-        edge = EdgeDetector.is_at_edge(movement_history, 0, 500, screen_size, False)
+        edge = EdgeDetector.is_at_edge(movement_history, 0, 500, layout, False)
         assert edge is None
 
-    def test_is_at_edge_moving_left_but_not_at_edge(self, screen_size):
+    def test_is_at_edge_moving_left_but_not_at_edge(self, layout):
         """Test no detection when moving left but not at edge."""
         movement_history = [
             (110, 500),
@@ -220,10 +214,10 @@ class TestEdgeDetector:
             (102, 500),
             (100, 500),
         ]
-        edge = EdgeDetector.is_at_edge(movement_history, 100, 500, screen_size, False)
+        edge = EdgeDetector.is_at_edge(movement_history, 100, 500, layout, False)
         assert edge is None
 
-    def test_is_at_edge_while_dragging(self, screen_size):
+    def test_is_at_edge_while_dragging(self, layout):
         """Test no detection when dragging."""
         movement_history = [
             (10, 500),
@@ -233,10 +227,10 @@ class TestEdgeDetector:
             (2, 500),
             (0, 500),
         ]
-        edge = EdgeDetector.is_at_edge(movement_history, 0, 500, screen_size, True)
+        edge = EdgeDetector.is_at_edge(movement_history, 0, 500, layout, True)
         assert edge is None
 
-    def test_is_at_edge_erratic_movement(self, screen_size):
+    def test_is_at_edge_erratic_movement(self, layout):
         """Test no detection with erratic movement."""
         movement_history = [
             (10, 500),
@@ -246,7 +240,7 @@ class TestEdgeDetector:
             (12, 500),
             (0, 500),
         ]
-        edge = EdgeDetector.is_at_edge(movement_history, 0, 500, screen_size, False)
+        edge = EdgeDetector.is_at_edge(movement_history, 0, 500, layout, False)
         assert edge is None
 
     def test_pushed_edge_needs_the_bound_and_an_outward_delta(self):
@@ -273,84 +267,6 @@ class TestEdgeDetector:
         assert EdgeDetector.pushed_edge(0, 0, -5, 0, layout) == Edge.LEFT
         # Both outward: the horizontal edge wins, as in the direction vote.
         assert EdgeDetector.pushed_edge(0, 0, -5, -5, layout) == Edge.LEFT
-
-    def test_detect_edge_calls_callback(self, edge_detector, screen_size):
-        """Test that detect_edge calls the appropriate callback."""
-        movement_history = [
-            (10, 500),
-            (8, 500),
-            (6, 500),
-            (4, 500),
-            (2, 500),
-            (0, 500),
-        ]
-        callback_mock = MagicMock()
-        callbacks = {Edge.LEFT: callback_mock}
-
-        edge_detector.detect_edge(
-            movement_history, 0, 500, screen_size, False, callbacks
-        )
-
-        callback_mock.assert_called_once()
-
-    def test_detect_edge_no_callback_if_no_edge(self, edge_detector, screen_size):
-        """Test that no callback is called when not at edge."""
-        movement_history = [
-            (110, 500),
-            (108, 500),
-            (106, 500),
-            (104, 500),
-            (102, 500),
-            (100, 500),
-        ]
-        callback_mock = MagicMock()
-        callbacks = {Edge.LEFT: callback_mock}
-
-        edge_detector.detect_edge(
-            movement_history, 100, 500, screen_size, False, callbacks
-        )
-
-        callback_mock.assert_not_called()
-
-    def test_clamp_to_screen_within_bounds(self, screen_size):
-        """Test coordinates within bounds remain unchanged."""
-        x, y = EdgeDetector.clamp_to_screen(100, 200, screen_size)
-        assert x == 100
-        assert y == 200
-
-    def test_clamp_to_screen_left_edge(self, screen_size):
-        """Test clamping coordinates beyond left edge."""
-        x, y = EdgeDetector.clamp_to_screen(-5, 500, screen_size)
-        assert x == 0
-        assert y == 500
-
-    def test_clamp_to_screen_right_edge(self, screen_size):
-        """Test clamping coordinates beyond right edge."""
-        x, y = EdgeDetector.clamp_to_screen(1925, 500, screen_size)
-        assert x == 1919  # screen_size[0] - 1
-        assert y == 500
-
-    def test_clamp_to_screen_top_edge(self, screen_size):
-        """Test clamping coordinates beyond top edge."""
-        x, y = EdgeDetector.clamp_to_screen(500, -10, screen_size)
-        assert x == 500
-        assert y == 0
-
-    def test_clamp_to_screen_bottom_edge(self, screen_size):
-        """Test clamping coordinates beyond bottom edge."""
-        x, y = EdgeDetector.clamp_to_screen(500, 1085, screen_size)
-        assert x == 500
-        assert y == 1079  # screen_size[1] - 1
-
-    def test_clamp_to_screen_multiple_edges(self, screen_size):
-        """Test clamping coordinates beyond multiple edges."""
-        x, y = EdgeDetector.clamp_to_screen(-10, -20, screen_size)
-        assert x == 0
-        assert y == 0
-
-        x, y = EdgeDetector.clamp_to_screen(2000, 1100, screen_size)
-        assert x == 1919
-        assert y == 1079
 
 
 # ============================================================================
