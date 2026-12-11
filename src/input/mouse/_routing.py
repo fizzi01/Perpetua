@@ -29,8 +29,24 @@ from model.geometry import Bounds, Edge
 
 #: Distance from the server edge where a returning cursor lands, in px.
 RETURN_EDGE_MARGIN = 6
-#: Outward push needed to leave through the edge the cursor entered by, in px.
-RETURN_PUSH_MARGIN = 12
+#: Outward push against a bound that counts as a deliberate request to leave, in px.
+EDGE_PUSH_MARGIN = 12
+
+
+def accumulate_push(push: float, edge: Edge, dx: float, dy: float) -> float:
+    """Outward push against ``edge`` after the move ``(dx, dy)``.
+
+    Only the perpendicular component counts. Pointing back inside starts the
+    gesture over; motion along the edge leaves it unchanged. Capped at
+    ``EDGE_PUSH_MARGIN``: a larger push fires nothing more.
+    """
+    ox, oy = edge.outward
+    outward = dx * ox + dy * oy
+    if outward < 0:
+        return 0
+    if outward > 0:
+        return min(push + outward, EDGE_PUSH_MARGIN)
+    return push
 
 
 class MonitorRect(Bounds, Protocol):
@@ -201,7 +217,7 @@ class AbsolutePointerTracker:
 
     Same decisions the client makes in ``_check_edge``, on a position the
     server owns: return through an edge binding (through the entry edge only
-    after ``RETURN_PUSH_MARGIN`` of outward push), warp through an intra-client
+    after ``EDGE_PUSH_MARGIN`` of outward push), warp through an intra-client
     binding, otherwise clamp to the monitor the cursor is on. Clamping per
     monitor, not to the bounding box, keeps the model where the compositor
     keeps the real cursor on layouts with uneven monitors.
@@ -300,7 +316,7 @@ class AbsolutePointerTracker:
             return self.position
 
         gate_open = edge != self._locked_edge or (
-            self._outward_push >= RETURN_PUSH_MARGIN
+            self._outward_push >= EDGE_PUSH_MARGIN
         )
         if gate_open:
             target = lookup_return_to_server(
@@ -341,12 +357,9 @@ class AbsolutePointerTracker:
             if not (outward == 0 and self._on_edge(self._locked_edge)):
                 self._outward_push = 0.0
             return
-        if outward < 0:
-            self._outward_push = 0.0
-        elif outward > 0:
-            self._outward_push = min(
-                self._outward_push + outward, float(RETURN_PUSH_MARGIN)
-            )
+        self._outward_push = accumulate_push(
+            self._outward_push, self._locked_edge, dx, dy
+        )
 
     def _on_edge(self, edge: Edge) -> bool:
         m = self._monitor

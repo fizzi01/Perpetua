@@ -49,9 +49,11 @@ from model.geometry import Edge
 
 from .backend import MouseListener, MouseController, Button, BACKEND
 from ._routing import (
+    EDGE_PUSH_MARGIN,
     AbsolutePointerTracker,
     Position,
     Return,
+    accumulate_push,
     lookup_return_to_server,
     resolve_intra_warp,
 )
@@ -1295,7 +1297,7 @@ class ClientMouseController(object):
     #
     # See ``_accumulate_outward_push`` for why the *requested* delta is the
     # signal and the applied one cannot be.
-    RETURN_PUSH_MARGIN = 12
+    RETURN_PUSH_MARGIN = EDGE_PUSH_MARGIN
     #: Whether ``_cursor_position()`` reads the real cursor. False (Wayland)
     #: means the server tracks it, sends ABSOLUTE positions and decides the
     #: return, so ``_check_edge`` never runs on a position we can't see.
@@ -1709,21 +1711,7 @@ class ClientMouseController(object):
         edge = self._return_locked_edge
         if edge is None:
             return
-        # Only the perpendicular component of a move can express "further out
-        # through this edge"; motion along the edge is irrelevant.
-        ox, oy = edge.outward
-        outward = dx * ox + dy * oy
-        if outward < 0:
-            self._outward_push = 0  # pushing back inside: changed their mind
-        elif outward > 0:
-            # Capped at the margin: this is a gesture detector.
-            # Nothing is served by remembering a push bigger than the
-            # one that already fires the return.
-            self._outward_push = min(
-                self._outward_push + outward, self.RETURN_PUSH_MARGIN
-            )
-        # outward == 0 is motion purely along the edge: it neither asks to leave
-        # nor takes it back, so the gesture continues unchanged.
+        self._outward_push = accumulate_push(self._outward_push, edge, dx, dy)
 
     async def _on_client_topology_updated(
         self, data: Optional[ClientTopologyUpdatedEvent]
