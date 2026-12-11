@@ -430,7 +430,7 @@ async def test_return_to_server_from_placed_secondary_client_monitor():
         # The crossing entered monitor 1 through its LEFT edge, so return is
         # locked against that edge until the user pushes back out through it
         # (inward is +X, so an outward push is -X).
-        assert ctrl._return_locked_edge == Edge.LEFT
+        assert ctrl._edge_gate.entry == Edge.LEFT
         ctrl._accumulate_outward_push(-ctrl.RETURN_PUSH_MARGIN, 0)
 
         # Push toward monitor 1's LEFT edge (bound back to the server RIGHT).

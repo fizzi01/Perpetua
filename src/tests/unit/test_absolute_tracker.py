@@ -22,7 +22,14 @@ Bindings come from the real ``compute_edge_bindings`` /
 
 import pytest
 
-from input.mouse._routing import AbsolutePointerTracker, Position, Return, exit_edge
+from input.mouse._routing import (
+    EDGE_PUSH_MARGIN,
+    AbsolutePointerTracker,
+    EdgeGate,
+    Position,
+    Return,
+    exit_edge,
+)
 from model.geometry import Edge
 from model.monitor import MonitorInfo
 from model.placement import Placement
@@ -198,3 +205,67 @@ class TestEdges:
         t._x, t._y = x, y
         assert t._on_edge(edge)
         assert not any(t._on_edge(e) for e in Edge if e is not edge)
+
+
+class TestEdgeGate:
+    """The rule for leaving through an edge, on its own."""
+
+    def test_the_entry_edge_is_shut_and_the_others_open(self):
+        gate = EdgeGate()
+        gate.enter(Edge.LEFT)
+        assert not gate.allows(Edge.LEFT)
+        assert gate.allows(Edge.RIGHT)
+        assert gate.allows(Edge.TOP)
+
+    def test_a_full_outward_push_opens_the_entry_edge(self):
+        gate = EdgeGate()
+        gate.enter(Edge.LEFT)
+        gate.track(Edge.LEFT, -(EDGE_PUSH_MARGIN - 1), 0)
+        assert not gate.allows(Edge.LEFT)
+        gate.track(Edge.LEFT, -1, 5)
+        assert gate.pushed == Edge.LEFT
+        assert gate.allows(Edge.LEFT)
+
+    def test_pulling_back_starts_the_push_over(self):
+        gate = EdgeGate()
+        gate.enter(Edge.TOP)
+        gate.track(Edge.TOP, 0, -(EDGE_PUSH_MARGIN - 1))
+        gate.track(Edge.TOP, 0, 1)
+        gate.track(Edge.TOP, 0, -(EDGE_PUSH_MARGIN - 1))
+        assert gate.pushed is None
+
+    def test_holding_another_edge_starts_the_push_over(self):
+        gate = EdgeGate()
+        gate.enter(None)
+        gate.track(Edge.TOP, 0, -(EDGE_PUSH_MARGIN - 1))
+        gate.track(Edge.LEFT, -1, 0)
+        gate.track(Edge.TOP, 0, -1)
+        assert gate.pushed is None
+
+    def test_reset_ends_the_gesture_but_keeps_the_entry(self):
+        gate = EdgeGate()
+        gate.enter(Edge.RIGHT)
+        gate.track(Edge.RIGHT, EDGE_PUSH_MARGIN, 0)
+        gate.reset()
+        assert gate.push == 0
+        assert gate.entry == Edge.RIGHT
+        assert not gate.allows(Edge.RIGHT)
+
+    def test_release_opens_the_entry_and_keeps_the_push(self):
+        gate = EdgeGate()
+        gate.enter(Edge.TOP)
+        gate.track(Edge.TOP, 0, -5)
+        gate.release()
+        assert gate.entry is None
+        assert gate.allows(Edge.TOP)
+        assert gate.pushing == Edge.TOP
+        assert gate.push == 5
+
+    def test_the_margin_is_a_parameter(self):
+        gate = EdgeGate(margin=30)
+        gate.enter(Edge.BOTTOM)
+        gate.track(Edge.BOTTOM, 0, 29)
+        assert gate.pushed is None
+        gate.track(Edge.BOTTOM, 0, 5)
+        assert gate.push == 30
+        assert gate.pushed == Edge.BOTTOM

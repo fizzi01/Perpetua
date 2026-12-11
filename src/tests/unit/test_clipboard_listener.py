@@ -39,6 +39,41 @@ IS_LINUX = platform.startswith("linux")
 # ============================================================================
 
 
+@pytest.fixture(autouse=True)
+def system_clipboard(monkeypatch):
+    """The OS clipboard as one value, in memory, for every test of this file.
+
+    The tests exercise the listener (polling, change detection, content types,
+    callbacks), never the real clipboard: writing it would clobber the user's
+    and, with a Perpetua daemon running, be shared with its peers. It holds no
+    files unless a test patches ``paste_paths``.
+
+    While ``paste_gate`` is clear, ``paste`` has read the value but not returned it;
+    while ``copy_gate`` is clear, ``copy`` has written it but not returned.
+    """
+    system = {
+        "text": "before",
+        "paste_gate": threading.Event(),
+        "copy_gate": threading.Event(),
+    }
+    system["paste_gate"].set()
+    system["copy_gate"].set()
+
+    def paste():
+        text = system["text"]
+        system["paste_gate"].wait()
+        return text
+
+    def copy(text):
+        system["text"] = text
+        system["copy_gate"].wait()
+
+    monkeypatch.setattr(clipboard_base, "copy", copy)
+    monkeypatch.setattr(clipboard_base, "paste", paste)
+    monkeypatch.setattr(clipboard_base, "paste_paths", lambda: [])
+    return system
+
+
 @pytest.fixture
 async def clipboard_listener():
     """Create a clipboard listener for testing."""
@@ -1473,38 +1508,6 @@ class TestFileListDetection:
 # ============================================================================
 # The server forwards what a client sends to the other clients, so a write
 # reported back as a local change would bounce between them.
-
-
-@pytest.fixture
-def system_clipboard(monkeypatch):
-    """The OS clipboard as one value.
-
-    While ``paste_gate`` is clear, ``paste`` has read the value but not returned it;
-    while ``copy_gate`` is clear, ``copy`` has written it but not returned.
-    """
-    system = {
-        "text": "before",
-        "paste_gate": threading.Event(),
-        "copy_gate": threading.Event(),
-    }
-    system["paste_gate"].set()
-    system["copy_gate"].set()
-
-    def paste():
-        text = system["text"]
-        system["paste_gate"].wait()
-        return text
-
-    def copy(text):
-        system["text"] = text
-        system["copy_gate"].wait()
-
-    monkeypatch.setattr(clipboard_base, "copy", copy)
-    monkeypatch.setattr(clipboard_base, "paste", paste)
-    monkeypatch.setattr(
-        clipboard_base.Clipboard, "_try_get_clip_files", staticmethod(lambda: [])
-    )
-    return system
 
 
 @pytest.mark.anyio

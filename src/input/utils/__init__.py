@@ -21,7 +21,6 @@ import enum
 from collections import deque
 
 from model.geometry import Edge
-from typing import Callable
 
 
 class ButtonMapping(enum.Enum):
@@ -33,208 +32,110 @@ class ButtonMapping(enum.Enum):
     right = 3
 
 
-def _as_bbox(screen_size: tuple) -> tuple[int, int, int, int]:
-    """Normalize ``(w, h)`` or ``(min_x, min_y, max_x, max_y)`` to a bbox."""
-    if len(screen_size) == 4:
-        return (
-            int(screen_size[0]),
-            int(screen_size[1]),
-            int(screen_size[2]),
-            int(screen_size[3]),
-        )
-    return 0, 0, int(screen_size[0]), int(screen_size[1])
+#: The edges a point sits on: ``(LEFT | RIGHT | None, TOP | BOTTOM | None)``.
+EdgePair = tuple[Optional[Edge], Optional[Edge]]
 
 
-def _check_direction(
-    movement_history,
-    axis: int,
-    sign: int,
-    direction_ratio: float,
-) -> bool:
-    """``True`` if recent movement consistently points along ``axis`` in ``sign``."""
+def _edges_at(monitor, x: float, y: float, counts) -> EdgePair:
+    """Edges of ``monitor`` the point sits on, filtered by ``counts(edge, at)``.
+
+    "On" means on the inner edge pixel, still inside: ``x <= min_x`` or
+    ``x >= max_x - 1``, since a monitor covers ``[min, max)``.
+    """
+    x_edge = None
+    if x <= monitor.min_x and counts(Edge.LEFT, y):
+        x_edge = Edge.LEFT
+    elif x >= monitor.max_x - 1 and counts(Edge.RIGHT, y):
+        x_edge = Edge.RIGHT
+    y_edge = None
+    if y <= monitor.min_y and counts(Edge.TOP, x):
+        y_edge = Edge.TOP
+    elif y >= monitor.max_y - 1 and counts(Edge.BOTTOM, x):
+        y_edge = Edge.BOTTOM
+    return x_edge, y_edge
+
+
+def _heads_into(movement_history, edge: Edge, direction_ratio: float) -> bool:
+    """Whether enough recent steps point out through ``edge``."""
     pairs = len(movement_history) - 1
     if pairs < 1:
         return False
-    min_agreements = int(pairs * direction_ratio)
-    agreements = 0
-    for i in range(pairs):
-        if (movement_history[i + 1][axis] - movement_history[i][axis]) * sign > 0:
-            agreements += 1
-    return agreements >= min_agreements
+    axis = 0 if edge in (Edge.LEFT, Edge.RIGHT) else 1
+    sign = edge.outward[axis]
+    agreements = sum(
+        1
+        for i in range(pairs)
+        if (movement_history[i + 1][axis] - movement_history[i][axis]) * sign > 0
+    )
+    return agreements >= int(pairs * direction_ratio)
 
 
 class EdgeDetector:
-    """Detects when the cursor reaches the edge of the screen.
+    """Decides which edge, if any, the cursor is leaving through.
 
-    ``screen_size`` may be a :class:`utils.screen.MonitorLayout` (per-
-    monitor outer-edge detection with neighbour awareness), a bbox
-    ``(min_x, min_y, max_x, max_y)``, or the legacy ``(w, h)``.
+    Two steps. A *source* lists the edges the cursor sits on: ``outer_edges``
+    (a layout's outer edges, where a neighbouring monitor closes an edge) or
+    ``monitor_edges`` (every edge of one monitor). A *decision* picks the
+    one being left: ``voted_edge`` from the position history, ``pushed_edge``
+    from the device delta. The horizontal edge wins in a corner.
     """
 
     @staticmethod
-    def clamp_to_screen(
-        x: float | int, y: float | int, screen_size: tuple
-    ) -> tuple[float, float]:
-        """Clamp ``(x, y)`` inside ``screen_size`` (``(w, h)`` or bbox)."""
-        min_x, min_y, max_x, max_y = _as_bbox(screen_size)
-        clamped_x = max(min_x, min(x, max_x - 1))
-        clamped_y = max(min_y, min(y, max_y - 1))
-        return clamped_x, clamped_y
+    def outer_edges(layout, x: float, y: float) -> EdgePair:
+        """Edges of the layout's monitor nearest ``(x, y)`` with no neighbour."""
+        monitor = layout.nearest_monitor(x, y)
+        if monitor is None:
+            return None, None
+        return _edges_at(
+            monitor, x, y, lambda edge, at: not layout.has_neighbor(monitor, edge, at)
+        )
+
+    @staticmethod
+    def monitor_edges(monitor, x: float, y: float) -> EdgePair:
+        """Every edge of ``monitor`` the point sits on, neighbours ignored."""
+        if monitor is None:
+            return None, None
+        return _edges_at(monitor, x, y, lambda edge, at: True)
+
+    @staticmethod
+    def voted_edge(
+        movement_history, edges: EdgePair, direction_ratio: float = 0.85
+    ) -> Optional[Edge]:
+        """The edge most recent steps of the history head out through."""
+        for edge in edges:
+            if edge is not None and _heads_into(
+                movement_history, edge, direction_ratio
+            ):
+                return edge
+        return None
+
+    @staticmethod
+    def pushed_edge(edges: EdgePair, dx: float, dy: float) -> Optional[Edge]:
+        """The edge the device delta pushes out through.
+
+        Where the OS clamps the cursor at a bound the position stops moving
+        and the history can't vote any more; the delta still shows the push.
+        """
+        for edge in edges:
+            if edge is not None and dx * edge.outward[0] + dy * edge.outward[1] > 0:
+                return edge
+        return None
 
     @staticmethod
     def is_at_edge(
         movement_history: deque | list,
-        x: float | int,
-        y: float | int,
-        screen_size,
+        x: float,
+        y: float,
+        layout,
         is_dragging: bool,
         direction_ratio: float = 0.85,
     ) -> Optional[Edge]:
-        """Return the edge the cursor is heading into, if any.
-
-        With a :class:`MonitorLayout` an edge "counts" only if no
-        neighbouring monitor abuts it at the cursor's secondary
-        coordinate — fixes asymmetric layouts where the primary
-        monitor's edges are interior to the union bbox.
-        """
+        """The outer edge of ``layout`` the history votes for; never on a drag."""
         if is_dragging:
             return None
-
-        size = len(movement_history)
-        if size < 2:
-            return None
-
-        if hasattr(screen_size, "monitors") and hasattr(screen_size, "find_monitor_at"):
-            return EdgeDetector._is_at_edge_layout(
-                movement_history,
-                x,
-                y,
-                screen_size,
-                direction_ratio,
-            )
-
-        min_x, min_y, max_x, max_y = _as_bbox(screen_size)
-
-        x_edge = None
-        x_axis_sign = 0
-        if x <= min_x:
-            x_edge = Edge.LEFT
-            x_axis_sign = -1
-        elif x >= max_x - 1:
-            x_edge = Edge.RIGHT
-            x_axis_sign = 1
-
-        y_edge = None
-        y_axis_sign = 0
-        if y <= min_y:
-            y_edge = Edge.TOP
-            y_axis_sign = -1
-        elif y >= max_y - 1:
-            y_edge = Edge.BOTTOM
-            y_axis_sign = 1
-
-        if x_edge is None and y_edge is None:
-            return None
-
-        # Direction check with jitter tolerance
-        pairs = size - 1
-        min_agreements = int(pairs * direction_ratio)
-        hist = movement_history
-
-        # Check x-axis edge first (LEFT/RIGHT)
-        if x_edge is not None:
-            agreements = 0
-            for i in range(pairs):
-                if (hist[i + 1][0] - hist[i][0]) * x_axis_sign > 0:
-                    agreements += 1
-            if agreements >= min_agreements:
-                return x_edge
-
-        # Check y-axis edge (TOP/BOTTOM)
-        if y_edge is not None:
-            agreements = 0
-            for i in range(pairs):
-                if (hist[i + 1][1] - hist[i][1]) * y_axis_sign > 0:
-                    agreements += 1
-            if agreements >= min_agreements:
-                return y_edge
-
-        return None
-
-    @staticmethod
-    def _is_at_edge_layout(
-        movement_history,
-        x: float | int,
-        y: float | int,
-        layout,
-        direction_ratio: float,
-    ) -> Optional[Edge]:
-        """Per-monitor variant of :meth:`is_at_edge` for MonitorLayout."""
-        # Cursor may sit in a dead zone (L-shaped layout) or just shy of
-        # a monitor edge — snap to the closest monitor.
-        monitor = layout.find_monitor_at(x, y)
-        if monitor is None:
-            best = None
-            best_dist = None
-            for m in layout.monitors:
-                cx = max(m.min_x, min(x, m.max_x - 1))
-                cy = max(m.min_y, min(y, m.max_y - 1))
-                dist = (cx - x) ** 2 + (cy - y) ** 2
-                if best_dist is None or dist < best_dist:
-                    best = m
-                    best_dist = dist
-            monitor = best
-        if monitor is None:
-            return None
-
-        # Candidate edge = past the monitor's bound AND no neighbour
-        # in that direction at the orthogonal coordinate.
-        x_edge = None
-        x_axis_sign = 0
-        if x <= monitor.min_x and not layout.has_neighbor(monitor, Edge.LEFT, y):
-            x_edge = Edge.LEFT
-            x_axis_sign = -1
-        elif x >= monitor.max_x - 1 and not layout.has_neighbor(monitor, Edge.RIGHT, y):
-            x_edge = Edge.RIGHT
-            x_axis_sign = 1
-
-        y_edge = None
-        y_axis_sign = 0
-        if y <= monitor.min_y and not layout.has_neighbor(monitor, Edge.TOP, x):
-            y_edge = Edge.TOP
-            y_axis_sign = -1
-        elif y >= monitor.max_y - 1 and not layout.has_neighbor(
-            monitor, Edge.BOTTOM, x
-        ):
-            y_edge = Edge.BOTTOM
-            y_axis_sign = 1
-
-        if x_edge is None and y_edge is None:
-            return None
-
-        if x_edge is not None and _check_direction(
-            movement_history, 0, x_axis_sign, direction_ratio
-        ):
-            return x_edge
-        if y_edge is not None and _check_direction(
-            movement_history, 1, y_axis_sign, direction_ratio
-        ):
-            return y_edge
-        return None
-
-    def detect_edge(
-        self,
-        movement_history: deque | list,
-        x: float | int,
-        y: float | int,
-        screen_size: tuple,
-        is_dragging: bool,
-        callbacks: dict[Edge, Callable],
-    ):
-        """Invoke the matching callback when the cursor hits a screen edge."""
-        edge = self.is_at_edge(movement_history, x, y, screen_size, is_dragging)
-        if edge and edge in callbacks:
-            callbacks[edge]()
+        return EdgeDetector.voted_edge(
+            movement_history, EdgeDetector.outer_edges(layout, x, y), direction_ratio
+        )
 
 
 def _wrap(f, args):
