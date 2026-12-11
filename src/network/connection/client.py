@@ -26,6 +26,7 @@ import ssl
 from typing import Optional, Callable, Any, Tuple
 
 from input._platform import cursor_feedback_available
+from network.protocol import capabilities
 from model.client import ClientsManager, ClientObj
 
 from network.data import SERVER_PEER_ID
@@ -658,7 +659,10 @@ class ConnectionHandler(BaseConnectionHandler):
                 screen_resolution=self._client_obj.screen_resolution,
                 ssl=self.use_ssl,
                 monitors=monitors_payload,
-                capabilities={"cursor_feedback": cursor_feedback_available()},
+                capabilities={
+                    capabilities.CURSOR_FEEDBACK: cursor_feedback_available(),
+                    capabilities.KEYBOARD: capabilities.KEYBOARD_VERSION,
+                },
             )
 
             self._logger.debug(

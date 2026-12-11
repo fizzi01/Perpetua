@@ -1471,7 +1471,9 @@ class Client:
             event_bus=self.event_bus,
             handler_id="ClientKeyboardStreamHandler",
             sender=False,  # Client receives keyboard data
-            active_only=True,  # Only when client is active
+            # Keeps reading while inactive: focus is framed in-band by the
+            # server, and an unread socket would replay stale keys later.
+            active_only=False,
         )
 
         # Clipboard stream (bidirectional)
@@ -1494,6 +1496,10 @@ class Client:
         self.event_bus.subscribe(
             event_type=BusEventType.CLIENT_INPUT_CONSENT,
             callback=self._on_input_consent,
+        )
+        self.event_bus.subscribe(
+            event_type=BusEventType.PEER_OUTDATED,
+            callback=self._on_server_outdated,
         )
         # Initialize stream components based on enabled streams
         await self._enable_command_stream()
@@ -1584,7 +1590,6 @@ class Client:
             await self._ensure_stream_active(StreamType.KEYBOARD, keyboard_stream)
 
         is_enabled = self.is_stream_enabled(StreamType.KEYBOARD)
-        command_stream = self._stream_handlers[StreamType.COMMAND]
 
         # Keyboard Controller - handles incoming keyboard events from server
         keyboard_controller = self._components.get("keyboard_controller")
@@ -1592,7 +1597,6 @@ class Client:
             keyboard_controller = ClientKeyboardController(
                 event_bus=self.event_bus,
                 stream_handler=keyboard_stream,
-                command_stream=command_stream,
             )
             if is_enabled and self._connected:
                 await keyboard_controller.start()
@@ -1755,6 +1759,19 @@ class Client:
             ClientInputConsentEvent.DENIED, reason=reason, flush=True
         )
         await self.stop()
+
+    async def _on_server_outdated(self, feature: Optional[str] = None):
+        """The server speaks an older protocol: that feature stays off."""
+        await self._send_notification(
+            WarningEvent(
+                warning=(
+                    f"The server runs an older Perpetua: {feature or 'a feature'} "
+                    "is off until it is updated."
+                ),
+                context="server_outdated",
+                host=self._target[0] if self._target else "",
+            )
+        )
 
     async def _on_input_consent(self, state: Optional[str] = None):
         """The RemoteDesktop dialog opened on this machine, or was accepted."""

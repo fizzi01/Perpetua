@@ -18,7 +18,7 @@
 from abc import ABC
 from enum import IntEnum
 from time import time
-from typing import Optional, Self, TYPE_CHECKING
+from typing import ClassVar, Optional, Self, TYPE_CHECKING
 
 from network.protocol.message import ProtocolMessage, MessageType
 
@@ -76,6 +76,10 @@ class BusEventType(IntEnum):
     # Server side: a client reported its consent state over the command
     # stream. ``data`` is a ``ClientInputConsentEvent``.
     CLIENT_INPUT_CONSENT_CHANGED = 16
+
+    # Either side: the peer speaks an older protocol for a feature, so that
+    # feature is off until it updates. ``data`` names the feature.
+    PEER_OUTDATED = 17
 
 
 class BusEvent(ABC):
@@ -383,20 +387,103 @@ class MouseEvent(Event):
 
 
 class KeyboardEvent(Event):
-    """Keyboard event data structure. Slot-based; allocated on every key event."""
+    """A keyboard stream message; ``op`` names its kind.
 
-    __slots__ = ("key", "action", "timestamp")
+    The server opens a session with ``enter`` and closes it with ``leave``,
+    in band, so no key can overtake a focus change. Keys are physical (HID
+    usages, see ``input.keyboard.keys``), never characters.
+    """
 
-    PRESS_ACTION = "press"
-    RELEASE_ACTION = "release"
+    __slots__ = ()
 
-    def __init__(self, key: str, action: str):
-        self.key = key
-        self.action = action
-        self.timestamp = time()
+    OP: ClassVar[str] = ""
 
     def to_dict(self) -> dict:
-        return {"key": self.key, "event": self.action}
+        return {"op": self.OP}
+
+    @staticmethod
+    def from_payload(payload: dict) -> Optional["KeyboardEvent"]:
+        """The message in ``payload``, or None if unknown or malformed."""
+        cls = _KEYBOARD_OPS.get(payload.get("op"))
+        if cls is None:
+            return None
+        try:
+            return cls._from_payload(payload)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _from_payload(cls, payload: dict) -> "KeyboardEvent":
+        return cls()
+
+
+class KeyEnterEvent(KeyboardEvent):
+    """Session opened, with the server's lock state.
+
+    ``known`` holds the locks the server can read: the client aligns only
+    those, so a server without NumLock never turns the client's off.
+    """
+
+    __slots__ = ("locks", "known")
+    OP = "enter"
+
+    def __init__(self, locks: int = 0, known: int = 0):
+        self.locks = locks
+        self.known = known
+
+    def to_dict(self) -> dict:
+        return {"op": self.OP, "locks": self.locks, "known": self.known}
+
+    @classmethod
+    def _from_payload(cls, payload: dict) -> "KeyEnterEvent":
+        return cls(int(payload.get("locks", 0)), int(payload.get("known", 0)))
+
+
+class KeyEvent(KeyboardEvent):
+    """One transition of one physical key."""
+
+    __slots__ = ("code", "action")
+    OP = "key"
+
+    def __init__(self, code: int, action: int):
+        self.code = code
+        self.action = action
+
+    def to_dict(self) -> dict:
+        return {"op": self.OP, "code": self.code, "action": self.action}
+
+    @classmethod
+    def _from_payload(cls, payload: dict) -> "KeyEvent":
+        return cls(int(payload["code"]), int(payload["action"]))
+
+
+class KeySyncEvent(KeyboardEvent):
+    """The keys the server still holds on this client; others must go up."""
+
+    __slots__ = ("held",)
+    OP = "sync"
+
+    def __init__(self, held: tuple[int, ...] = ()):
+        self.held = held
+
+    def to_dict(self) -> dict:
+        return {"op": self.OP, "held": list(self.held)}
+
+    @classmethod
+    def _from_payload(cls, payload: dict) -> "KeySyncEvent":
+        return cls(tuple(int(c) for c in payload["held"]))
+
+
+class KeyLeaveEvent(KeyboardEvent):
+    """Session closed: release everything, ignore keys until the next enter."""
+
+    __slots__ = ()
+    OP = "leave"
+
+
+_KEYBOARD_OPS: dict[str, type[KeyboardEvent]] = {
+    cls.OP: cls for cls in (KeyEnterEvent, KeyEvent, KeySyncEvent, KeyLeaveEvent)
+}
 
 
 class CommandEvent(Event):
@@ -404,7 +491,6 @@ class CommandEvent(Event):
 
     CROSS_SCREEN = "cross_screen"
     FORCE_SCREEN_CHANGE = "force_screen_change"
-    KEYBOARD_STATE_SYNC = "keyboard_state_sync"
     CLIENT_TOPOLOGY = "client_topology"
     CLIENT_MONITORS_UPDATE = "client_monitors_update"
     CLIENT_INPUT_CONSENT = "client_input_consent"
@@ -644,40 +730,6 @@ class ForceScreenChangeCommandEvent(CommandEvent):
         }
 
 
-class KeyboardStateSyncCommandEvent(CommandEvent):
-    """Keyboard state sync command event."""
-
-    def __init__(
-        self,
-        source: str = "",
-        target: str = "",
-        pressed_keys: Optional[list[str]] = None,
-    ):
-        super().__init__(
-            command=CommandEvent.KEYBOARD_STATE_SYNC,
-            source=source,
-            target=target,
-            params={"pressed_keys": pressed_keys if pressed_keys else []},
-        )
-
-    def get_pressed_keys(self) -> list[str]:
-        return self.params.get("pressed_keys", [])
-
-    @classmethod
-    def from_command_event(cls, event: CommandEvent) -> Self:
-        return cls(
-            source=event.source,
-            target=event.target,
-            pressed_keys=event.params.get("pressed_keys", []),
-        )
-
-    def to_dict(self) -> dict:
-        return {
-            "command": self.command,
-            "params": {"pressed_keys": self.params.get("pressed_keys", [])},
-        }
-
-
 class ScreenEvent(Event):
     """Screen event data structure."""
 
@@ -726,10 +778,7 @@ class EventMapper:
                 params=message_payload.get("params", {}),
             )
         elif event_type == MessageType.KEYBOARD:
-            return KeyboardEvent(
-                key=message_payload.get("key", ""),
-                action=message_payload.get("event", ""),
-            )
+            return KeyboardEvent.from_payload(message_payload)
         elif event_type == MessageType.CLIPBOARD:
             return ClipboardEvent(
                 content=message_payload.get("content", None),

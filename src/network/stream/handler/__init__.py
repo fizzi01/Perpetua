@@ -17,7 +17,7 @@
 
 import asyncio
 from time import monotonic
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 from event import (
     BusEventType,
@@ -34,6 +34,18 @@ from network.data import SERVER_PEER_ID, MissingTransportError
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from utils.logging import get_logger
 from utils.metrics import MetricsCollector
+
+
+class StreamFraming(Protocol):
+    """Messages that open and close a stream session with one target.
+
+    ``opening`` goes first to a new target, ``closing`` last to the one being
+    left, both in band with the data; None means nothing to send.
+    """
+
+    def opening(self) -> Any | None: ...
+
+    def closing(self) -> Any | None: ...
 
 
 class StreamHandler:

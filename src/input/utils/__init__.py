@@ -17,7 +17,6 @@
 
 import inspect
 from typing import Optional
-from pynput.keyboard import Key, KeyCode
 import enum
 from collections import deque
 
@@ -236,53 +235,6 @@ class EdgeDetector:
         edge = self.is_at_edge(movement_history, x, y, screen_size, is_dragging)
         if edge and edge in callbacks:
             callbacks[edge]()
-
-
-class KeyUtilities:
-    """Cross-platform keyboard key conversions."""
-
-    @staticmethod
-    def map_key(key: str) -> Key | KeyCode | None:
-        """Map a string key name to a pynput ``Key`` or ``KeyCode``."""
-        try:
-            return Key[key]
-        except KeyError:
-            pass
-
-        if key.startswith("vk_"):
-            try:
-                vk_code = int(key[3:])
-                return KeyCode.from_vk(vk_code)
-            except ValueError:
-                pass
-
-        try:
-            return KeyCode.from_char(key)
-        except Exception:
-            pass
-
-        return None
-
-    @staticmethod
-    def map_vk(vk_code: int) -> KeyCode:
-        return KeyCode.from_vk(vk_code)
-
-    @staticmethod
-    def map_to_key(kc: KeyCode) -> Key | None:
-        try:
-            return Key(kc)
-        except (KeyError, AttributeError, ValueError):
-            return None
-
-    @staticmethod
-    def is_special(
-        key: Key | KeyCode | None, filter_out: Optional[list[Key]] = None
-    ) -> bool:
-        """``True`` if ``key`` is a pynput special ``Key`` and not in ``filter_out``."""
-        if filter_out and key in filter_out:
-            return False
-
-        return isinstance(key, Key)
 
 
 def _wrap(f, args):

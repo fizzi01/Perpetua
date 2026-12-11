@@ -67,7 +67,11 @@ class UnidirectionalStreamHandler(_ClientStreamHandler):
     async def _on_client_inactive(self, data: Optional[ClientActiveEvent]):
         """
         Async event handler for when a client becomes inactive.
+        Without active_only the stream keeps reading, so nothing queues up
+        in the socket to be replayed at the next activation.
         """
+        if not self._active_only:
+            return
         try:
             self._is_active = False
             self._notify_send_not_ready()

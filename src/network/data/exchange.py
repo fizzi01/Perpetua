@@ -441,15 +441,14 @@ class MessageExchange:
 
     async def send_keyboard_data(
         self,
-        key: str,
-        event: str,
         source: Optional[str] = None,
         target: Optional[str] = None,
         route: Optional[str] = None,
+        **payload: Any,
     ):
-        """Send a keyboard event message."""
+        """Send a keyboard stream message; ``payload`` is a ``KeyboardEvent``'s."""
         message = self.builder.create_keyboard_message(
-            key, event, source=source, target=target
+            payload, source=source, target=target
         )
         await self._send_message(message, route)
 

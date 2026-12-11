@@ -33,6 +33,14 @@ def is_linux() -> bool:
     return platform.startswith("linux")
 
 
+def is_darwin() -> bool:
+    return platform == "darwin"
+
+
+def is_windows() -> bool:
+    return platform == "win32"
+
+
 def is_wayland() -> bool:
     return (
         environ.get("WAYLAND_DISPLAY") is not None

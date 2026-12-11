@@ -279,8 +279,31 @@ def _mouse_controller_mock():
     return m
 
 
-def _keyboard_controller_mock():
-    return MagicMock(name="KeyboardController")
+def _keyboard_injector_mock():
+    injector = MagicMock(name="KeyInjector")
+    injector.inject.return_value = True
+    return injector
+
+
+class _PassthroughDecoder:
+    """Raw events are already ``KeyTransition`` objects in the bridge."""
+
+    def decode(self, raw):
+        return (raw,)
+
+
+class BridgeKeyboardListener(ServerKeyboardListener):
+    """Server keyboard listener without an OS hook.
+
+    Tests feed ``KeyTransition`` objects to ``_handle_raw`` as the hook
+    thread would.
+    """
+
+    def _create_decoder(self):
+        return _PassthroughDecoder()
+
+    def _create_hook(self):
+        return MagicMock(name="KeyboardHook")
 
 
 # ============================================================================
@@ -392,7 +415,6 @@ class Harness:
 
         # -- server components, under the server geometry ------------------
         self.server.mouse_mock = _mouse_controller_mock()
-        self.server.kbd_mock = _keyboard_controller_mock()
         self.server.clipboard = FakeClipboard()
         with _Geometry(self._server_bboxes, self._server_primary):
             with (
@@ -401,11 +423,7 @@ class Harness:
                     return_value=self.server.mouse_mock,
                 ),
                 patch("input.mouse._base.MouseListener"),
-                patch(
-                    "input.keyboard._base.KeyboardController",
-                    return_value=self.server.kbd_mock,
-                ),
-                patch("input.keyboard._base.KeyboardListener"),
+                patch("input.keyboard._base.LockState", side_effect=OSError),
             ):
                 self.server.listener = ServerMouseListener(
                     self.server_bus,
@@ -414,7 +432,7 @@ class Harness:
                     filtering=False,
                 )
                 self.server.mouse_controller = ServerMouseController(self.server_bus)
-                self.server.kbd_listener = ServerKeyboardListener(
+                self.server.kbd_listener = BridgeKeyboardListener(
                     self.server_bus,
                     self._s_kbd,
                     self._s_cmd,
@@ -437,7 +455,7 @@ class Harness:
 
         # -- client components, under the client geometry ------------------
         self.client.mouse_mock = _mouse_controller_mock()
-        self.client.kbd_mock = _keyboard_controller_mock()
+        self.client.kbd_mock = _keyboard_injector_mock()
         self.client.clipboard = FakeClipboard()
         with _Geometry(self._client_bboxes, self._client_primary):
             with (
@@ -446,9 +464,10 @@ class Harness:
                     return_value=self.client.mouse_mock,
                 ),
                 patch(
-                    "input.keyboard._base.KeyboardController",
+                    "input.keyboard._base.KeyInjector",
                     return_value=self.client.kbd_mock,
                 ),
+                patch("input.keyboard._base.LockState", side_effect=OSError),
             ):
                 self.client.mouse = ClientMouseController(
                     self.client_bus,
@@ -458,7 +477,6 @@ class Harness:
                 self.client.kbd = ClientKeyboardController(
                     self.client_bus,
                     self._c_kbd,
-                    self._c_cmd,
                 )
                 self.client.clip_listener = ClipboardListener(
                     self.client_bus,
@@ -573,8 +591,8 @@ class Harness:
         """Spin until ``predicate()`` is true.
 
         Loop-yields first (deterministic loop-bound work); only executor-
-        bound work - the client keyboard injection runs the OS ``press``
-        via ``run_in_executor`` - needs the tiny real-sleep fallback tail.
+        bound work - the client keyboard injection runs on the follower
+        thread - needs the tiny real-sleep fallback tail.
         """
         for _ in range(tries):
             if predicate():

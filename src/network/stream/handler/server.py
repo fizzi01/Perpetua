@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from network.data import MissingTransportError
 from network.data.exchange import MessageExchange, MessageExchangeConfig
-from model.client import ClientsManager
+from model.client import ClientObj, ClientsManager
 from network.connection.streams import Connections
 
 from event.bus import EventBus
@@ -35,14 +35,62 @@ from event import (
 
 from utils.metrics import MetricsCollector
 
-from . import _ServerStreamHandler
+from . import StreamFraming, _ServerStreamHandler
 
 
 class UnidirectionalStreamHandler(_ServerStreamHandler):
     """
     A custom async stream handler for managing connection streams. (Unidirectional: Server -> Client)
     Fully async with optimized performance.
+
+    With a ``StreamFraming`` set, every target change closes the session with
+    the old target (written directly, ahead of nothing) and opens one with
+    the new target (first in the queue).
     """
+
+    # Bound on writing ``closing`` to a target that may be going away.
+    FRAMING_TIMEOUT = 0.5
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._framing: Optional[StreamFraming] = None
+        self._framed: Optional[ClientObj] = None
+
+    def set_framing(self, framing: Optional[StreamFraming]) -> None:
+        self._framing = framing
+
+    async def _close_session(self, deliver: bool) -> None:
+        """Close the session with the framed target; ``deliver`` sends ``closing``."""
+        client, self._framed = self._framed, None
+        if self._framing is None or client is None:
+            return
+        message = self._framing.closing()
+        if message is None or not deliver:
+            return
+        data = message.to_dict() if hasattr(message, "to_dict") else message
+        try:
+            await asyncio.wait_for(
+                self.msg_exchange.send_stream_type_message(
+                    stream_type=self.stream_type,
+                    source=self.source,
+                    target=client.get_screen_position(),
+                    route=self._peer_id(client),
+                    **data,
+                ),
+                timeout=self.FRAMING_TIMEOUT,
+            )
+        except Exception as e:
+            self._logger.debug(
+                "Session close not delivered", client=client.uid, error=str(e)
+            )
+
+    def _open_session(self, client: ClientObj) -> None:
+        if self._framing is None:
+            return
+        message = self._framing.opening()
+        self._framed = client
+        if message is not None:
+            self._send_queue.put_nowait(message)
 
     async def _on_streams_reconnected(
         self, data: Optional[ClientStreamReconnectedEvent]
@@ -61,6 +109,8 @@ class UnidirectionalStreamHandler(_ServerStreamHandler):
 
         client_uid = data.client_uid
         if self._active_client is not None and self._active_client.uid == client_uid:
+            # The old connection is gone with whatever it carried.
+            await self._close_session(deliver=False)
             try:
                 if not await self._configure_stream_transport_for_client(
                     client=self._active_client,
@@ -75,6 +125,8 @@ class UnidirectionalStreamHandler(_ServerStreamHandler):
                     self._notify_send_ready()
             finally:
                 self._clear_buffer()
+            if self._active_client is not None:
+                self._open_session(self._active_client)
 
     async def _on_client_disconnected(self, data: Optional[ClientDisconnectedEvent]):
         """
@@ -84,6 +136,8 @@ class UnidirectionalStreamHandler(_ServerStreamHandler):
             return
 
         client_uid = data.client_uid
+        if self._framed is not None and self._framed.uid == client_uid:
+            await self._close_session(deliver=False)
         if self._active_client is not None and self._active_client.uid == client_uid:
             try:
                 self._active_client = None
@@ -99,15 +153,15 @@ class UnidirectionalStreamHandler(_ServerStreamHandler):
         if data is None:
             return
 
+        # Find corresponding client by UID
+        c = self.clients.get_client(uid=data.active_screen)
         try:
-            active_uid = data.active_screen
-
-            # Find corresponding client by UID
-            c = self.clients.get_client(uid=active_uid)
+            self._clear_buffer()
+            # The old target's transport is still configured: close it first.
+            await self._close_session(deliver=True)
 
             # Set message exchange active client
             if c is not None:
-                self._clear_buffer()
                 if not await self._configure_stream_transport_for_client(
                     client=c,
                     stream_type=self.stream_type,
@@ -123,6 +177,12 @@ class UnidirectionalStreamHandler(_ServerStreamHandler):
                     self._notify_send_ready()
         finally:
             self._clear_buffer()
+        if c is not None and self._active_client is c:
+            self._open_session(c)
+
+    async def stop(self):
+        await self._close_session(deliver=True)
+        await super().stop()
 
     def _send_clause(self) -> bool:
         return self._active_client is not None and self._active_client.is_connected

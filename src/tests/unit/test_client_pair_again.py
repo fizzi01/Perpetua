@@ -34,6 +34,7 @@ from network.connection.streams import StreamWrapper
 from network.connection.client import ConnectionHandler as ClientHandler
 from network.connection.server import ConnectionHandler as ServerHandler
 from network.data.exchange import MessageExchange, MessageExchangeConfig
+from network.protocol import capabilities
 from service.client import Client
 from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import CertificateSharing, CertificateSharingError
@@ -118,7 +119,12 @@ async def test_server_sends_its_request_first_even_to_a_duplicate(devices, serve
     first, w1, request = await first_message(port, client)
     assert request is not None
     await first.send_handshake_message(
-        ack=True, client_name=client.id, source="client", target="server", streams=[]
+        ack=True,
+        client_name=client.id,
+        source="client",
+        target="server",
+        streams=[],
+        capabilities={capabilities.KEYBOARD: capabilities.KEYBOARD_VERSION},
     )
     ack = await asyncio.wait_for(first.get_received_message(), 5)
     assert ack.payload["ack"] is True

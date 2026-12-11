@@ -127,9 +127,9 @@ class TestMessageBuilder:
         assert mouse_msg.sequence_id == 1
 
         # Keyboard
-        key_msg = self.builder.create_keyboard_message(key="space", event="down")
+        key_msg = self.builder.create_keyboard_message({"op": "key", "code": 1})
         assert key_msg.message_type == MessageType.KEYBOARD
-        assert key_msg.payload["key"] == "space"
+        assert key_msg.payload == {"op": "key", "code": 1}
         assert key_msg.sequence_id == 2  # Sequence increments
 
         # Handshake

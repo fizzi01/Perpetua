@@ -1488,6 +1488,8 @@ class Server:
                 stream_handler=keyboard_stream,
                 command_stream=command_stream,
             )
+            # The stream tells the listener when a client gains or loses focus.
+            keyboard_stream.set_framing(keyboard_listener.framing)
             if is_enabled and not keyboard_listener.start():
                 raise RuntimeError("Failed to start keyboard listener")
             self._components["keyboard_listener"] = keyboard_listener

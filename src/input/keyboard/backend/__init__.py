@@ -14,67 +14,63 @@
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
+"""Picks the capture hook, the key injector and the lock reader per platform."""
 
-from pynput.keyboard import HotKey
-
-from input._platform import BackendRule, is_linux, is_wayland, resolve_backend
+from input._platform import (
+    BackendRule,
+    is_darwin,
+    is_linux,
+    is_wayland,
+    is_windows,
+    resolve_backend,
+)
 
 _RULES = [
-    # Linux: listener + Key/KeyCode always from uinput
+    # Linux: capture from evdev, X11 and Wayland alike
     BackendRule(
         condition=is_linux,
         module="._uinput",
-        symbols={
-            "KeyboardListener": "KeyboardListener",
-            "Key": "Key",
-            "KeyCode": "KeyCode",
-        },
+        symbols={"KeyboardHook": "KeyboardHook"},
         names={"keyboard_listener": "uinput"},
     ),
-    # Linux + Wayland: controller from uinput
     BackendRule(
         condition=lambda: is_linux() and is_wayland(),
         module="._uinput",
-        symbols={"KeyboardController": "KeyboardController"},
+        symbols={"KeyInjector": "UinputKeyInjector", "LockState": "EvdevLockState"},
         names={"keyboard_controller": "uinput"},
     ),
-    # Linux + Xorg: controller from pynput forced to xorg
     BackendRule(
         condition=lambda: is_linux() and not is_wayland(),
-        module="pynput.keyboard",
-        symbols={"KeyboardController": "Controller"},
-        names={"keyboard_controller": "xorg"},
-        pynput_force=("keyboard", "xorg"),
+        module="._xtest",
+        symbols={"KeyInjector": "XTestKeyInjector", "LockState": "XLockState"},
+        names={"keyboard_controller": "xtest"},
     ),
-    # Default fallback: everything from pynput
+    BackendRule(
+        condition=is_darwin,
+        module="._quartz",
+        symbols={"KeyInjector": "QuartzKeyInjector", "LockState": "QuartzLockState"},
+        names={"keyboard_controller": "quartz"},
+    ),
+    BackendRule(
+        condition=is_windows,
+        module="._sendinput",
+        symbols={"KeyInjector": "SendInputKeyInjector", "LockState": "Win32LockState"},
+        names={"keyboard_controller": "sendinput"},
+    ),
+    # macOS and Windows: pynput hosts the event tap / low-level hook only;
+    # the raw events are decoded by input.keyboard.decode.
     BackendRule(
         condition=None,
         module="pynput.keyboard",
-        symbols={
-            "KeyboardListener": "Listener",
-            "KeyboardController": "Controller",
-            "Key": "Key",
-            "KeyCode": "KeyCode",
-        },
-        names={
-            "keyboard_listener": "os-specific",
-            "keyboard_controller": "os-specific",
-        },
+        symbols={"KeyboardHook": "Listener"},
+        names={"keyboard_listener": "pynput"},
     ),
 ]
 
 BACKEND, _symbols = resolve_backend(__name__, _RULES)
 
-KeyboardListener = _symbols["KeyboardListener"]
-KeyboardController = _symbols["KeyboardController"]
-Key = _symbols["Key"]
-KeyCode = _symbols["KeyCode"]
+KeyboardHook = _symbols["KeyboardHook"]
+KeyInjector = _symbols["KeyInjector"]
+LockState = _symbols["LockState"]
 
-__all__ = [
-    "KeyboardListener",
-    "KeyboardController",
-    "Key",
-    "KeyCode",
-    "HotKey",
-    "BACKEND",
-]
+__all__ = ["BACKEND", "KeyboardHook", "KeyInjector", "LockState"]
