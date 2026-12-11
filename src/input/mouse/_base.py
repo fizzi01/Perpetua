@@ -51,6 +51,7 @@ from .backend import MouseListener, MouseController, Button, BACKEND
 from ._routing import (
     EDGE_PUSH_MARGIN,
     AbsolutePointerTracker,
+    EdgeGate,
     Position,
     Return,
     accumulate_push,
@@ -1397,14 +1398,9 @@ class ClientMouseController(object):
         # the cursor pinned at ``x = monitor.min_x`` can't trigger the
         # return-to-server crossing.
         self._last_move_delta: tuple[int, int] = (0, 0)
-        # Return-to-server lockout. After a crossing the cursor lands ON the
-        # entry edge, which is also the edge used to return to the server, so
-        # the two have to be told apart. ``_return_locked_edge`` names that
-        # edge; ``_outward_push`` is how far the user has asked to go past it
-        # while the cursor was already held there - never negative, reset the
-        # moment the cursor is anywhere else. See ``_accumulate_outward_push``.
-        self._return_locked_edge: Optional[Edge] = None
-        self._outward_push: int = 0
+        # Return-to-server lockout on the edge the cursor entered through,
+        # fed with the requested delta (see ``_accumulate_outward_push``).
+        self._edge_gate = EdgeGate(self.RETURN_PUSH_MARGIN)
         # Rate limit for the ``[RETURN_GATE]`` diagnostic.
         self._last_return_gate_log: float = 0.0
         # Server's virtual desktop bbox - return-to-server (x, y) is
@@ -1676,7 +1672,7 @@ class ClientMouseController(object):
         # Lock return-to-server against the edge the cursor entered through
         # (server-supplied, else inferred from the landing coords) until the
         # user pushes back out through it - see ``_accumulate_outward_push``.
-        self._return_locked_edge = (
+        self._edge_gate.enter(
             self._resolve_entry_edge(
                 getattr(data, "entry_edge", None),
                 data.position_x,
@@ -1685,7 +1681,6 @@ class ClientMouseController(object):
             if data is not None
             else None
         )
-        self._outward_push = 0
 
         self._is_active = True
         self._cross_screen_event.clear()
@@ -1712,8 +1707,7 @@ class ClientMouseController(object):
         self._active_target_bbox = self._screen_bbox
         self._last_known_monitor_id = None
         self._last_move_delta = (0, 0)
-        self._return_locked_edge = None
-        self._outward_push = 0
+        self._edge_gate.enter(None)
         self._last_move_ts = 0.0
         self._last_seen_pos = None
         self._immobile_moves = 0
@@ -1748,15 +1742,11 @@ class ClientMouseController(object):
     def _accumulate_outward_push(self, dx: int, dy: int) -> None:
         """Record how hard the user is asking to leave through the entry edge.
 
-        ``_check_edge`` only lets it survive while the
-        cursor is actually held against ``_return_locked_edge``. A move that
-        points back inside is the user changing their mind and zeroes it, as
-        does leaving the edge at all.
+        ``_check_edge`` only lets it survive while the cursor is actually held
+        against the entry edge. A move that points back inside is the user
+        changing their mind and zeroes it, as does leaving the edge at all.
         """
-        edge = self._return_locked_edge
-        if edge is None:
-            return
-        self._outward_push = accumulate_push(self._outward_push, edge, dx, dy)
+        self._edge_gate.track(self._edge_gate.entry, dx, dy)
 
     async def _on_client_topology_updated(
         self, data: Optional[ClientTopologyUpdatedEvent]
@@ -1988,8 +1978,8 @@ class ClientMouseController(object):
                 # bound moving that way - so anywhere else (mid-screen, or a
                 # different edge) the gesture is over and starts from zero.
                 # This is the whole reset rule: no decay, no threshold.
-                if edge != self._return_locked_edge:
-                    self._outward_push = 0
+                if edge != self._edge_gate.entry:
+                    self._edge_gate.reset()
 
                 if edge is None or self._is_dragging:
                     return None
@@ -2002,10 +1992,7 @@ class ClientMouseController(object):
                 # enough. The OS-drift path (``_handle_os_drift`` above) and
                 # intra-client warps below are intentionally NOT gated: drift is
                 # a real OS transition and warps route within this client.
-                entry_gate_open = (
-                    edge != self._return_locked_edge
-                    or self._outward_push >= self.RETURN_PUSH_MARGIN
-                )
+                entry_gate_open = self._edge_gate.allows(edge)
                 self._log_return_gate(edge, x, y, entry_gate_open)
                 if entry_gate_open and await self._try_return_to_server(edge, x, y):
                     return await asyncio.sleep(0)
@@ -2037,13 +2024,10 @@ class ClientMouseController(object):
         On a Wayland client this is also the difference between a reachable and
         an unreachable return gate: the position ``_check_edge`` reads there is
         libei's virtual accumulator, so a clamp keeps undoing the very push
-        ``_outward_push`` needs in order to reach the margin.
+        push needs in order to reach the margin.
         """
-        return (
-            edge is not None
-            and edge == self._return_locked_edge
-            and self._outward_push > 0
-        )
+        gate = self._edge_gate
+        return edge is not None and edge == gate.entry and gate.push > 0
 
     def _log_return_gate(self, edge: Edge, x: float, y: float, gate_open: bool) -> None:
         """Emit the discriminating state of the return-to-server gate.
@@ -2066,7 +2050,7 @@ class ClientMouseController(object):
           edge binding matched, typically the binding's ``client_monitor_id``
           not matching this client's real ``monitor``.
         """
-        if self._return_locked_edge is None:
+        if self._edge_gate.entry is None:
             return
         now = time()
         if now - self._last_return_gate_log < self.RETURN_GATE_LOG_INTERVAL:
@@ -2078,8 +2062,8 @@ class ClientMouseController(object):
             resolved = None
         self._logger.debug(
             "[RETURN_GATE] "
-            f"edge={edge} locked={self._return_locked_edge} "
-            f"push={self._outward_push}/{self.RETURN_PUSH_MARGIN} "
+            f"edge={edge} locked={self._edge_gate.entry} "
+            f"push={self._edge_gate.push}/{self._edge_gate.margin} "
             f"open={gate_open} "
             f"resolved={resolved} pos=({int(x)}, {int(y)}) "
             f"bindings={len(self._edge_bindings)} "
@@ -2221,11 +2205,11 @@ class ClientMouseController(object):
                 "intra-client warp destination edge not recognised; "
                 "keeping the current return lock",
                 dst_edge=str(dst_edge),
-                locked_edge=str(self._return_locked_edge),
+                locked_edge=str(self._edge_gate.entry),
             )
+            self._edge_gate.reset()
         else:
-            self._return_locked_edge = mapped_dst_edge
-        self._outward_push = 0
+            self._edge_gate.enter(mapped_dst_edge)
         return True
 
     async def _position_cursor(self, x: float | int, y: float | int):

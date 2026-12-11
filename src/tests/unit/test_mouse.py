@@ -1139,8 +1139,8 @@ class TestClientMouseController:
             assert controller._is_active is True
             assert controller._running is True
             # No explicit landing / entry edge -> nothing locked.
-            assert controller._return_locked_edge is None
-            assert controller._outward_push == 0
+            assert controller._edge_gate.entry is None
+            assert controller._edge_gate.push == 0
 
             await controller.stop()
 
@@ -1169,8 +1169,8 @@ class TestClientMouseController:
             )
             await controller._on_client_active(event)
 
-            assert controller._return_locked_edge == Edge.LEFT
-            assert controller._outward_push == 0
+            assert controller._edge_gate.entry == Edge.LEFT
+            assert controller._edge_gate.push == 0
 
             await controller.stop()
 
@@ -1192,8 +1192,8 @@ class TestClientMouseController:
             )
             controller._is_active = True
             controller._movement_history.append((100, 200))
-            controller._return_locked_edge = Edge.LEFT
-            controller._outward_push = 5
+            controller._edge_gate.enter(Edge.LEFT)
+            controller._edge_gate.push = 5
 
             event = ClientActiveEvent(client_uid="server")
 
@@ -1201,8 +1201,8 @@ class TestClientMouseController:
 
             assert controller._is_active is False
             assert len(controller._movement_history) == 0
-            assert controller._return_locked_edge is None
-            assert controller._outward_push == 0
+            assert controller._edge_gate.entry is None
+            assert controller._edge_gate.push == 0
 
     def _make_client(self, event_bus, mock_stream_handler, mock_mouse_controller):
         with patch(
@@ -1224,13 +1224,13 @@ class TestClientMouseController:
         which is exactly what this asserts, by making that answer absurd.
         """
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = Edge.LEFT
+        c._edge_gate.enter(Edge.LEFT)
 
         for reported in ((0, 0), (-40, 0), (9999, 9999), None):
-            c._outward_push = 0
+            c._edge_gate.push = 0
             with patch.object(c, "_inject_relative", return_value=reported):
                 c._move_cursor(-1, -1, -4, 0)  # -X is outward for a LEFT lock
-            assert c._outward_push == 4, f"backend reported {reported!r}"
+            assert c._edge_gate.push == 4, f"backend reported {reported!r}"
 
         # The raw delta is still cached - it is a direction hint for
         # ``EdgeDetector.pushed_edge``, not a displacement.
@@ -1241,47 +1241,47 @@ class TestClientMouseController:
     ):
         """Perpendicular and outward, or it does not count."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = Edge.LEFT
+        c._edge_gate.enter(Edge.LEFT)
 
         # Pure motion along the edge asks for nothing either way.
         c._accumulate_outward_push(0, 999)
-        assert c._outward_push == 0
+        assert c._edge_gate.push == 0
 
         # A diagonal counts only its outward part, however steep.
         for _ in range(3):
             c._accumulate_outward_push(-3, -50)
-        assert c._outward_push == 9
+        assert c._edge_gate.push == 9
 
     def test_an_inward_move_starts_the_gesture_over(
         self, event_bus, mock_stream_handler, mock_mouse_controller
     ):
         """Changing your mind resets it - there is no decay to wait out."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = Edge.RIGHT  # outward is +X
+        c._edge_gate.enter(Edge.RIGHT)  # outward is +X
 
         c._accumulate_outward_push(8, 0)
-        assert c._outward_push == 8
+        assert c._edge_gate.push == 8
         c._accumulate_outward_push(-1, 0)
-        assert c._outward_push == 0
+        assert c._edge_gate.push == 0
 
     def test_the_push_is_capped_at_the_margin(
         self, event_bus, mock_stream_handler, mock_mouse_controller
     ):
         """A gesture detector, not an odometer."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = Edge.TOP  # outward is -Y
+        c._edge_gate.enter(Edge.TOP)  # outward is -Y
 
         c._accumulate_outward_push(0, -999999)
-        assert c._outward_push == ClientMouseController.RETURN_PUSH_MARGIN
+        assert c._edge_gate.push == ClientMouseController.RETURN_PUSH_MARGIN
 
     def test_accumulate_outward_push_noop_when_unlocked(
         self, event_bus, mock_stream_handler, mock_mouse_controller
     ):
         """No lock -> accumulation is a no-op."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = None
+        c._edge_gate.enter(None)
         c._accumulate_outward_push(-100, -100)
-        assert c._outward_push == 0
+        assert c._edge_gate.push == 0
 
     @pytest.mark.anyio
     async def test_leaving_the_edge_resets_the_push(
@@ -1296,14 +1296,14 @@ class TestClientMouseController:
         with _ScreenGeometry(1920, 1080):
             c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
             self._activate_left_entry(c)
-            c._outward_push = c.RETURN_PUSH_MARGIN - 1
+            c._edge_gate.push = c.RETURN_PUSH_MARGIN - 1
 
             # Cursor mid-screen: no edge at all.
             c._controller.position = (900, 500)
             c._last_move_delta = (-3, 0)
             await c._check_edge()
 
-            assert c._outward_push == 0
+            assert c._edge_gate.push == 0
 
     @pytest.mark.anyio
     async def test_a_pinned_cursor_can_still_hand_control_back(
@@ -1349,7 +1349,7 @@ class TestClientMouseController:
                     await c._check_edge()
 
             assert not mock_stream_handler.send.called
-            assert c._outward_push == 0
+            assert c._edge_gate.push == 0
 
     def test_resolve_entry_edge_prefers_server_value(
         self, event_bus, mock_stream_handler, mock_mouse_controller
@@ -1392,8 +1392,8 @@ class TestClientMouseController:
         c._active_target_bbox = (0, 0, 1920, 1080)
         c._edge_bindings = [self._RETURN_BINDING]
         c._server_bbox = (0, 0, 1920, 1080)
-        c._return_locked_edge = Edge.LEFT
-        c._outward_push = 0
+        c._edge_gate.enter(Edge.LEFT)
+        c._edge_gate.push = 0
 
     @pytest.mark.anyio
     async def test_return_straight_back_from_the_landing(
@@ -1413,7 +1413,7 @@ class TestClientMouseController:
             # Straight back out through the entry edge, never having gone in.
             for _ in range(c.RETURN_PUSH_MARGIN):
                 c._move_cursor(-1, -1, -1, 0)
-            assert c._outward_push == c.RETURN_PUSH_MARGIN
+            assert c._edge_gate.push == c.RETURN_PUSH_MARGIN
 
             c._controller.position = (0, 500)
             c._last_move_delta = (-1, 0)
@@ -1453,7 +1453,7 @@ class TestClientMouseController:
             # Fast inward flick: the offset is far from the outward threshold.
             for _ in range(10):
                 c._move_cursor(-1, -1, 40, 0)  # +X inward for a LEFT lock
-            assert c._outward_push == 0
+            assert c._edge_gate.push == 0
             # Laggy read-back still says the edge; a reverse delta arrives.
             c._controller.position = (0, 500)
             c._last_move_delta = (-3, 0)
@@ -1472,10 +1472,10 @@ class TestClientMouseController:
             # Enter, then travel back out through the LEFT edge.
             for _ in range(10):
                 c._move_cursor(-1, -1, 40, 0)
-            assert c._outward_push == 0
+            assert c._edge_gate.push == 0
             for _ in range(20):
                 c._move_cursor(-1, -1, -40, 0)  # back out through the LEFT edge
-            assert c._outward_push == c.RETURN_PUSH_MARGIN
+            assert c._edge_gate.push == c.RETURN_PUSH_MARGIN
             # Deliberate push onto the edge.
             c._controller.position = (0, 500)
             c._last_move_delta = (-3, 0)
@@ -1611,12 +1611,12 @@ class TestClientMouseController:
         an outward push has to be made again before that edge can return.
         """
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._outward_push = 99
+        c._edge_gate.push = 99
         c._resolve_intra_client_warp = lambda *a, **k: (1, 300, 400, "left")
         c._monitor_layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080)])
         assert c._try_intra_client_warp_sync(Edge.RIGHT, 1919, 400, None)
-        assert c._return_locked_edge == Edge.LEFT
-        assert c._outward_push == 0
+        assert c._edge_gate.entry == Edge.LEFT
+        assert c._edge_gate.push == 0
 
     def test_intra_warp_keeps_the_lock_on_an_unmapped_edge(
         self, event_bus, mock_stream_handler, mock_mouse_controller
@@ -1629,14 +1629,14 @@ class TestClientMouseController:
         "walk to the unbound edge and back" workaround was riding on.
         """
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._return_locked_edge = Edge.TOP
+        c._edge_gate.enter(Edge.TOP)
         c._resolve_intra_client_warp = lambda *a, **k: (1, 300, 400, "diagonal")
         c._monitor_layout = MonitorLayout.from_bboxes([(0, 0, 1920, 1080)])
 
         assert c._try_intra_client_warp_sync(Edge.RIGHT, 1919, 400, None)
 
-        assert c._return_locked_edge == Edge.TOP
-        assert c._outward_push == 0
+        assert c._edge_gate.entry == Edge.TOP
+        assert c._edge_gate.push == 0
 
     @pytest.mark.anyio
     async def test_no_clamp_while_pushing_out_at_the_locked_edge(
@@ -1657,7 +1657,7 @@ class TestClientMouseController:
             c._edge_bindings = []
             for _ in range(20):
                 c._move_cursor(-1, -1, -40, 0)
-            assert c._outward_push > 0
+            assert c._edge_gate.push > 0
 
             c._controller.position = (0, 500)
             c._last_move_delta = (-3, 0)
@@ -1676,8 +1676,8 @@ class TestClientMouseController:
             c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
             self._activate_left_entry(c)
             c._edge_bindings = []
-            c._return_locked_edge = Edge.LEFT
-            c._outward_push = 0  # nothing pushed at the locked edge
+            c._edge_gate.enter(Edge.LEFT)
+            c._edge_gate.push = 0  # nothing pushed at the locked edge
 
             c._controller.position = (1919, 500)
             c._last_move_delta = (3, 0)
@@ -1692,11 +1692,11 @@ class TestClientMouseController:
         """One line per interval, and none at all without a locked entry edge."""
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
         with patch.object(c, "_logger") as log:
-            c._return_locked_edge = None
+            c._edge_gate.enter(None)
             c._log_return_gate(Edge.LEFT, 0, 500, True)
             log.debug.assert_not_called()
 
-            c._return_locked_edge = Edge.LEFT
+            c._edge_gate.enter(Edge.LEFT)
             for _ in range(50):
                 c._log_return_gate(Edge.LEFT, 0, 500, True)
             assert log.debug.call_count == 1

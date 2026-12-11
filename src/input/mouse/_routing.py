@@ -33,20 +33,68 @@ RETURN_EDGE_MARGIN = 6
 EDGE_PUSH_MARGIN = 12
 
 
-def accumulate_push(push: float, edge: Edge, dx: float, dy: float) -> float:
+def accumulate_push(
+    push: float, edge: Edge, dx: float, dy: float, margin: float = EDGE_PUSH_MARGIN
+) -> float:
     """Outward push against ``edge`` after the move ``(dx, dy)``.
 
     Only the perpendicular component counts. Pointing back inside starts the
     gesture over; motion along the edge leaves it unchanged. Capped at
-    ``EDGE_PUSH_MARGIN``: a larger push fires nothing more.
+    ``margin``: a larger push fires nothing more.
     """
     ox, oy = edge.outward
     outward = dx * ox + dy * oy
     if outward < 0:
         return 0
     if outward > 0:
-        return min(push + outward, EDGE_PUSH_MARGIN)
+        return min(push + outward, margin)
     return push
+
+
+class EdgeGate:
+    """When a cursor held on an edge may leave through it.
+
+    A crossing lands the cursor on ``entry``, the edge it came in by, which is
+    also a way back out. ``entry`` stays shut until a continuous outward push
+    of ``margin`` against it, so motion left over from the crossing never
+    sends the cursor straight back. Every other edge is open.
+
+    ``push`` measures that gesture against ``pushing``, the edge the cursor is
+    held on. Holding another edge starts it over.
+    """
+
+    def __init__(self, margin: float = EDGE_PUSH_MARGIN):
+        self.margin = margin
+        self.entry: Optional[Edge] = None
+        self.pushing: Optional[Edge] = None
+        self.push: float = 0
+
+    def enter(self, edge: Optional[Edge]) -> None:
+        """A crossing through ``edge`` (``None``: no entry edge to guard)."""
+        self.entry = edge
+        self.pushing = edge
+        self.push = 0
+
+    def reset(self) -> None:
+        """The gesture is over: the cursor let go of the edge."""
+        self.push = 0
+
+    def track(self, edge: Optional[Edge], dx: float, dy: float) -> None:
+        """A move of ``(dx, dy)`` while held on ``edge`` (``None``: on no edge)."""
+        if edge != self.pushing:
+            self.pushing = edge
+            self.push = 0
+        if edge is not None:
+            self.push = accumulate_push(self.push, edge, dx, dy, self.margin)
+
+    @property
+    def pushed(self) -> Optional[Edge]:
+        """The edge a full push has gone through, if any."""
+        return self.pushing if self.push >= self.margin else None
+
+    def allows(self, edge: Optional[Edge]) -> bool:
+        """Whether the cursor may leave through ``edge`` now."""
+        return edge != self.entry or self.pushed == edge
 
 
 class MonitorRect(Bounds, Protocol):
@@ -231,8 +279,7 @@ class AbsolutePointerTracker:
         self._monitor: Optional[MonitorRect] = None
         self._x = 0.0
         self._y = 0.0
-        self._locked_edge: Optional[Edge] = None
-        self._outward_push = 0.0
+        self._edge_gate = EdgeGate()
 
     @property
     def active(self) -> bool:
@@ -294,14 +341,12 @@ class AbsolutePointerTracker:
         self._x = monitor.min_x + x_norm * width
         self._y = monitor.min_y + y_norm * height
         self._clamp()
-        self._locked_edge = Edge.parse(entry_edge)
-        self._outward_push = 0.0
+        self._edge_gate.enter(Edge.parse(entry_edge))
         return self.position
 
     def deactivate(self) -> None:
         self._monitor = None
-        self._locked_edge = None
-        self._outward_push = 0.0
+        self._edge_gate.enter(None)
 
     def move(self, dx: float, dy: float):
         """Apply a relative move: a ``Position``, a ``Return``, or None if idle."""
@@ -315,10 +360,7 @@ class AbsolutePointerTracker:
             self._x, self._y = x, y
             return self.position
 
-        gate_open = edge != self._locked_edge or (
-            self._outward_push >= EDGE_PUSH_MARGIN
-        )
-        if gate_open:
+        if self._edge_gate.allows(edge):
             target = lookup_return_to_server(
                 self._bindings, self._server_bbox, monitor, edge, x, y
             )
@@ -336,8 +378,7 @@ class AbsolutePointerTracker:
                 self._monitor = dst
                 self._x, self._y = tx, ty
                 # A warp is a new crossing; the entry lock belonged to the old one.
-                self._locked_edge = None
-                self._outward_push = 0.0
+                self._edge_gate.enter(None)
                 self._clamp()
                 return self.position
 
@@ -349,17 +390,16 @@ class AbsolutePointerTracker:
         # Mirrors the client: only a continuous push against the entry edge
         # counts. Pushing back in or leaving the edge starts over; sliding
         # along it neither adds nor resets.
-        if self._locked_edge is None:
+        gate = self._edge_gate
+        entry = gate.entry
+        if entry is None:
             return
-        ox, oy = self._locked_edge.outward
-        outward = dx * ox + dy * oy
-        if edge != self._locked_edge:
-            if not (outward == 0 and self._on_edge(self._locked_edge)):
-                self._outward_push = 0.0
+        if edge != entry:
+            ox, oy = entry.outward
+            if not (dx * ox + dy * oy == 0 and self._on_edge(entry)):
+                gate.reset()
             return
-        self._outward_push = accumulate_push(
-            self._outward_push, self._locked_edge, dx, dy
-        )
+        gate.track(entry, dx, dy)
 
     def _on_edge(self, edge: Edge) -> bool:
         m = self._monitor
