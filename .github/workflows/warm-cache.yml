@@ -58,7 +58,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
-        run: brew install automake autoconf libtool ccache
+        run: brew install automake autoconf libtool
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
