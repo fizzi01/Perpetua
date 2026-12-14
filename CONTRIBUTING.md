@@ -58,7 +58,7 @@ This guide is for contributors and people building from source. End users can gr
 ## Development setup
 
 In development mode the two components run independently - the Rust GUI
-launches via `cargo tauri dev` and the Python daemon is started manually
+launches via `npm run tauri dev` and the Python daemon is started manually
 in a separate terminal.
 
 1. **Install Python dependencies:**
@@ -77,7 +77,7 @@ in a separate terminal.
    ```bash
    cd src-gui
    npm install   # first time only
-   cargo tauri dev
+   npm run tauri dev
    ```
 
    The Tauri dev server supports hot-reload for the frontend. In debug
@@ -156,7 +156,7 @@ Build GUI:
 ```bash
 cd src-gui
 npm install
-cargo tauri build
+npm run tauri build
 ```
 
 Build Daemon:

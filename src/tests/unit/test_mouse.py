@@ -23,7 +23,6 @@ from tests.unit import _MOCK_PYNPUT
 
 import asyncio
 import sys
-import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -3383,6 +3382,23 @@ class TestDarwinHIDInjector:
 
         return _darwin._HIDRelativeInjector(**kwargs)
 
+    @staticmethod
+    def _virtual_clock():
+        """Time that passes only through the self-test's own ``sleep``.
+
+        The self-test is a deadline loop. On the real clock its outcome would
+        depend on how loaded the machine is, not on the logic under test.
+        """
+        clock = {"now": 1000.0}
+
+        def sleep(seconds):
+            clock["now"] += seconds
+
+        return clock, (
+            patch("input.mouse._darwin.monotonic", lambda: clock["now"]),
+            patch("input.mouse._darwin.sleep", sleep),
+        )
+
     def test_forced_cgevent_mode_never_opens_iokit(self, monkeypatch):
         """The escape hatch takes exactly the same path as a real failure."""
         from input.mouse import _darwin
@@ -3457,21 +3473,24 @@ class TestDarwinHIDInjector:
         injector = self._injector()
         # Stale, stale, stale, then the pixel finally lands.
         positions = iter([(100.0, 100.0)] * 4 + [(101.0, 100.0)])
+        _, (monotonic, sleep) = self._virtual_clock()
 
-        with patch.object(injector, "post", return_value=True):
+        with patch.object(injector, "post", return_value=True), monotonic, sleep:
             assert injector.verify(lambda: next(positions)) is True
         assert injector.available is True
 
     def test_self_test_gives_up_after_its_timeout(self):
         """The polling must be bounded - it runs on the loop at activation."""
         injector = self._injector()
+        clock, (monotonic, sleep) = self._virtual_clock()
+        started = clock["now"]
 
-        with patch.object(injector, "post", return_value=True):
-            started = time.perf_counter()
+        with patch.object(injector, "post", return_value=True), monotonic, sleep:
             assert injector.verify(lambda: (100.0, 100.0)) is False
-            elapsed = time.perf_counter() - started
 
-        assert elapsed < injector.SELF_TEST_TIMEOUT * 4, "self-test must not hang"
+        # It stops at its deadline, give or take the one poll that crosses it.
+        elapsed = clock["now"] - started
+        assert injector.SELF_TEST_TIMEOUT <= elapsed < injector.SELF_TEST_TIMEOUT + 0.01
         assert "did not move" in (injector.take_failure() or "")
 
     def test_self_test_needs_a_readable_position(self):
