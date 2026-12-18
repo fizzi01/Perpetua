@@ -179,6 +179,13 @@ class Server:
         self._connections: Connections = Connections()
         self._components = {}
         self._running = False
+        # Set while start() is in progress, like the client's flag: a
+        # starting server counts as running, so the daemon neither starts
+        # it twice nor drops it for the other service halfway through.
+        self._is_starting = asyncio.Event()
+        # Set whenever no start() is in progress; stop() waits on it.
+        self._start_settled = asyncio.Event()
+        self._start_settled.set()
 
         self._metrics_collector = None
         self._performance_monitor = PerformanceMonitor(self._metrics_collector)
@@ -914,7 +921,19 @@ class Server:
         if self._running:
             self._logger.warning("Server already running")
             return False
+        if self._is_starting.is_set():
+            self._logger.warning("Server already starting")
+            return False
 
+        self._is_starting.set()
+        self._start_settled.clear()
+        try:
+            return await self._start()
+        finally:
+            self._is_starting.clear()
+            self._start_settled.set()
+
+    async def _start(self) -> bool:
         self._logger.info("Starting Server...")
 
         # Enumerate once, up front, and thread this snapshot through both the
@@ -1151,7 +1170,17 @@ class Server:
         self._advertised_addresses = addresses
 
     async def stop(self, force: bool = False):
-        """Stop all server components"""
+        """Stop all server components.
+
+        A stop that arrives while ``start()`` is still running waits for it
+        to finish first. Tearing down halfway would leave the start to bring
+        the server up after it was reported stopped, holding the port.
+        ``start()`` itself cleans up with ``force=True``, which doesn't wait.
+        """
+        if self._is_starting.is_set() and not force:
+            self._logger.info("Server is starting, stopping once it is up")
+            await self._start_settled.wait()
+
         if not self._running and not force:
             self._logger.warning("Server not running")
             return
@@ -1295,7 +1324,8 @@ class Server:
         self._logger.info("Resources cleaned up.")
 
     def is_running(self) -> bool:
-        return self._running
+        """Whether the server is running or still starting."""
+        return self._running or self._is_starting.is_set()
 
     def abandon(self) -> None:
         """Treat a stop that timed out as done.
@@ -1305,6 +1335,7 @@ class Server:
         by the stop path; it can't be waited for here.
         """
         self._running = False
+        self._is_starting.clear()
         try:
             self.cleanup()
         except Exception as e:

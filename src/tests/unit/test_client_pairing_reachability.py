@@ -60,6 +60,10 @@ def _arm(client, reachable):
     events = []
     client._notification_callback = AsyncMock(side_effect=lambda e: events.append(e))
     client._probe_tcp = AsyncMock(return_value=reachable)
+    # Nobody answers with an identity. Left real, this probe opens a TLS
+    # connection to 192.0.2.1 and, on a host with a default route, waits out
+    # its 3 s timeout: as long as the test waits for the OTP prompt.
+    client._probe_identity = AsyncMock(return_value=None)
     client.discover_servers = AsyncMock(return_value=None)
     client._found_services = []
     client.request_pairing = AsyncMock(return_value=(False, 0, "ERROR"))
