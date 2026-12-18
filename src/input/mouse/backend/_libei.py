@@ -833,6 +833,14 @@ def _scroll_discrete(device, dx: int, dy: int):
     libei.device_scroll_discrete(device._cobject, dx, dy)
 
 
+# Scroll events cross the wire in pynput's convention, as every other
+# backend reports them: positive dy scrolls up. libei counts the vertical
+# axis the other way (positive scrolls down, as libinput and wl_pointer
+# do); the horizontal axes agree. Flip dy on the way in and out of libei.
+def _ei_dy(dy):
+    return -dy
+
+
 class MouseController:
     """Emulates pointer input through the RemoteDesktop portal via libei."""
 
@@ -910,7 +918,7 @@ class MouseController:
         if conn is not None:
             # 1 wheel click = 120 hi-res units
             device = conn.device
-            _scroll_discrete(device, int(dx) * 120, int(dy) * 120)
+            _scroll_discrete(device, int(dx) * 120, _ei_dy(int(dy)) * 120)
             device.frame(_now_us())
 
 
@@ -1856,14 +1864,14 @@ class MouseListener:
                     raw_dy = libei.event_scroll_get_discrete_dy(raw)
                     # 120 hi-res units = 1 wheel notch
                     dx = int(raw_dx) // 120
-                    dy = int(raw_dy) // 120
+                    dy = _ei_dy(int(raw_dy) // 120)
                     if (dx or dy) and self._on_scroll:
                         self._on_scroll(dx, dy)
 
             elif etype == EventType.SCROLL_DELTA:
                 if session.captured:
                     se = event.scroll_event
-                    self._accumulate_scroll(session, se.dx, se.dy)
+                    self._accumulate_scroll(session, se.dx, _ei_dy(se.dy))
             elif etype == EventType.SEAT_ADDED:
                 event.seat.bind(_LISTENER_CAPABILITIES)
                 session.receiver.dispatch()
