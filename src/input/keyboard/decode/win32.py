@@ -31,10 +31,16 @@ LLKHF_EXTENDED = 0x01
 _DOWN = frozenset({WM_KEYDOWN, WM_SYSKEYDOWN})
 _UP = frozenset({WM_KEYUP, WM_SYSKEYUP})
 
-# The left Ctrl Windows makes up when AltGr is pressed. The shifts it wraps
-# around navigation keys while NumLock is on arrive as extended 0x2A/0x36,
-# codes the table does not have, so they are dropped there.
-SYNTHETIC_SCANS = frozenset({0x21D})
+# Keys Windows makes up, marked by bit 0x200 in the hook's scan code: the
+# left Ctrl it sends with AltGr (0x21D), and the Shift release it wraps
+# around a numpad navigation key while NumLock is on and a Shift is held
+# (0x22A, 0x236).
+SYNTHETIC_SCANS = frozenset({0x21D, 0x22A, 0x236})
+
+# The low-level hook flags the real right Shift as extended, although its
+# scan code is the plain 0x36 and the table only knows that one.
+_RIGHT_SHIFT_EXTENDED = 0xE036
+_RIGHT_SHIFT = 0x36
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,4 +84,7 @@ class Win32Decoder:
     def _native_code(self, raw: Win32RawEvent) -> int:
         if raw.scan == 0:
             return self._scan_for_vk(raw.vk) or 0
-        return raw.scan | 0xE000 if raw.flags & LLKHF_EXTENDED else raw.scan
+        code = raw.scan | 0xE000 if raw.flags & LLKHF_EXTENDED else raw.scan
+        if code == _RIGHT_SHIFT_EXTENDED:
+            return _RIGHT_SHIFT
+        return code

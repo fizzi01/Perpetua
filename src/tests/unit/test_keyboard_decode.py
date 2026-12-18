@@ -215,12 +215,30 @@ class TestWin32:
         assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x21D, 0)) == []
 
     def test_numlock_fake_shifts_are_dropped(self):
+        # Recorded on Windows 11: Shift held, NumLock on, Numpad 7. Windows
+        # releases the Shift with bit 0x200 set before sending Home.
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYUP, 0x22A, 0x80, 0xA0)) == []
+        ext_up = w.LLKHF_EXTENDED | 0x80
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYUP, 0x236, ext_up, 0xA1)) == []
+
+    def test_right_shift_arrives_extended(self):
+        # Recorded on Windows 11: the hook flags the real right Shift as
+        # extended (vk 0xA1, scan 0x36, flags 0x01 / 0x81).
         ext = w.LLKHF_EXTENDED
-        assert self.dec.decode(Win32RawEvent(w.WM_KEYUP, 0x2A, ext)) == []
-        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x36, ext)) == []
-        # The real right Shift is not extended.
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x36, ext, 0xA1)) == [
+            T(K.SHIFT_RIGHT, A.DOWN)
+        ]
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYUP, 0x36, ext | 0x80, 0xA1)) == [
+            T(K.SHIFT_RIGHT, A.UP)
+        ]
+        # Without the flag it is the right Shift as well.
         assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x36, 0)) == [
             T(K.SHIFT_RIGHT, A.DOWN)
+        ]
+
+    def test_left_shift_is_plain(self):
+        assert self.dec.decode(Win32RawEvent(w.WM_KEYDOWN, 0x2A, 0, 0xA0)) == [
+            T(K.SHIFT_LEFT, A.DOWN)
         ]
 
 

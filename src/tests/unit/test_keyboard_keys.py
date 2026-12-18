@@ -72,7 +72,8 @@ class TestTable:
         assert keymap.to_key(0x45) is K.PAUSE
 
     def test_windows_fake_shift_codes_are_not_keys(self):
-        """The decoder relies on this to drop NumLock's synthetic shifts."""
+        """Only the plain Shift codes are keys; the decoder folds the hook's
+        extended right Shift into 0x36 itself."""
         keymap = keymap_for(Platform.WIN)
         assert keymap.to_key(0xE02A) is None
         assert keymap.to_key(0xE036) is None
