@@ -1575,6 +1575,72 @@ class TestControllerWithoutSession:
         assert (controller._x, controller._y) == (10, 10)
 
 
+class TestScrollDirection:
+    """Positive dy means "scroll up" on the wire (pynput, the uinput and
+    Windows backends); libei counts the vertical axis the other way."""
+
+    def _controller(self, libei):
+        controller = libei.MouseController.__new__(libei.MouseController)
+        controller._x = controller._y = 0
+        conn = MagicMock()
+        conn.paused = False
+        controller._link = MagicMock()
+        controller._link.connection.return_value = conn
+        return controller, conn.device
+
+    def test_controller_scroll_up_is_negative_in_libei(self, libei):
+        controller, device = self._controller(libei)
+
+        controller.scroll(0, 1)
+
+        libei.libei.device_scroll_discrete.assert_called_once_with(
+            device._cobject, 0, -120
+        )
+
+    def test_controller_keeps_horizontal_scroll(self, libei):
+        controller, device = self._controller(libei)
+
+        controller.scroll(2, -1)
+
+        libei.libei.device_scroll_discrete.assert_called_once_with(
+            device._cobject, 240, 120
+        )
+
+    def _scroll_event(self, libei, etype):
+        event = MagicMock()
+        event.event_type = etype
+        return event
+
+    def test_listener_reports_libei_scroll_down_as_negative(self, libei, logger):
+        listener = _active_listener(libei)
+        listener._on_scroll = MagicMock()
+        session = _session(libei)
+        session.captured = True
+        libei.libei.event_scroll_get_discrete_dx.return_value = 0
+        libei.libei.event_scroll_get_discrete_dy.return_value = 120
+
+        listener._handle_ei_event(
+            self._scroll_event(libei, libei.EventType.SCROLL_DISCRETE),
+            session,
+            logger,
+        )
+
+        listener._on_scroll.assert_called_once_with(0, -1)
+
+    def test_listener_smooth_scroll_down_is_negative(self, libei, logger):
+        listener = _active_listener(libei)
+        listener._on_scroll = MagicMock()
+        session = _session(libei)
+        session.captured = True
+        event = self._scroll_event(libei, libei.EventType.SCROLL_DELTA)
+        event.scroll_event.dx = 0.0
+        event.scroll_event.dy = listener._SCROLL_PX_PER_CLICK
+
+        listener._handle_ei_event(event, session, logger)
+
+        listener._on_scroll.assert_called_once_with(0, -1)
+
+
 def _rd_module(monkeypatch, portal, calls=None):
     """A ``pyinputcapture`` whose RemoteDesktopPortal() returns ``portal``."""
     calls = calls if calls is not None else []
