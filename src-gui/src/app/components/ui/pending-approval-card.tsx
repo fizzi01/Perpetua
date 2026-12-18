@@ -21,6 +21,7 @@ import {useEffect, useState} from 'react';
 import {motion} from 'motion/react';
 import {Check, UserPlus, X} from 'lucide-react';
 import {ClientApprovalRequest} from '../../api/Interface';
+import {CopyableBadge} from './copyable-badge';
 
 interface PendingApprovalCardProps {
     request: ClientApprovalRequest;
@@ -64,7 +65,7 @@ export function PendingApprovalCard({request, onApprove, onDeny}: PendingApprova
                 <motion.div
                     animate={{scale: [1, 1.08, 1]}}
                     transition={{duration: 2, repeat: Infinity, ease: 'easeInOut'}}
-                    className="w-12 h-12 rounded-lg flex items-center justify-center"
+                    className="w-12 h-12 shrink-0 rounded-lg flex items-center justify-center"
                     style={{backgroundColor: 'var(--app-primary)'}}
                 >
                     <UserPlus size={24} style={{color: 'white'}}/>
@@ -75,7 +76,7 @@ export function PendingApprovalCard({request, onApprove, onDeny}: PendingApprova
                     >
                         {displayName}
                     </h3>
-                    <p className="text-xs mt-1 truncate"
+                    <p className="text-xs mt-1 break-words"
                        style={{color: 'var(--app-text-muted)'}}
                     >
                         {request.hostname
@@ -85,6 +86,14 @@ export function PendingApprovalCard({request, onApprove, onDeny}: PendingApprova
                     </p>
                 </div>
             </div>
+
+            {request.uid && (
+                <CopyableBadge
+                    label=""
+                    fullText={request.uid}
+                    className="mb-4"
+                />
+            )}
 
             <div className="grid grid-cols-2 gap-2">
                 <motion.button

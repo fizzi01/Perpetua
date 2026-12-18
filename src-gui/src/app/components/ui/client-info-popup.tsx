@@ -70,7 +70,7 @@ export function ClientInfoPopup({uid, show, clientRect, onMouseEnter, onMouseLea
                         }}
                     >
                         <p className="text-sm font-semibold mb-2 select-none"
-                           style={{color: 'var(--app-primary)'}}>Client UID</p>
+                           style={{color: 'var(--app-primary)'}}>Device ID</p>
                         <p className="text-xs font-mono break-all max-w-xs select-text cursor-text"
                            style={{color: 'var(--app-text-muted)'}}>{uid}</p>
                     </div>

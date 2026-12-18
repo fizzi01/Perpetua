@@ -21,12 +21,14 @@ Unit tests for async clipboard listener with polling mechanism.
 #
 
 import asyncio
+import threading
 from typing import List, Tuple
 from unittest.mock import patch
 from sys import platform
 
 import pytest
 
+import input.clipboard._base as clipboard_base
 from input.clipboard import Clipboard, ClipboardType
 
 INIT_CONTENT = "INITIAL_CONTENT"
@@ -35,6 +37,41 @@ IS_LINUX = platform.startswith("linux")
 # ============================================================================
 # Fixtures
 # ============================================================================
+
+
+@pytest.fixture(autouse=True)
+def system_clipboard(monkeypatch):
+    """The OS clipboard as one value, in memory, for every test of this file.
+
+    The tests exercise the listener (polling, change detection, content types,
+    callbacks), never the real clipboard: writing it would clobber the user's
+    and, with a Perpetua daemon running, be shared with its peers. It holds no
+    files unless a test patches ``paste_paths``.
+
+    While ``paste_gate`` is clear, ``paste`` has read the value but not returned it;
+    while ``copy_gate`` is clear, ``copy`` has written it but not returned.
+    """
+    system = {
+        "text": "before",
+        "paste_gate": threading.Event(),
+        "copy_gate": threading.Event(),
+    }
+    system["paste_gate"].set()
+    system["copy_gate"].set()
+
+    def paste():
+        text = system["text"]
+        system["paste_gate"].wait()
+        return text
+
+    def copy(text):
+        system["text"] = text
+        system["copy_gate"].wait()
+
+    monkeypatch.setattr(clipboard_base, "copy", copy)
+    monkeypatch.setattr(clipboard_base, "paste", paste)
+    monkeypatch.setattr(clipboard_base, "paste_paths", lambda: [])
+    return system
 
 
 @pytest.fixture
@@ -1164,11 +1201,11 @@ class TestSpecialCharacters:
 
 @pytest.mark.anyio
 class TestFileListDetection:
-    """Test clipboard file list detection via paste_file_list."""
+    """Test clipboard file list detection via paste_paths."""
 
     async def test_is_file_returns_true_when_content_in_file_list(self):
         """Test _is_file returns True when content matches a file in the list."""
-        with patch("input.clipboard._base.paste_file_list") as mock_pfl:
+        with patch("input.clipboard._base.paste_paths") as mock_pfl:
             mock_pfl.return_value = ["/tmp/file1.txt", "/tmp/file2.txt"]
 
             assert Clipboard._is_file("/tmp/file1.txt") is True
@@ -1177,21 +1214,21 @@ class TestFileListDetection:
 
     async def test_is_file_returns_false_when_content_not_in_file_list(self):
         """Test _is_file returns False when content is not in the file list."""
-        with patch("input.clipboard._base.paste_file_list") as mock_pfl:
+        with patch("input.clipboard._base.paste_paths") as mock_pfl:
             mock_pfl.return_value = ["/tmp/file1.txt"]
 
             assert Clipboard._is_file("/tmp/other.txt") is False
 
     async def test_is_file_returns_false_on_exception(self):
-        """Test _is_file returns False when paste_file_list raises."""
-        with patch("input.clipboard._base.paste_file_list") as mock_pfl:
+        """Test _is_file returns False when paste_paths raises."""
+        with patch("input.clipboard._base.paste_paths") as mock_pfl:
             mock_pfl.side_effect = Exception("Clipboard unavailable")
 
             assert Clipboard._is_file("anything") is False
 
     async def test_try_get_clip_files_returns_files(self):
         """Test _try_get_clip_files returns file list on success."""
-        with patch("input.clipboard._base.paste_file_list") as mock_pfl:
+        with patch("input.clipboard._base.paste_paths") as mock_pfl:
             mock_pfl.return_value = ["/tmp/a.txt", "/tmp/b.txt"]
 
             result = Clipboard._try_get_clip_files()
@@ -1199,7 +1236,7 @@ class TestFileListDetection:
 
     async def test_try_get_clip_files_returns_empty_on_exception(self):
         """Test _try_get_clip_files returns empty list on exception."""
-        with patch("input.clipboard._base.paste_file_list") as mock_pfl:
+        with patch("input.clipboard._base.paste_paths") as mock_pfl:
             mock_pfl.side_effect = Exception("No files")
 
             result = Clipboard._try_get_clip_files()
@@ -1207,14 +1244,14 @@ class TestFileListDetection:
 
     async def test_try_get_clip_files_returns_empty_list(self):
         """Test _try_get_clip_files when clipboard has no files."""
-        with patch("input.clipboard._base.paste_file_list") as mock_pfl:
+        with patch("input.clipboard._base.paste_paths") as mock_pfl:
             mock_pfl.return_value = []
 
             result = Clipboard._try_get_clip_files()
             assert result == []
 
     async def test_file_type_detected_via_polling(self):
-        """Test that file content type is detected during polling with mocked paste_file_list."""
+        """Test that file content type is detected during polling with mocked paste_paths."""
         changes: List[Tuple[str, ClipboardType]] = []
 
         async def on_change(content: str, content_type: ClipboardType):
@@ -1238,7 +1275,7 @@ class TestFileListDetection:
         with (
             patch("input.clipboard._base.paste", side_effect=dynamic_paste),
             patch(
-                "input.clipboard._base.paste_file_list", side_effect=dynamic_file_list
+                "input.clipboard._base.paste_paths", side_effect=dynamic_file_list
             ),
         ):
             listener = Clipboard(
@@ -1281,7 +1318,7 @@ class TestFileListDetection:
         with (
             patch("input.clipboard._base.paste", side_effect=dynamic_paste),
             patch(
-                "input.clipboard._base.paste_file_list", side_effect=dynamic_file_list
+                "input.clipboard._base.paste_paths", side_effect=dynamic_file_list
             ),
         ):
             listener = Clipboard(
@@ -1317,7 +1354,7 @@ class TestFileListDetection:
 
         with (
             patch("input.clipboard._base.paste", side_effect=dynamic_paste),
-            patch("input.clipboard._base.paste_file_list", return_value=[]),
+            patch("input.clipboard._base.paste_paths", return_value=[]),
         ):
             listener = Clipboard(
                 on_change=on_change,
@@ -1359,7 +1396,7 @@ class TestFileListDetection:
         with (
             patch("input.clipboard._base.paste", side_effect=dynamic_paste),
             patch(
-                "input.clipboard._base.paste_file_list", side_effect=dynamic_file_list
+                "input.clipboard._base.paste_paths", side_effect=dynamic_file_list
             ),
         ):
             # Listener that only monitors TEXT - FILE should be ignored
@@ -1377,7 +1414,7 @@ class TestFileListDetection:
             assert len(changes) == 0
 
     async def test_file_list_exception_during_polling(self):
-        """Test that an exception in paste_file_list during polling is handled gracefully."""
+        """Test that an exception in paste_paths during polling is handled gracefully."""
         changes: List[Tuple[str, ClipboardType]] = []
 
         async def on_change(content: str, content_type: ClipboardType):
@@ -1395,8 +1432,8 @@ class TestFileListDetection:
         with (
             patch("input.clipboard._base.paste", side_effect=dynamic_paste),
             patch(
-                "input.clipboard._base.paste_file_list",
-                side_effect=Exception("paste_file_list crash"),
+                "input.clipboard._base.paste_paths",
+                side_effect=Exception("paste_paths crash"),
             ),
         ):
             listener = Clipboard(
@@ -1444,7 +1481,7 @@ class TestFileListDetection:
         with (
             patch("input.clipboard._base.paste", side_effect=dynamic_paste),
             patch(
-                "input.clipboard._base.paste_file_list", side_effect=dynamic_file_list
+                "input.clipboard._base.paste_paths", side_effect=dynamic_file_list
             ),
         ):
             listener = Clipboard(
@@ -1464,3 +1501,93 @@ class TestFileListDetection:
             assert len(text_changes) >= 1
             assert len(file_changes) >= 1
             assert file_changes[0][0] == "/home/user/doc.pdf"
+
+
+# ============================================================================
+# Own writes are never reported as changes
+# ============================================================================
+# The server forwards what a client sends to the other clients, so a write
+# reported back as a local change would bounce between them.
+
+
+@pytest.mark.anyio
+class TestOwnWritesAreNotChanges:
+    @staticmethod
+    def make_clipboard():
+        changes: list[str] = []
+
+        async def on_change(content, content_type):
+            changes.append(content)
+
+        return clipboard_base.Clipboard(
+            on_change=on_change, poll_interval=0.01
+        ), changes
+
+    @staticmethod
+    async def copy_locally_and_stop(clipboard, system, changes):
+        """A local copy is reported (control), then polling stops."""
+        system["text"] = "copied here"
+        try:
+            for _ in range(100):
+                if changes:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            await clipboard.stop()
+
+    async def test_a_write_is_not_reported(self, system_clipboard):
+        clipboard, changes = self.make_clipboard()
+        await clipboard.start()
+        await asyncio.sleep(0.05)
+        await clipboard.set_clipboard("from-server")
+        await asyncio.sleep(0.1)
+        await self.copy_locally_and_stop(clipboard, system_clipboard, changes)
+
+        assert changes == ["copied here"]
+
+    async def test_a_write_during_the_first_read_is_not_reported(
+        self, system_clipboard
+    ):
+        clipboard, changes = self.make_clipboard()
+        system_clipboard["paste_gate"].clear()
+        await clipboard.start()
+        await asyncio.sleep(0.02)  # the first read holds the old value
+        write = asyncio.ensure_future(clipboard.set_clipboard("from-server"))
+        await asyncio.sleep(0.02)
+        system_clipboard["paste_gate"].set()
+        await write
+        await asyncio.sleep(0.1)
+        await self.copy_locally_and_stop(clipboard, system_clipboard, changes)
+
+        assert changes == ["copied here"]
+
+    async def test_a_write_during_a_poll_is_not_reported(self, system_clipboard):
+        clipboard, changes = self.make_clipboard()
+        await clipboard.start()
+        await asyncio.sleep(0.05)
+        system_clipboard["paste_gate"].clear()
+        await asyncio.sleep(0.03)  # a poll holds the old value
+        write = asyncio.ensure_future(clipboard.set_clipboard("from-server"))
+        await asyncio.sleep(0.02)
+        system_clipboard["paste_gate"].set()
+        await write
+        await asyncio.sleep(0.1)
+        await self.copy_locally_and_stop(clipboard, system_clipboard, changes)
+
+        assert changes == ["copied here"]
+
+    async def test_a_poll_before_a_write_returns_does_not_report_it(
+        self, system_clipboard
+    ):
+        clipboard, changes = self.make_clipboard()
+        await clipboard.start()
+        await asyncio.sleep(0.05)
+        system_clipboard["copy_gate"].clear()
+        write = asyncio.ensure_future(clipboard.set_clipboard("from-server"))
+        await asyncio.sleep(0.05)  # in the system, copy not returned: polls run
+        system_clipboard["copy_gate"].set()
+        await write
+        await asyncio.sleep(0.1)
+        await self.copy_locally_and_stop(clipboard, system_clipboard, changes)
+
+        assert changes == ["copied here"]

@@ -19,14 +19,26 @@
 #
 
 import asyncio
+import contextlib
 import errno
 import socket
 import sys
+import threading
 
-from typing import Optional, Dict, List, Tuple, Callable, Awaitable
+from typing import (
+    TYPE_CHECKING,
+    Optional,
+    Dict,
+    List,
+    Tuple,
+    Callable,
+    Awaitable,
+    Collection,
+)
 
 from config import ApplicationConfig, ServerConfig
-from model.client import ClientObj, ClientsManager
+from model.client import ClientObj, ClientsManager, ScreenPosition
+from model.placement import Placement
 from event.bus import AsyncEventBus
 from event.notification import (
     NotificationEvent,
@@ -36,7 +48,9 @@ from event.notification import (
     ClientConnectedEvent as ClientConnectedNotification,
     ClientDisconnectedEvent as ClientDisconnectedNotification,
     ConfigSavedEvent,
+    InputConsentEvent,
     MonitorTopologyChangedEvent,
+    LayoutStatusChangedEvent,
     OtpGeneratedEvent,
     PairingRequestEvent,
     StreamEnabledEvent,
@@ -47,12 +61,14 @@ from event import (
     BusEventType,
     ClientConnectedEvent,
     ClientDisconnectedEvent,
+    ClientInputConsentEvent,
     ClientLayoutUpdatedEvent,
     ClientMonitorsUpdatedEvent,
     ClientStreamReconnectedEvent,
 )
 
 from network.connection.server import ConnectionHandler
+from network.connection.streams import Connections
 from network.stream.handler.server import (
     UnidirectionalStreamHandler,
     BidirectionalStreamHandler,
@@ -61,27 +77,30 @@ from network.stream.handler.server import (
 from network.stream import StreamType
 from network.stream.handler import StreamHandler
 
-from command import CommandHandler
+from command import ServerCommandHandler
 
 from input.cursor import CursorHandlerWorker
 from input.mouse import ServerMouseListener, ServerMouseController
 from input.keyboard import ServerKeyboardListener
 from input.clipboard import ClipboardListener, ClipboardController
 
-from utils import BackgroundTasks, UIDGenerator
+from utils import BackgroundTasks
 from utils.metrics import PerformanceMonitor
 from utils.net import (
-    MissingIpError,
-    get_local_ip,
-    invalidate_local_ip_cache,
+    is_bind_all,
     list_local_interfaces_async,
+    resolve_advertise_addresses,
 )
-from utils.crypto import CertificateManager
+from utils.crypto.identity import DeviceIdentity
 from utils.crypto.sharing import CertificateSharing
+from utils.crypto.trust import ROLE_CLIENT, TrustStore
 
 from utils.logging import get_logger
 
 from . import ServiceDiscovery
+
+if TYPE_CHECKING:
+    from utils.screen import LayoutResolution
 
 
 class ServerStartError(Exception):
@@ -128,14 +147,9 @@ class Server:
 
         self._load_authorized_clients()
 
-        self._cert_manager = CertificateManager(
-            cert_dir=self.app_config.get_certificate_path()
-        )
+        self._identity = DeviceIdentity(self.app_config.get_certificate_path())
+        self._trust = TrustStore(self.app_config.get_certificate_path())
         self._cert_sharing: Optional[CertificateSharing] = None
-        # UIDs already handed out at pairing but not yet in the allowlist (the
-        # client is added at connection-approval time). Guards uniqueness across
-        # concurrent pairings.
-        self._issued_uids: set[str] = set()
 
         # Interface enumeration taken once per start / advertise refresh and
         # shared between the certificate SAN and the mDNS record, so the two
@@ -146,20 +160,23 @@ class Server:
         self._advertised_addresses: List[str] = []
         self._advertise_watch_task: Optional[asyncio.Task] = None
 
-        self.certfile, self.keyfile = None, None
-        if self.config.ssl_enabled:
-            try:
-                self.certfile, self.keyfile = self._setup_certificates()
-            except Exception as e:
-                # Construction must never fail
-                self._logger.error(
-                    "Deferring SSL certificate setup to server start",
-                    error=str(e),
-                )
+        # The identity exists before the first start, so the GUI can show it.
+        try:
+            self._identity.ensure()
+            self.config.uid = self._identity.device_id
+        except OSError as e:
+            # Construction must never fail
+            self._logger.error(
+                "Deferring device identity setup to server start", error=str(e)
+            )
 
         self.event_bus = AsyncEventBus()
 
         self._stream_handlers: Dict[int, StreamHandler] = {}
+        # Open connections by device id: the connection handler writes it,
+        # the stream handlers read it. Both are rebuilt at every start; stop
+        # empties it (every client is disconnected).
+        self._connections: Connections = Connections()
         self._components = {}
         self._running = False
 
@@ -191,12 +208,22 @@ class Server:
         self.MONITOR_WATCH_INTERVAL = 2.0
         self._bg_tasks = BackgroundTasks()
 
-        # Per-uid asyncio.Lock used to serialize the four paths that mutate
-        # the same client's placements/monitors: set_client_layout,
-        # _on_client_monitors_updated, _reconcile_layouts_with_monitors,
-        # CLIENT_LAYOUT_UPDATED handlers. Locks are created lazily on first
-        # access via ``_lock_for`` and dropped when the client is removed.
+        # Per-uid asyncio.Lock used to serialize the paths that mutate the
+        # same client's placements/monitors: set_client_layout,
+        # _on_client_monitors_updated, _on_client_connected. Locks are created
+        # lazily on first access via ``_lock_for`` and dropped when the client
+        # is removed.
         self._client_locks: Dict[str, asyncio.Lock] = {}
+        self._reset_layout_state()
+
+    def _reset_layout_state(self) -> None:
+        """No layout in force yet: the first resolution publishes every client."""
+        # ``_layout_lock`` is always taken after a per-client lock, never before.
+        self._layout_lock = asyncio.Lock()
+        self._layout_resolution: Optional["LayoutResolution"] = None
+        self._layout_acked_id: Optional[str] = None
+        # Server monitors the bindings in force were computed against.
+        self._layout_monitors_signature: Optional[tuple] = None
 
     @property
     def clients_manager(self) -> ClientsManager:
@@ -242,27 +269,15 @@ class Server:
             self._logger.error("Error saving configuration", error=str(e))
             return False
 
-    async def load_config(self) -> bool:
-        try:
-            if await self.config.load():
-                self._load_authorized_clients()
-                self._logger.set_level(self.config.log_level)
-                self._logger.info("Configuration loaded successfully")
-                return True
-            else:
-                self._logger.warning("Configuration file not found")
-                return False
-        except Exception as e:
-            self._logger.error("Error loading configuration", error=str(e))
-            return False
-
     def enable_ssl(self) -> bool:
         """Enable SSL on next start. Caller must save config manually."""
         try:
-            self.certfile, self.keyfile = self._setup_certificates()
-        except Exception:
+            self._identity.ensure()
+        except OSError:
             self.config.disable_ssl()
-            self._logger.error("Failed to setup SSL certificates, cannot enable SSL")
+            self._logger.error(
+                "Failed to set up the device identity, cannot enable SSL"
+            )
             return False
 
         self.config.enable_ssl()
@@ -271,204 +286,45 @@ class Server:
 
     def disable_ssl(self) -> None:
         """Disable SSL on next start. Caller must save config manually."""
-        self.certfile = None
-        self.keyfile = None
         self.config.disable_ssl()
         self._logger.info("SSL disabled for server connections")
 
-    def _setup_certificates(self) -> Tuple[str, str]:
+    def _ensure_identity(self) -> bool:
+        """Create the device identity if needed. False when it cannot be stored."""
         try:
-            if not self._cert_manager.certificates_exist():
-                self._logger.warning(
-                    "SSL certificates not found, generating new ones..."
-                )
-                hostname = socket.gethostname()
-                addresses = self.config.get_advertise_addresses(self._iface_snapshot)
-                if not addresses:
-                    # get_advertise_addresses never raises, so this is the only
-                    # path left that can surface MissingIpError - and callers
-                    # (and tests) rely on that exception to distinguish "the
-                    # machine is offline" from "certificates are broken".
-                    addresses = [get_local_ip()]
-
-                if not self._cert_manager.generate_ca():
-                    raise RuntimeError("Failed to generate CA certificate")
-                if not self._cert_manager.generate_server_certificate(
-                    hostname, [*addresses, "localhost", "127.0.0.1"]
-                ):
-                    raise RuntimeError("Failed to generate server SSL certificate")
-
-                certfile, keyfile = self._cert_manager.get_server_credentials()
-                if not certfile or not keyfile:
-                    raise RuntimeError("Failed to generate SSL certificates")
-
-                self._logger.info("SSL certificates generated successfully")
-                return certfile, keyfile
-            else:
-                # Certificates already exist. The leaf cert bakes the machine's
-                # IP into its SAN; if the IP changed (e.g. DHCP rebind, network
-                # switch) the old SAN no longer matches and clients fail TLS
-                # verification with "IP address mismatch". Re-issue ONLY the leaf
-                # (signed by the same, unchanged CA) so already-paired clients
-                # keep trusting us with no re-pairing required.
-                self._reissue_server_cert_if_ip_changed()
-
-                certfile, keyfile = self._cert_manager.get_server_credentials()
-                if not certfile or not keyfile:
-                    raise RuntimeError("SSL certificates found but failed to load")
-
-                self._logger.info("SSL certificates found and loaded")
-                return certfile, keyfile
-        except Exception as e:
-            self._logger.error("Error setting up SSL certificates", error=str(e))
-            raise
-
-    def _reissue_server_cert_if_ip_changed(self) -> None:
-        """Re-issue the server leaf cert when an advertised IP left its SAN.
-
-        Keeps the CA intact (clients stay paired) and unions the advertised
-        addresses with the SANs already present, so a client still dialing the
-        old IP mid-reconnect keeps validating until mDNS retargets it.
-
-        The test is set containment, not "is the default-route IP present": on
-        a multi-homed host that one address is already in the SAN, so a
-        single-value check would never fire and the address the admin actually
-        selected would never be covered.
-        """
-        # Force a fresh lookup: the 30s TTL cache may still hold the pre-change
-        # IP right after a network event.
-        invalidate_local_ip_cache()
-        addresses = self.config.get_advertise_addresses(self._iface_snapshot)
-        if not addresses:
-            try:
-                addresses = [get_local_ip(force_refresh=True)]
-            except MissingIpError as e:
-                # No usable address right now (machine offline). The existing
-                # certificates stay valid for whenever the network comes back —
-                # never discard them over a failed probe.
-                self._logger.warning(
-                    "Skipping certificate SAN check, local IP unavailable",
-                    error=str(e),
-                )
-                return
-
-        san_ips, san_dns = self._cert_manager.get_server_cert_san()
-        missing = [ip for ip in addresses if ip not in san_ips]
-        if not missing:
-            return
-
-        hostname = socket.gethostname()
-        # Preserve existing SAN entries (old IPs + any DNS names) and add the
-        # advertised addresses and localhost, de-duplicated while keeping order.
-        # generate_server_certificate() always re-adds ``hostname`` as a DNS
-        # name, and classifies each remaining entry as an IP or, on failure, a
-        # DNS name (so preserved hostnames stay valid).
-        extra_names: list[str] = []
-        for name in [*san_ips, *san_dns, *addresses, "localhost", "127.0.0.1"]:
-            if name != hostname and name not in extra_names:
-                extra_names.append(name)
-
-        self._logger.warning(
-            "Advertised address not covered by certificate SAN, re-issuing leaf",
-            missing_ips=missing,
-            advertised=addresses,
-            previous_san_ips=san_ips,
-            new_san_names=extra_names,
-        )
-
-        if not self._cert_manager.generate_server_certificate(
-            hostname, extra_names, force=True
-        ):
-            self._logger.error("Failed to re-issue server certificate after IP change")
-
-    def _generate_unique_client_uid(self) -> str:
-        """Mint a client UID not used by any authorized or just-issued client.
-
-        The client never chooses its own UID: the server assigns it here at
-        pairing time so an attacker cannot obtain a certificate bound to another
-        client's identity.
-        """
-        while True:
-            uid = UIDGenerator.generate_uid(self.config.uid or "server")
-            if uid in self._issued_uids:
-                continue
-            if self.clients_manager.get_client(uid=uid) is not None:
-                continue
-            return uid
-
-    def _sign_client_csr_assigning(self, csr_pem: bytes) -> Optional[bytes]:
-        """CSR-signer wired into the pairing flow.
-
-        Ignores the CN requested in the CSR and stamps a fresh, server-assigned
-        UID into the issued certificate. Returns the signed cert PEM, or None.
-        """
-        uid = self._generate_unique_client_uid()
-        cert = self._cert_manager.sign_client_csr(csr_pem, uid=uid)
-        if cert is not None:
-            self._issued_uids.add(uid)
-            self._logger.info("Issued client certificate", assigned_uid=uid)
-        return cert
-
-    async def start_pairing_service(
-        self,
-        host: Optional[str] = None,
-        port: Optional[int] = None,
-    ) -> bool:
-        """Start the always-on pairing/cert-sharing listener.
-
-        While running, clients can send ``REQUEST_PAIRING`` (server
-        auto-generates an OTP shown on the admin GUI) and
-        ``GET_CERTIFICATE`` (download the encrypted CA bundle once an
-        OTP is active). Idempotent.
-        """
-        if not self._cert_manager.certificates_exist():
-            self._logger.warning(
-                "No certificates available, skipping pairing service start"
-            )
+            self._identity.ensure()
+        except OSError as e:
+            self._logger.error("Cannot set up the device identity", error=str(e))
             return False
-
-        if self._cert_sharing and self._cert_sharing.is_sharing_active():
-            # Refresh the callback in case it changed since last start.
-            self._cert_sharing.set_pairing_request_callback(self._on_pairing_requested)
-            return True
-
-        cert_data = self._cert_manager.load_ca_data()
-        if not cert_data:
-            self._logger.error("Failed to load CA certificate data")
-            return False
-
-        bind_host = host if host is not None else "0.0.0.0"
-        # Pairing port precedence: explicit arg, config override, legacy
-        # "port - 2" convention. Centralised so server.py and mDNS agree.
-        bind_port = port if port is not None else self.config.get_pairing_port()
-        self._cert_sharing = CertificateSharing(
-            cert_data=cert_data,
-            host=bind_host,
-            port=bind_port,
-            timeout=30,
-            pairing_request_callback=self._on_pairing_requested,
-            csr_signer=self._sign_client_csr_assigning,
-        )
-
-        ok = await self._cert_sharing.start_service()
-        if not ok:
-            self._logger.error("Failed to start pairing service")
-            self._cert_sharing = None
-            return False
-
-        actual = self._cert_sharing.get_actual_port()
-        if actual is not None and actual != bind_port:
-            self._logger.info(
-                f"Pairing service bound to fallback port {actual} "
-                f"(preferred {bind_port} was occupied)"
-            )
         return True
 
-    def get_pairing_actual_port(self) -> Optional[int]:
-        """Port the pairing listener actually bound to (after fallback), or None."""
+    async def start_pairing_service(self) -> bool:
+        """Serve pairing on the data port, through its pairing channel.
+
+        Clients send ``REQUEST_PAIRING`` (an OTP shows up on the admin GUI)
+        and ``PAIR_DEVICE`` (prove the OTP and exchange device certificates).
+        Needs the connection handler running in TLS mode. Idempotent.
+        """
+        if self.connection_handler is None or not self._ensure_identity():
+            return False
         if self._cert_sharing is None:
-            return None
-        return self._cert_sharing.get_actual_port()
+            self._cert_sharing = CertificateSharing(
+                self._identity,
+                self._trust,
+                pairing_request_callback=self._on_pairing_requested,
+                paired_callback=self._on_device_paired,
+            )
+        self._cert_sharing.start()
+        self.connection_handler.set_pairing_handler(self._cert_sharing.handle)
+        return True
+
+    def get_security_info(self) -> Dict[str, object]:
+        """What the GUI shows in the Security section."""
+        return {
+            **self._identity.describe(),
+            "ssl_enabled": self.config.ssl_enabled,
+            "paired_clients": self._trust.count(ROLE_CLIENT),
+        }
 
     async def _on_pairing_requested(self, info: Dict[str, str]) -> None:
         """Bridge a pairing request from CertificateSharing into notifications.
@@ -500,6 +356,12 @@ class Server:
                 OtpGeneratedEvent(otp=otp, timeout=timeout_val)
             )
 
+    async def _on_device_paired(self, device_id: str, peer_ip: str) -> None:
+        """A client was pinned: the running listener must trust it now."""
+        self._logger.info("Client paired", device_id=device_id, peer_ip=peer_ip)
+        if self.connection_handler is not None:
+            self.connection_handler.reload_trust()
+
     async def _on_client_rejected(
         self,
         peer_ip: str,
@@ -523,325 +385,159 @@ class Server:
             )
         )
 
-    async def share_certificate(
-        self,
-        host: str = "0.0.0.0",
-        port: Optional[int] = None,
-        timeout: int = 30,
-    ) -> Tuple[bool, Optional[str]]:
-        """Start or refresh certificate sharing with an OTP.
+    async def share_certificate(self, timeout: int = 30) -> Tuple[Optional[str], int]:
+        """Show an OTP for pairing, reusing the active one if any.
 
-        If the always-on pairing service is running, refreshes the OTP
-        in place. Otherwise falls back to the legacy one-shot flow.
+        Returns the OTP and the seconds it is still valid: a reused OTP
+        keeps its expiry, so the remaining time is not ``timeout``.
         """
-        if not self._cert_manager.certificates_exist():
-            self._logger.error("No certificates available to share")
-            return False, None
+        if self._cert_sharing is None or not self._cert_sharing.is_active():
+            self._logger.warning("Pairing needs the server running with TLS")
+            return None, 0
+        otp, remaining = await self._cert_sharing.ensure_active_otp(timeout=timeout)
+        if otp is None:
+            return None, 0
+        self._logger.info("OTP ready", valid_seconds=remaining)
+        return otp, remaining
 
-        bind_port = port if port is not None else self.config.get_pairing_port()
-
-        # Fast path: pairing service already up - just refresh the OTP.
-        if self._cert_sharing and self._cert_sharing.is_sharing_active():
-            otp, remaining = await self._cert_sharing.ensure_active_otp(timeout=timeout)
-            if otp:
-                self._logger.info(
-                    f"Refreshed OTP via pairing service (valid {remaining}s)"
-                )
-                return True, otp
-            return False, None
-
-        try:
-            cert_data = self._cert_manager.load_ca_data()
-
-            if not cert_data:
-                self._logger.error("Failed to load CA certificate data")
-                return False, None
-
-            self._cert_sharing = CertificateSharing(
-                cert_data=cert_data,
-                host=host,
-                port=bind_port,
-                timeout=timeout,
-                pairing_request_callback=self._on_pairing_requested,
-                csr_signer=self._sign_client_csr_assigning,
-            )
-
-            success, otp = await self._cert_sharing.start_sharing()
-
-            if success and otp:
-                return True, otp
-            else:
-                self._logger.error("Failed to start certificate sharing")
-                return False, None
-
-        except Exception as e:
-            self._logger.error("Error starting certificate sharing", error=str(e))
-            return False, None
-
-    async def stop_cert_sharing(self):
-        if self._cert_sharing:
-            await self._cert_sharing.stop_sharing()
-            self._logger.info("Certificate sharing stopped")
-
-    def get_sharing_otp(self) -> Optional[str]:
-        if self._cert_sharing:
-            return self._cert_sharing.get_otp()
-        return None
-
-    def is_cert_sharing_active(self) -> bool:
-        return self._cert_sharing is not None and self._cert_sharing.is_sharing_active()
-
-    async def add_client(
-        self,
-        ip_addresses: Optional[list[str] | str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        auto_save: bool = True,
-    ) -> ClientObj:
-        """Add a client to the authorized list.
-
-        ``screen_position`` is optional; ``None`` leaves the client
-        unplaced (admin positions its monitors via the Layout Editor).
-        Legacy values are stored verbatim and feed the synthesis shim
-        in :meth:`ClientObj.get_effective_placements`.
-        """
-        try:
-            client = self.config.add_client(
-                ip_addresses=ip_addresses,
-                hostname=hostname,
-                screen_position=screen_position,
-            )
-
-            if auto_save:
-                await self.save_config()
-
-            placement_hint = (
-                f"at position {screen_position}" if screen_position else "(unplaced)"
-            )
-            self._logger.info(
-                f"Added client {ip_addresses if ip_addresses else hostname} "
-                f"{placement_hint}"
-            )
-            return client
-        except ValueError as ve:
-            self._logger.error("Error adding client", error=str(ve))
-            raise
-
-    async def remove_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-        auto_save: bool = True,
-    ) -> bool:
-        """Remove a client from the authorized list."""
-        client = self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=screen_position,
-        )
-        if client:
-            if self._running and self.connection_handler is not None:
+    async def remove_client(self, uid: str, auto_save: bool = True) -> bool:
+        """Remove a client: its configuration and the client role of its pin."""
+        client = self.config.get_client(uid=uid)
+        if client is None:
+            return False
+        # Only the client role: a device that is also our server stays pinned,
+        # and connecting as a client again goes through approval.
+        self._trust.revoke(uid, ROLE_CLIENT)
+        if self.connection_handler is not None:
+            self.connection_handler.reload_trust()
+            if self._running:
                 await self.connection_handler.force_disconnect_client(client)
-            self.config.remove_client(client=client)
-            # Drop the per-uid lock so it doesn't grow unbounded across
-            # add/remove cycles. Safe: no other coroutine should hold a
-            # reference to this lock after remove.
-            self._client_locks.pop(client.uid or "", None)
+        self.config.remove_client(client=client)
+        # Drop the per-uid lock so it doesn't grow unbounded across
+        # add/remove cycles. Safe: no other coroutine should hold a
+        # reference to this lock after remove.
+        self._client_locks.pop(uid, None)
 
-            if auto_save:
-                await self.save_config()
+        if auto_save:
+            await self.save_config()
 
-            net_id = uid or ip_address or hostname or screen_position
-            self._logger.info("Removed client", net_id=net_id)
-            return True
-        return False
+        self._logger.info("Removed client", uid=uid)
+        return True
 
     def get_clients(self) -> list[ClientObj]:
         return self.config.get_clients()
 
-    def get_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-    ) -> Optional[ClientObj]:
-        return self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=screen_position,
-        )
+    def get_client(self, uid: str) -> Optional[ClientObj]:
+        return self.config.get_client(uid=uid)
 
     async def set_client_layout(
         self,
-        placements: list[dict],
-        uid: Optional[str] = None,
-        hostname: Optional[str] = None,
-        ip_address: Optional[str] = None,
+        uid: str,
+        placements: list[dict | Placement],
         auto_save: bool = True,
     ) -> ClientObj:
-        """Replace the multi-monitor placements of one client.
+        """Replace the multi-monitor placements of one client: ``set_layout`` for one."""
+        return (await self.set_layout({uid: placements}, auto_save))[0]
 
-        Validates positive width/height and no overlap (self, with the
-        server's monitors, or with other clients' placements). On
-        success, persists and hot-reloads the mouse listener's routing
-        cache via CLIENT_LAYOUT_UPDATED.
+    async def set_layout(
+        self, layout: dict[str, list[dict | Placement]], auto_save: bool = True
+    ) -> list[ClientObj]:
+        """Replace the placements of several clients, validated as the final picture.
+
+        Each client is checked against the others of the batch in their new
+        state, plus the layout in force and the intent of everyone else. All
+        are committed with one save and one resolution, or none is.
         """
-        client = self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-        )
-        if not client:
-            raise ValueError(
-                f"Client [uid={uid}, ip={ip_address}, host={hostname}] not found"
-            )
+        from utils.screen import find_violations
 
-        async with self._lock_for(client.uid):
-            return await self._set_client_layout_locked(client, placements, auto_save)
+        clients: list[ClientObj] = []
+        for uid in sorted(layout):
+            client = self.config.get_client(uid=uid)
+            if not client:
+                raise ValueError(f"Client {uid} not found")
+            clients.append(client)
 
-    async def _set_client_layout_locked(
-        self, client: ClientObj, placements: list[dict], auto_save: bool
-    ) -> ClientObj:
-        # ------------------------------------------------------------------
-        # Validation
-        # ------------------------------------------------------------------
-        from utils.screen import Screen
+        async with contextlib.AsyncExitStack() as stack:
+            # Locks in uid order, so two batches cannot deadlock.
+            for client in clients:
+                await stack.enter_async_context(self._lock_for(client.uid))
 
-        normalized: list[dict] = []
-        for raw in placements or []:
-            try:
-                width = int(raw["width"])
-                height = int(raw["height"])
-            except (KeyError, TypeError, ValueError):
-                raise ValueError(f"Placement missing width/height: {raw!r}")
-            if width <= 0 or height <= 0:
-                raise ValueError(f"Placement has non-positive size: {raw!r}")
-            normalized.append(
-                {
-                    "client_monitor_id": int(raw.get("client_monitor_id", 0)),
-                    "workspace_x": int(raw.get("workspace_x", 0)),
-                    "workspace_y": int(raw.get("workspace_y", 0)),
-                    "width": width,
-                    "height": height,
-                }
-            )
-
-        def _rects_overlap(a: dict, b: dict) -> bool:
-            ax2 = a["workspace_x"] + a["width"]
-            ay2 = a["workspace_y"] + a["height"]
-            bx2 = b["workspace_x"] + b["width"]
-            by2 = b["workspace_y"] + b["height"]
-            return not (
-                ax2 <= b["workspace_x"]
-                or bx2 <= a["workspace_x"]
-                or ay2 <= b["workspace_y"]
-                or by2 <= a["workspace_y"]
-            )
-
-        # Self-overlap.
-        for i, a in enumerate(normalized):
-            for b in normalized[i + 1 :]:
-                if _rects_overlap(a, b):
-                    raise ValueError(
-                        f"Placements of {client.get_net_id()} overlap each other: "
-                        f"{a} vs {b}"
-                    )
-
-        # Overlap with server monitors.
-        try:
-            server_monitors = Screen.get_monitors_cached()
-        except Exception:
-            server_monitors = []
-        for m in server_monitors:
-            sm = {
-                "workspace_x": m.min_x,
-                "workspace_y": m.min_y,
-                "width": m.max_x - m.min_x,
-                "height": m.max_y - m.min_y,
+            server_monitors = self._server_monitors()
+            if not server_monitors:
+                raise ValueError("Server monitors unknown: cannot validate the layout")
+            split = {
+                c.uid: self._normalize_client_layout(c, layout[c.uid], server_monitors)
+                for c in clients
             }
-            for p in normalized:
-                if _rects_overlap(p, sm):
+            # Ghosts are no obstacle, as in the resolver.
+            batch = {uid: active for uid, (active, _) in split.items()}
+            for client in clients:
+                # Every active placement must share an edge with the server: a
+                # chain through another client monitor has no way back.
+                violations = find_violations(
+                    batch[client.uid],
+                    server_monitors,
+                    self._layout_obstacles(client.uid, overrides=batch),
+                )
+                if violations:
                     raise ValueError(
-                        f"Placement {p} overlaps server monitor #{m.monitor_id}"
+                        f"{client.get_net_id()}: "
+                        f"{violations[0].describe(self._client_names())}"
                     )
 
-        # Server-adjacency rule: every client monitor must abut at least
-        # one server monitor on a shared edge. Chained client-only hops
-        # (A↔server, B↔A but B not touching the server) are forbidden
-        # because the cursor's reverse routing has nowhere to land back
-        # to the server when it leaves B's outer edge.
-        if server_monitors and normalized:
-            from utils.screen import compute_edge_bindings
+            # Commit.
+            for client in clients:
+                active, ghosts = split[client.uid]
+                client.placements = active + ghosts
+                self.clients_manager.update_client(client)
+            self._logger.info(
+                "Layout set",
+                placements={
+                    c.get_net_id() or c.uid: len(c.placements) for c in clients
+                },
+            )
+            if auto_save and clients:
+                await self.save_config()
 
-            for p in normalized:
-                try:
-                    bindings = compute_edge_bindings(p, server_monitors)
-                except Exception:
-                    bindings = []
-                if not bindings:
-                    raise ValueError(
-                        f"Placement for client_monitor_id={p['client_monitor_id']} "
-                        f"is not adjacent to any server monitor. Every client "
-                        f"placement must share at least one edge with the server."
-                    )
+            # Hot-reload the listener's routing cache so the new placements
+            # take effect on the next crossing, without forcing a reconnect.
+            if clients:
+                await self._resolve_and_publish_layout(
+                    "save", server_monitors, force_uids=[c.uid for c in clients]
+                )
+        return clients
 
-        # Overlap with OTHER clients' placements. Compare on uid (stable identity)
-        # rather than net_id (hostname/ip), which collides between distinct clients
-        # behind the same NAT or sharing a hostname.
-        for other in self.config.get_clients():
-            if client.uid and other.uid and other.uid == client.uid:
-                continue
-            if (
-                not client.uid or not other.uid
-            ) and other.get_net_id() == client.get_net_id():
-                continue
-            for op in other.placements:
-                op_norm = {
-                    "workspace_x": int(op.get("workspace_x", 0)),
-                    "workspace_y": int(op.get("workspace_y", 0)),
-                    "width": int(op.get("width", 0)),
-                    "height": int(op.get("height", 0)),
-                }
-                if op_norm["width"] <= 0 or op_norm["height"] <= 0:
-                    continue
-                for p in normalized:
-                    if _rects_overlap(p, op_norm):
-                        raise ValueError(
-                            f"Placement {p} overlaps {other.get_net_id()}'s "
-                            f"placement {op_norm}"
-                        )
+    def _normalize_client_layout(
+        self, client: ClientObj, placements: list[dict | Placement], server_monitors
+    ) -> tuple[list[Placement], list[Placement]]:
+        """Parse, check and fit one client's placements: (active, ghosts).
 
-        # Commit.
-        client.placements = normalized
-        self.clients_manager.update_client(client)
-        if auto_save:
-            await self.save_config()
+        The same rules as the resolver, but strict. Overlaps are checked by the caller.
+        """
+        from utils.screen import IssueKind, fit_placements, inactive_reason
 
-        # Hot-reload the listener's routing cache so the new placements
-        # take effect on the next crossing, without forcing a reconnect.
-        edge_bindings = [
-            eb.to_dict() for eb in client.get_edge_bindings(server_monitors)
-        ]
-        intra_client_bindings = client.get_intra_client_bindings(server_monitors)
-        await self.event_bus.dispatch(
-            event_type=BusEventType.CLIENT_LAYOUT_UPDATED,
-            data=ClientLayoutUpdatedEvent(
-                client_uid=client.uid,
-                edge_bindings=edge_bindings,
-                intra_client_bindings=intra_client_bindings,
-            ),
-        )
+        try:
+            incoming = [Placement.coerce(raw) for raw in placements or []]
+        except ValueError as e:
+            raise ValueError(f"{client.get_net_id()}: {e}") from None
+        ids = [p.client_monitor_id for p in incoming]
+        dup = next((m for m in ids if ids.count(m) > 1), None)
+        if dup is not None:
+            raise ValueError(f"Monitor {dup} of {client.get_net_id()} is placed twice")
 
-        self._logger.info(
-            f"Set layout for client {client.get_net_id()}: "
-            f"{len(normalized)} placement(s)"
-        )
-        return client
+        stored = {p.client_monitor_id: p for p in client.placements}
+        active: list[Placement] = []
+        ghosts: list[Placement] = []
+        for p in incoming:
+            reason = inactive_reason(p, client.monitor_ids, server_monitors)
+            # A missing client monitor is always kept; a detached one only as it was saved.
+            if reason is IssueKind.UNKNOWN_MONITOR or (
+                reason is IssueKind.DETACHED and stored.get(p.client_monitor_id) == p
+            ):
+                ghosts.append(p)
+            else:
+                active.append(p)
+        return fit_placements(active, client.monitors, server_monitors), ghosts
 
     @staticmethod
     def _monitors_signature(monitors) -> tuple:
@@ -865,123 +561,6 @@ class Server:
             )
         sig.sort()
         return tuple(sig)
-
-    async def _reconcile_layouts_with_monitors(
-        self,
-        server_monitors,
-        notify: bool = True,
-    ) -> list[dict]:
-        """Drop client placements that no longer touch any server monitor.
-
-        Returns a list of orphan descriptors (one per dropped placement)
-        so the GUI can show the admin which placements went away. When
-        ``notify`` is True the bus is also re-dispatched per affected
-        client so the mouse listener's edge-binding cache stays in sync.
-        """
-        from utils.screen import compute_edge_bindings
-
-        orphans: list[dict] = []
-
-        # Snapshot the client list once so add/remove churn during iteration
-        # doesn't trip us up. We acquire the per-client lock for each section
-        # (never two at once) to keep set_client_layout / monitor updates
-        # from racing against this reconciliation.
-        for client in list(self.config.get_clients()):
-            try:
-                async with asyncio.timeout(5.0):
-                    async with self._lock_for(client.uid):
-                        await self._reconcile_single_client(
-                            client,
-                            server_monitors,
-                            notify,
-                            orphans,
-                            compute_edge_bindings,
-                        )
-            except asyncio.TimeoutError:
-                self._logger.warning(
-                    f"Reconciliation timeout for client {client.get_net_id()} "
-                    f"(uid={client.uid}); skipping"
-                )
-
-        if orphans:
-            try:
-                await self.save_config()
-            except Exception as e:
-                self._logger.warning(
-                    "Failed to persist layout reconciliation", error=str(e)
-                )
-
-        return orphans
-
-    async def _reconcile_single_client(
-        self,
-        client: ClientObj,
-        server_monitors,
-        notify: bool,
-        orphans: list[dict],
-        compute_edge_bindings,
-    ) -> None:
-        placements = list(client.placements or [])
-        if not placements:
-            return
-
-        # Server-adjacency rule: every placement must touch a server
-        # monitor on at least one edge. Chained client-only hops are
-        # rejected here so the cursor's return path back to the
-        # server is well-defined for every placed monitor.
-        kept: list[dict] = []
-        dropped: list[dict] = []
-        for p in placements:
-            try:
-                bindings = compute_edge_bindings(p, server_monitors)
-            except Exception:
-                bindings = []
-            if bindings:
-                kept.append(p)
-            else:
-                dropped.append(p)
-
-        if not dropped:
-            return
-
-        for p in dropped:
-            orphans.append(
-                {
-                    "client_uid": client.uid,
-                    "client_net_id": client.get_net_id(),
-                    "placement": dict(p),
-                }
-            )
-
-        client.placements = kept
-        try:
-            self.clients_manager.update_client(client)
-        except Exception as e:
-            self._logger.warning(
-                f"Failed to persist pruned layout for {client.get_net_id()} ({e})"
-            )
-
-        if notify and client.is_connected:
-            try:
-                edge_bindings = [
-                    eb.to_dict() for eb in client.get_edge_bindings(server_monitors)
-                ]
-                intra_client_bindings = client.get_intra_client_bindings(
-                    server_monitors
-                )
-                await self.event_bus.dispatch(
-                    event_type=BusEventType.CLIENT_LAYOUT_UPDATED,
-                    data=ClientLayoutUpdatedEvent(
-                        client_uid=client.uid,
-                        edge_bindings=edge_bindings,
-                        intra_client_bindings=intra_client_bindings,
-                    ),
-                )
-            except Exception as e:
-                self._logger.warning(
-                    f"Failed to refresh bindings for "
-                    f"{client.get_net_id()} after monitor change ({e})"
-                )
 
     async def _monitor_watch_loop(self) -> None:
         """Background poller that surfaces server-monitor topology changes.
@@ -1020,23 +599,20 @@ class Server:
                     f"{len(monitors)} monitor(s) now connected"
                 )
                 # Refresh the mouse layer's cached local geometry BEFORE
-                # reconciling: the listener/controller re-read Screen, so
-                # the CLIENT_LAYOUT_UPDATED that reconciliation dispatches
+                # resolving: the listener/controller re-read Screen, so
+                # the CLIENT_LAYOUT_UPDATED the resolution dispatches
                 # (and any server_bbox re-push) sees fresh monitor bounds.
                 await self.event_bus.dispatch(
                     event_type=BusEventType.LOCAL_MONITORS_UPDATED,
                     data=None,
                 )
-                orphans = await self._reconcile_layouts_with_monitors(monitors)
+                await self._resolve_and_publish_layout("server_monitors", monitors)
                 try:
                     monitor_dicts = [m.to_dict() for m in monitors]
                 except Exception:
                     monitor_dicts = []
                 await self._send_notification(
-                    MonitorTopologyChangedEvent(
-                        monitors=monitor_dicts,
-                        orphans=orphans,
-                    )
+                    MonitorTopologyChangedEvent(monitors=monitor_dicts)
                 )
             except asyncio.CancelledError:
                 return
@@ -1047,54 +623,26 @@ class Server:
 
     async def edit_client(
         self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        old_screen_position: Optional[str] = None,
-        new_screen_position: Optional[str] = None,
-        new_ip_addresses: Optional[list[str] | str] = None,
-        uid: Optional[str] = None,
+        uid: str,
+        new_screen_position: str,
         auto_save: bool = True,
     ) -> ClientObj:
-        """Edit a client's properties."""
-        client = self.config.get_client(
-            uid=uid,
-            ip_address=ip_address,
-            hostname=hostname,
-            screen_position=old_screen_position,
-        )
+        """Change the legacy screen position of a client."""
+        client = self.config.get_client(uid=uid)
         if not client:
-            raise ValueError(f"Client [IP {ip_address}, Host {hostname}] not found")
+            raise ValueError(f"Client {uid} not found")
 
         if client.is_connected:
             raise RuntimeError("Cannot edit a connected client's properties")
 
-        if new_screen_position:
-            client.screen_position = new_screen_position
-
-        if new_ip_addresses is not None:
-            if isinstance(new_ip_addresses, str):
-                new_ip_addresses = [new_ip_addresses]
-            client.ip_addresses = new_ip_addresses
-
+        client.screen_position = new_screen_position
         self.clients_manager.update_client(client)
 
         if auto_save:
             await self.save_config()
 
-        net_id = ip_address or hostname
-        self._logger.info(
-            f"Edited client {net_id}: screen_position={new_screen_position}"
-        )
+        self._logger.info("Edited client", uid=uid, screen_position=new_screen_position)
         return client
-
-    def is_client_alive(
-        self, ip_address: Optional[str] = None, hostname: Optional[str] = None
-    ) -> bool:
-        if not ip_address and not hostname:
-            raise ValueError("Either ip_address or hostname must be provided")
-
-        client = self.config.get_client(ip_address=ip_address, hostname=hostname)
-        return client.is_connected if client else False
 
     async def clear_clients(self, auto_save: bool = True) -> None:
         """Remove all clients from authorized list."""
@@ -1201,24 +749,24 @@ class Server:
     ) -> Optional[ClientObj]:
         """Ask the admin (via GUI) whether to accept an unknown client.
 
-        Blocks on a Future resolved by approve/deny_pending_client.
-        Returns the added ClientObj on approve, None on deny / timeout.
+        Pending requests are keyed by device id. Blocks on a Future resolved
+        by approve/deny_pending_client. Returns the added ClientObj on
+        approve, None on deny / timeout.
         """
-        request_id = f"{peer_ip}-{int(asyncio.get_running_loop().time() * 1000)}"
+        request_id = f"{uid}-{int(asyncio.get_running_loop().time() * 1000)}"
 
         async with self._pending_approvals_lock:
-            existing = self._pending_approvals.get(peer_ip)
+            existing = self._pending_approvals.get(uid)
             if existing is not None and not existing.done():
-                # Second handshake from same IP while admin is deciding:
-                # piggy-back on the same Future to avoid stacking prompts.
-                self._logger.info(
-                    f"Reusing pending approval for {peer_ip} (hostname={hostname})"
-                )
+                # Second handshake from the same device while the admin is
+                # deciding: piggy-back on the same Future.
+                self._logger.info("Reusing pending approval", uid=uid)
                 fut = existing
             else:
                 fut = asyncio.get_running_loop().create_future()
-                self._pending_approvals[peer_ip] = fut
-                self._pending_approval_meta[peer_ip] = {
+                self._pending_approvals[uid] = fut
+                self._pending_approval_meta[uid] = {
+                    "peer_ip": peer_ip,
                     "hostname": hostname,
                     "uid": uid,
                     "request_id": request_id,
@@ -1241,35 +789,34 @@ class Server:
             )
             return result
         except asyncio.TimeoutError:
-            self._logger.warning(
-                f"Approval request for {peer_ip} timed out - denying by default"
-            )
-            await self._resolve_pending_approval(peer_ip, None, reason="timeout")
+            self._logger.warning("Approval request timed out, denying", uid=uid)
+            await self._resolve_pending_approval(uid, None, reason="timeout")
             return None
         finally:
             # If the waiter was cancelled mid-flight the resolver may
             # never run; unconditional pop here closes the leak path.
             async with self._pending_approvals_lock:
-                self._pending_approvals.pop(peer_ip, None)
-                self._pending_approval_meta.pop(peer_ip, None)
+                self._pending_approvals.pop(uid, None)
+                self._pending_approval_meta.pop(uid, None)
 
     async def _resolve_pending_approval(
         self,
-        peer_ip: str,
+        uid: str,
         client: Optional[ClientObj],
         screen_position: str = "",
         reason: str = "",
     ) -> bool:
         """Resolve a pending approval Future. Returns True if one existed."""
         async with self._pending_approvals_lock:
-            fut = self._pending_approvals.pop(peer_ip, None)
-            meta = self._pending_approval_meta.pop(peer_ip, None) or {}
+            fut = self._pending_approvals.pop(uid, None)
+            meta = self._pending_approval_meta.pop(uid, None) or {}
         if fut is None or fut.done():
             return False
         fut.set_result(client)
         await self._send_notification(
             ClientApprovalResolvedEvent(
-                peer_ip=peer_ip,
+                peer_ip=meta.get("peer_ip", ""),
+                uid=uid,
                 approved=client is not None,
                 request_id=meta.get("request_id", ""),
                 screen_position=screen_position,
@@ -1279,9 +826,9 @@ class Server:
         return True
 
     async def approve_pending_client(
-        self, peer_ip: str, screen_position: Optional[str] = None
+        self, uid: str, screen_position: Optional[str] = None
     ) -> bool:
-        """Approve an unknown client awaiting admin OK.
+        """Approve a device awaiting admin OK.
 
         Adds the client to the allowlist before unblocking the
         handshake. ``screen_position`` is optional legacy metadata;
@@ -1289,48 +836,44 @@ class Server:
         Editor.
         """
         async with self._pending_approvals_lock:
-            meta = self._pending_approval_meta.get(peer_ip)
-            fut = self._pending_approvals.get(peer_ip)
+            meta = self._pending_approval_meta.get(uid) or {}
+            fut = self._pending_approvals.get(uid)
         if fut is None or fut.done():
-            self._logger.warning(
-                f"No pending approval for {peer_ip} (or already resolved)"
-            )
+            self._logger.warning("No pending approval (or already resolved)", uid=uid)
             return False
 
-        hostname = (meta or {}).get("hostname") or None
         try:
-            client = await self.add_client(
-                ip_addresses=peer_ip,
-                hostname=hostname,
-                screen_position=screen_position,
-                auto_save=True,
+            # The record is created with the device id: it is the only key.
+            client = ClientObj(
+                uid=uid,
+                ip_addresses=meta.get("peer_ip") or None,
+                hostname=meta.get("hostname"),
+                screen_position=screen_position or ScreenPosition.CENTER,
             )
+            self.config.add_client(client=client)
+            await self.save_config()
         except Exception as e:
-            self._logger.error(
-                "Failed to add approved client", peer_ip=peer_ip, error=str(e)
-            )
-            await self._resolve_pending_approval(
-                peer_ip, None, reason=f"add_failed: {e}"
-            )
+            self._logger.error("Failed to add approved client", uid=uid, error=str(e))
+            await self._resolve_pending_approval(uid, None, reason=f"add_failed: {e}")
             return False
 
         await self._resolve_pending_approval(
-            peer_ip,
+            uid,
             client,
             screen_position=screen_position or "",
             reason="approved",
         )
         return True
 
-    async def deny_pending_client(self, peer_ip: str, reason: str = "denied") -> bool:
-        """Deny an unknown client awaiting approval."""
-        return await self._resolve_pending_approval(peer_ip, None, reason=reason)
+    async def deny_pending_client(self, uid: str, reason: str = "denied") -> bool:
+        """Deny a device awaiting approval."""
+        return await self._resolve_pending_approval(uid, None, reason=reason)
 
     def get_pending_approvals(self) -> list[Dict[str, str]]:
         """Snapshot of currently pending approvals (for status queries)."""
         return [
-            {"peer_ip": ip, **(self._pending_approval_meta.get(ip, {}))}
-            for ip, fut in self._pending_approvals.items()
+            dict(self._pending_approval_meta.get(uid, {}))
+            for uid, fut in self._pending_approvals.items()
             if not fut.done()
         ]
 
@@ -1349,7 +892,7 @@ class Server:
             on the machine used to be reported as a port conflict, which sent
             the admin changing a port that was never the problem.
         """
-        bind_host = host if host and host != "0.0.0.0" else ""
+        bind_host = "" if is_bind_all(host) else host
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 if sys.platform != "win32":
@@ -1377,9 +920,7 @@ class Server:
         # Enumerate once, up front, and thread this snapshot through both the
         # certificate SAN and the mDNS record below.
         self._iface_snapshot = await list_local_interfaces_async(include_unusable=True)
-        self._advertised_addresses = self.config.get_advertise_addresses(
-            self._iface_snapshot
-        )
+        self._advertised_addresses = self._advertise_addresses(self._iface_snapshot)
 
         # Refuse to start if the port is taken. Unlike the pairing port, this
         # one is published over mDNS and baked into client configs — a silent
@@ -1412,29 +953,16 @@ class Server:
                 host=self.config.host,
             )
 
-        # Certificate setup deferred from __init__. Retry now that the user explicitly asked
-        # for a start, and report the reason if it still fails.
-        if self.config.ssl_enabled and not self.certfile:
-            try:
-                self.certfile, self.keyfile = self._setup_certificates()
-            except MissingIpError as e:
-                error_msg = (
-                    "Cannot issue TLS certificates: no local network address "
-                    "available. Connect to a network and try again."
-                )
-                self._logger.error(error_msg, error=str(e))
-                raise ServerStartError(error_msg, reason="no_local_ip") from e
-            except Exception as e:
-                error_msg = f"Cannot set up TLS certificates: {e}"
-                self._logger.error(error_msg)
-                raise ServerStartError(error_msg, reason="ssl_setup_failed") from e
-        elif self.config.ssl_enabled:
-            # Certificates were loaded back in __init__, i.e. at SERVICE_CHOICE
-            # time. The address set can have changed since (a cable plugged in
-            # between choosing the service and pressing Start), and the guard
-            # above would skip the SAN check entirely - leaving us about to
-            # advertise an address the leaf does not cover.
-            self._reissue_server_cert_if_ip_changed()
+        try:
+            self._identity.ensure()
+        except OSError as e:
+            error_msg = f"Cannot set up the device identity: {e}"
+            self._logger.error(error_msg)
+            raise ServerStartError(error_msg, reason="ssl_setup_failed") from e
+        # The server uid is its device id: what clients pin and find on mDNS.
+        if self.config.uid != self._identity.device_id:
+            self.config.uid = self._identity.device_id
+            await self.save_config()
 
         try:
             await self._initialize_streams()
@@ -1451,17 +979,12 @@ class Server:
             port=self.config.port,
             heartbeat_interval=self.config.heartbeat_interval,
             allowlist=self.clients_manager,
-            certfile=self.certfile,
-            keyfile=self.keyfile,
-            ca_certfile=(
-                self._cert_manager.get_ca_cert_path()
-                if self.config.ssl_enabled
-                else None
-            ),
+            connections=self._connections,
+            identity=self._identity,
+            trust=self._trust,
             ssl_enabled=self.config.ssl_enabled,
             approval_callback=self._request_client_approval,
             rejected_callback=self._on_client_rejected,
-            server_uid=self.config.uid,
         )
 
         try:
@@ -1476,28 +999,17 @@ class Server:
             await self.stop(True)
             return False
 
-        # Pairing listener comes up BEFORE mDNS so the service record
-        # advertises the port we actually bound (may have fallen back
-        # to an adjacent port). Failure is non-fatal.
-        if self.config.ssl_enabled:
-            try:
-                await self.start_pairing_service(host=self.config.host)
-            except Exception as e:
-                self._logger.warning("Pairing service did not start", error=str(e))
+        # Pairing rides the data port, on its own channel. Non-fatal.
+        if self.config.ssl_enabled and not await self.start_pairing_service():
+            self._logger.warning("Pairing is not available")
 
-        # Advertise the actually-bound pairing port over mDNS so clients
-        # don't rely on the legacy ``port - 2`` convention.
-        actual_pairing = self.get_pairing_actual_port()
-        advertised_pairing = (
-            actual_pairing if actual_pairing else self.config.get_pairing_port()
-        )
         # One enumeration, reused for the SAN check above and the record
         # below, so the certificate and the advertisement can never disagree.
-        addresses = self._advertised_addresses or self.config.get_advertise_addresses(
+        addresses = self._advertised_addresses or self._advertise_addresses(
             self._iface_snapshot
         )
         self._advertised_addresses = addresses
-        extra_props = {"pairing_port": str(advertised_pairing)}
+        extra_props = {}
         if addresses:
             # Full candidate list for clients that know to look: a client that
             # cannot reach the A record can fall back without the admin having
@@ -1517,13 +1029,6 @@ class Server:
                 name="mdns_register_service",
             )
             await service_task
-            if self.config.uid is None:
-                self.config.uid = self._mdns_service.get_uid()
-                await self.save_config()
-            # Backfill the handshake-ack UID: first-run servers build
-            # the connection handler before mDNS assigns one.
-            if self.connection_handler is not None:
-                self.connection_handler.set_server_uid(self.config.uid)
         except RuntimeError as re:
             self._logger.warning("Failed to start mDNS service", error=str(re))
             # TODO: Should we stop on fail? mDNS is not critical
@@ -1552,23 +1057,15 @@ class Server:
             self._known_monitors_signature = ()
             startup_monitors = []
 
-        # Drop stored placements that no longer abut any server monitor
-        # (saved against an older monitor layout). ``notify=False``: the
-        # watcher emits MONITOR_TOPOLOGY_CHANGED later only when the live
-        # topology *changes*; the startup pass just cleans up.
+        # The layout in force for the boot-time monitors. The stored intent
+        # is never rewritten: placements that no longer fit are only held
+        # out of routing until they fit again.
         if startup_monitors:
             try:
-                orphans = await self._reconcile_layouts_with_monitors(
-                    startup_monitors, notify=False
-                )
-                if orphans:
-                    self._logger.warning(
-                        f"Dropped {len(orphans)} stored placement(s) that no "
-                        f"longer abut any server monitor on startup"
-                    )
+                await self._resolve_and_publish_layout("start", startup_monitors)
             except Exception as e:
                 self._logger.warning(
-                    "Failed to reconcile layouts at startup", error=str(e)
+                    "Failed to resolve the layout at startup", error=str(e)
                 )
 
         try:
@@ -1612,15 +1109,19 @@ class Server:
             except Exception as e:  # noqa: BLE001 - a bad tick must not kill the loop
                 self._logger.warning("Advertise refresh failed", error=str(e))
 
-    async def refresh_advertisement(self, force: bool = False) -> None:
-        """Re-resolve the advertised addresses; re-issue the SAN, then re-announce.
+    def _advertise_addresses(self, interfaces: Optional[list] = None) -> list[str]:
+        """Addresses to advertise over mDNS and put in the certificate SAN.
 
-        Ordering is load-bearing: the certificate must cover an address
-        *before* any client is pointed at it, or every already-paired client
-        that retargets fails the handshake on an IP the leaf does not carry.
+        Derived from the bind address: the server is reachable only where it
+        is bound. Pass the interface snapshot so the SAN and the mDNS record
+        come from the same enumeration.
         """
+        return resolve_advertise_addresses(self.config.host, interfaces)
+
+    async def refresh_advertisement(self, force: bool = False) -> None:
+        """Re-resolve the advertised addresses and re-announce them."""
         interfaces = await list_local_interfaces_async(include_unusable=True)
-        addresses = self.config.get_advertise_addresses(interfaces)
+        addresses = self._advertise_addresses(interfaces)
         if not addresses:
             self._logger.warning("No usable address to advertise; keeping previous")
             return
@@ -1628,24 +1129,8 @@ class Server:
             return
 
         self._iface_snapshot = interfaces
-        loop = asyncio.get_running_loop()
 
-        if self.config.ssl_enabled:
-            # Synchronous and does RSA keygen when it actually re-issues.
-            await loop.run_in_executor(None, self._reissue_server_cert_if_ip_changed)
-            if self.connection_handler is not None:
-                # The listener caches its SSLContext on file paths, which do
-                # not change when the leaf is rewritten in place: without this
-                # the re-issued certificate would not reach the wire until the
-                # server was restarted.
-                self.connection_handler.invalidate_ssl_context()
-
-        actual_pairing = self.get_pairing_actual_port()
-        advertised_pairing = (
-            actual_pairing if actual_pairing else self.config.get_pairing_port()
-        )
         extra_props = {
-            "pairing_port": str(advertised_pairing),
             "addresses": ",".join(addresses[: self.MAX_TXT_ADDRESSES]),
         }
 
@@ -1698,10 +1183,7 @@ class Server:
             await self.connection_handler.stop()
 
         if self._cert_sharing:
-            try:
-                await self._cert_sharing.stop_sharing()
-            except Exception as e:
-                self._logger.warning("Error stopping pairing service", error=str(e))
+            await self._cert_sharing.stop()
             self._cert_sharing = None
 
         for component_name, component in list(self._components.items()):
@@ -1710,7 +1192,11 @@ class Server:
                     if asyncio.iscoroutinefunction(component.stop):
                         tasks.append(asyncio.create_task(component.stop()))
                     else:
-                        component.stop()
+                        tasks.append(
+                            asyncio.create_task(
+                                self._stop_sync_component(component_name, component)
+                            )
+                        )
             except Exception as e:
                 self._logger.error(
                     "Error stopping component",
@@ -1744,6 +1230,60 @@ class Server:
         self._running = False
         self._logger.info("Server stopped")
 
+    # A synchronous component stop that blocks longer than this is treated as
+    # stuck: we log it and carry on with the rest of the shutdown rather than
+    # letting one component hold the whole service (and the daemon's command
+    # socket) hostage.
+    SYNC_STOP_TIMEOUT = 5.0
+
+    async def _stop_sync_component(self, component_name: str, component):
+        """Run a blocking ``component.stop()`` off the event-loop thread.
+
+        On a daemon thread, not the default executor: a stop that never
+        returns (a thread joined inside a blocking portal call) would hold an
+        executor worker, and ``shutdown_default_executor`` would hang exit on it.
+        """
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future = loop.create_future()
+
+        def _settle(exc):
+            if done.done():
+                return
+            if exc is None:
+                done.set_result(None)
+            else:
+                done.set_exception(exc)
+
+        def _run():
+            try:
+                component.stop()
+            except Exception as exc:
+                error = exc
+            else:
+                error = None
+            try:
+                loop.call_soon_threadsafe(_settle, error)
+            except RuntimeError:
+                pass  # loop already closed: nobody is waiting
+
+        threading.Thread(
+            target=_run, name=f"stop-{component_name}", daemon=True
+        ).start()
+        try:
+            await asyncio.wait_for(done, timeout=self.SYNC_STOP_TIMEOUT)
+        except asyncio.TimeoutError:
+            self._logger.warning(
+                "Component did not stop in time; continuing shutdown",
+                component=component_name,
+                timeout=self.SYNC_STOP_TIMEOUT,
+            )
+        except Exception as e:
+            self._logger.error(
+                "Error stopping component",
+                component=component_name,
+                error=str(e),
+            )
+
     def cleanup(self):
         self._logger.info("Cleaning up resources...")
         self._components.clear()
@@ -1757,6 +1297,19 @@ class Server:
     def is_running(self) -> bool:
         return self._running
 
+    def abandon(self) -> None:
+        """Treat a stop that timed out as done.
+
+        A cancelled ``stop()`` leaves ``_running`` set, and the daemon then
+        refuses to start the other service. Whatever is still stuck is logged
+        by the stop path; it can't be waited for here.
+        """
+        self._running = False
+        try:
+            self.cleanup()
+        except Exception as e:
+            self._logger.warning("Cleanup after abandoned stop failed", error=str(e))
+
     async def _initialize_streams(self):
         # All stream handlers must exist before any starts so event
         # listening and state sync work coherently.
@@ -1764,6 +1317,7 @@ class Server:
         self._stream_handlers[StreamType.COMMAND] = BidirectionalStreamHandler(
             stream_type=StreamType.COMMAND,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ServerCommandStreamHandler",
             metrics_collector=self._metrics_collector,
@@ -1777,6 +1331,7 @@ class Server:
         self._stream_handlers[StreamType.MOUSE] = UnidirectionalStreamHandler(
             stream_type=StreamType.MOUSE,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ServerMouseStreamHandler",
             sender=True,
@@ -1787,6 +1342,7 @@ class Server:
         self._stream_handlers[StreamType.KEYBOARD] = UnidirectionalStreamHandler(
             stream_type=StreamType.KEYBOARD,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ServerKeyboardStreamHandler",
             sender=True,
@@ -1796,9 +1352,12 @@ class Server:
         self._stream_handlers[StreamType.CLIPBOARD] = MulticastStreamHandler(
             stream_type=StreamType.CLIPBOARD,
             clients=self.clients_manager,
+            connections=self._connections,
             event_bus=self.event_bus,
             handler_id="ServerClipboardStreamHandler",
             metrics_collector=self._metrics_collector,
+            # Only the latest copy matters to a client that falls behind.
+            client_buffer_size=1,
         )
 
         for stream_type, handler in self._stream_handlers.items():
@@ -1809,8 +1368,11 @@ class Server:
     async def _initialize_components(self):
         command_stream = self._stream_handlers[StreamType.COMMAND]
 
-        self._components["command_handler"] = CommandHandler(
-            event_bus=self.event_bus, stream=command_stream
+        # The command stream hears every client; only the driven one steers.
+        self._components["command_handler"] = ServerCommandHandler(
+            event_bus=self.event_bus,
+            stream=command_stream,
+            driven=lambda: command_stream.active_client_uid,
         )
 
         # Subscribe AFTER the CommandHandler is wired so the bus has a
@@ -1820,6 +1382,10 @@ class Server:
         self.event_bus.subscribe(
             event_type=BusEventType.CLIENT_MONITORS_UPDATED,
             callback=self._on_client_monitors_updated,
+        )
+        self.event_bus.subscribe(
+            event_type=BusEventType.CLIENT_INPUT_CONSENT_CHANGED,
+            callback=self._on_client_input_consent,
         )
 
         await self._enable_mouse_stream()
@@ -1839,6 +1405,7 @@ class Server:
             mouse_stream = UnidirectionalStreamHandler(
                 stream_type=StreamType.MOUSE,
                 clients=self.clients_manager,
+                connections=self._connections,
                 event_bus=self.event_bus,
                 handler_id="ServerMouseStreamHandler",
                 sender=True,
@@ -1902,6 +1469,7 @@ class Server:
             keyboard_stream = UnidirectionalStreamHandler(
                 stream_type=StreamType.KEYBOARD,
                 clients=self.clients_manager,
+                connections=self._connections,
                 event_bus=self.event_bus,
                 handler_id="ServerKeyboardStreamHandler",
                 sender=True,
@@ -1920,6 +1488,8 @@ class Server:
                 stream_handler=keyboard_stream,
                 command_stream=command_stream,
             )
+            # The stream tells the listener when a client gains or loses focus.
+            keyboard_stream.set_framing(keyboard_listener.framing)
             if is_enabled and not keyboard_listener.start():
                 raise RuntimeError("Failed to start keyboard listener")
             self._components["keyboard_listener"] = keyboard_listener
@@ -1943,6 +1513,7 @@ class Server:
             clipboard_stream = MulticastStreamHandler(
                 stream_type=StreamType.CLIPBOARD,
                 clients=self.clients_manager,
+                connections=self._connections,
                 event_bus=self.event_bus,
                 handler_id="ServerClipboardStreamHandler",
             )
@@ -1988,7 +1559,204 @@ class Server:
         if clipboard_stream:
             await clipboard_stream.stop()
 
+    async def _resolve_and_publish_layout(
+        self,
+        trigger: str,
+        server_monitors=None,
+        force_uids: Collection[str] = (),
+    ) -> "LayoutResolution":
+        """Recompute the layout in force and push the bindings of every client it changed.
+
+        Never takes a per-client lock: callers may hold theirs, and this lock
+        is always taken last.
+        """
+        from utils.screen import ClientLayoutInput, resolve_layout
+
+        async with self._layout_lock:
+            if server_monitors is None:
+                server_monitors = self._server_monitors()
+            prev = self._layout_resolution
+            clients = [c for c in self.config.get_clients() if c.uid]
+            inputs = [
+                ClientLayoutInput(
+                    uid=c.uid,
+                    intent=tuple(c.placements),
+                    monitor_ids=c.monitor_ids,
+                    previous=(
+                        tuple(prev.effective[c.uid])
+                        if prev and c.uid in prev.effective
+                        else None
+                    ),
+                    previous_inactive=(
+                        frozenset(prev.inactive.get(c.uid, ())) if prev else frozenset()
+                    ),
+                )
+                for c in clients
+            ]
+            res = resolve_layout(server_monitors, inputs)
+            self._layout_resolution = res
+
+            # Bindings depend on the server monitors too, not only on the placements.
+            signature = self._monitors_signature(server_monitors)
+            monitors_changed = signature != self._layout_monitors_signature
+            self._layout_monitors_signature = signature
+            for c in clients:
+                changed = (
+                    prev is None
+                    or monitors_changed
+                    or prev.effective.get(c.uid) != res.effective.get(c.uid)
+                )
+                # The caller's own clients always get their bindings, as before.
+                if c.uid in force_uids or (c.is_connected and changed):
+                    await self._dispatch_layout(c, server_monitors)
+
+            if prev is None or prev.resolution_id != res.resolution_id:
+                self._log_layout(res, trigger)
+                await self._send_notification(
+                    LayoutStatusChangedEvent(self.get_layout_status())
+                )
+            return res
+
+    def _placements_in_force(self, client: ClientObj) -> Optional[list[Placement]]:
+        """None lets ClientObj fall back to the legacy position; only an empty intent may."""
+        if not client.placements or self._layout_resolution is None:
+            return None
+        return self._layout_resolution.effective.get(client.uid, [])
+
+    def _bindings_for(
+        self, client: ClientObj, server_monitors
+    ) -> tuple[list[dict], list[dict]]:
+        """Edge and intra-client bindings of the layout in force."""
+        placements = self._placements_in_force(client)
+        edge = [
+            eb.to_dict() for eb in client.get_edge_bindings(server_monitors, placements)
+        ]
+        return edge, client.get_intra_client_bindings(server_monitors, placements)
+
+    async def _dispatch_layout(self, client: ClientObj, server_monitors) -> None:
+        """The only place that sends CLIENT_LAYOUT_UPDATED."""
+        edge, intra = self._bindings_for(client, server_monitors)
+        await self.event_bus.dispatch(
+            event_type=BusEventType.CLIENT_LAYOUT_UPDATED,
+            data=ClientLayoutUpdatedEvent(
+                client_uid=client.uid,
+                edge_bindings=edge,
+                intra_client_bindings=intra,
+                client_monitors=[m.to_dict() for m in client.monitors],
+            ),
+        )
+
+    def _log_layout(self, res: "LayoutResolution", trigger: str) -> None:
+        from utils.screen import IssueState, describe_issue
+
+        for i in res.issues:
+            log = (
+                self._logger.warning
+                if i.state is IssueState.ERROR
+                else self._logger.info
+            )
+            log(
+                "Layout issue",
+                trigger=trigger,
+                state=str(i.state),
+                kind=str(i.kind),
+                client=i.client_uid,
+                monitor=i.client_monitor_id,
+                delta=i.delta,
+                detail=describe_issue(
+                    i.kind, i.client_monitor_id, i.other, self._client_names()
+                ),
+            )
+        if not res.issues:
+            self._logger.info("Layout clean", trigger=trigger)
+
+    async def ack_layout_update(self, resolution_id: str) -> None:
+        """The admin saw the automatic changes of ``resolution_id``."""
+        res = self._layout_resolution
+        # A stale id means newer changes arrived: they still need to be seen.
+        if res is None or res.resolution_id != resolution_id:
+            return
+        if self._layout_acked_id == resolution_id:
+            return
+        self._layout_acked_id = resolution_id
+        await self._send_notification(
+            LayoutStatusChangedEvent(self.get_layout_status())
+        )
+
+    def get_layout_status(self) -> dict:
+        """Issues of the layout in force: the payload of STATUS and of the notification."""
+        from utils.screen import LayoutResolution
+
+        return (self._layout_resolution or LayoutResolution()).status(
+            self._layout_acked_id, self._client_names()
+        )
+
+    def _client_names(self) -> dict[str, str]:
+        """Device id to client name, for issue messages; unnamed clients keep their id."""
+        return {
+            c.uid: c.host_name
+            for c in self.config.get_clients()
+            if c.uid and c.host_name
+        }
+
+    def _layout_obstacles(
+        self, exclude_uid: str, overrides: Optional[dict] = None
+    ) -> list:
+        """What a client may not cover: the others' layout in force and their intent, ghosts excluded.
+
+        ``overrides`` holds the new active placements of the clients saved together:
+        they replace those clients' layout in force and intent.
+        """
+        from utils.screen import LayoutResolution, Obstacle
+
+        res = self._layout_resolution or LayoutResolution()
+        out = []
+        for other in self.config.get_clients():
+            if other.uid == exclude_uid:
+                continue
+            if other.uid in (overrides or {}):
+                out += [Obstacle(other.uid, p) for p in overrides[other.uid]]
+                continue
+            inactive = res.inactive.get(other.uid, set())
+            in_force = res.effective.get(other.uid, [])
+            mine = [p for p in other.placements if p.client_monitor_id not in inactive]
+            out += [Obstacle(other.uid, p) for p in dict.fromkeys([*in_force, *mine])]
+        return out
+
+    def _server_monitors(self, fresh: bool = False) -> list:
+        """Server monitors from the cache, or empty when they cannot be read."""
+        from utils.screen import Screen
+        from utils.screen._base import invalidate_monitors_cache
+
+        try:
+            if fresh:
+                invalidate_monitors_cache()
+            return Screen.get_monitors_cached()
+        except Exception:
+            return []
+
+    def _fit_placements_to_monitors(self, client: ClientObj, server_monitors) -> bool:
+        """Give each placement its client monitor's current size.
+
+        A placement is sized from the monitor when the admin places it, so a
+        later resolution or scale change on the client has to reach it here;
+        the editor draws the stored size. The workspace position stays.
+        """
+        from utils.screen import fit_placements
+
+        fitted = fit_placements(client.placements, client.monitors, server_monitors)
+        changed = fitted != client.placements
+        if changed:
+            client.placements = fitted
+            self._logger.info(
+                "Placements resized to the client's monitors",
+                client=client.get_net_id(),
+            )
+        return changed
+
     async def _on_client_connected(self, client: ClientObj, streams: list[int]):
+        # It may have been paired the other way round, as our server.
+        self._trust.grant(client.uid, ROLE_CLIENT)
         # Same binding list drives forward routing (server listener) and
         # reverse routing (pushed via the CLIENT_TOPOLOGY command).
         # Force a fresh monitor read: the watch loop only invalidates the
@@ -1996,18 +1764,21 @@ class Server:
         # window could otherwise get bindings computed against a stale
         # server topology. Refreshing here also repopulates the shared
         # cache for subsequent hot reads.
-        try:
-            from utils.screen import Screen
-            from utils.screen._base import invalidate_monitors_cache
-
-            invalidate_monitors_cache()
-            server_monitors = Screen.get_monitors_cached()
-        except Exception:
-            server_monitors = []
-        edge_bindings = [
-            eb.to_dict() for eb in client.get_edge_bindings(server_monitors)
-        ]
-        intra_client_bindings = client.get_intra_client_bindings(server_monitors)
+        server_monitors = self._server_monitors(fresh=True)
+        # The handshake replaced the monitor list; sizes may have changed
+        # while the client was away. save_config below persists the fit.
+        async with self._lock_for(client.uid):
+            if self._fit_placements_to_monitors(client, server_monitors):
+                try:
+                    self.clients_manager.update_client(client)
+                except Exception as e:
+                    self._logger.warning(
+                        "Failed to update resized placements", error=str(e)
+                    )
+            await self._resolve_and_publish_layout("client_connected", server_monitors)
+        edge_bindings, intra_client_bindings = self._bindings_for(
+            client, server_monitors
+        )
 
         await self.event_bus.dispatch(
             event_type=BusEventType.CLIENT_CONNECTED,
@@ -2016,6 +1787,8 @@ class Server:
                 streams=streams,
                 edge_bindings=edge_bindings,
                 intra_client_bindings=intra_client_bindings,
+                client_monitors=[m.to_dict() for m in client.monitors],
+                cursor_feedback=client.cursor_feedback,
             ),
         )
         await self.save_config()
@@ -2056,6 +1829,31 @@ class Server:
             data=ClientStreamReconnectedEvent(client_uid=client.uid, streams=streams),
         )
 
+    async def _on_client_input_consent(
+        self, data: Optional[ClientInputConsentEvent]
+    ) -> None:
+        """Show the admin, at the server, why a client isn't taking input yet."""
+        if data is None or not data.client_uid:
+            return
+        client = self.config.get_client(uid=data.client_uid)
+        if client is None:
+            return
+        self._logger.info(
+            "Client input consent",
+            client=client.get_net_id(),
+            state=data.state,
+            reason=data.reason,
+        )
+        await self._send_notification(
+            InputConsentEvent(
+                state=data.state,
+                reason=data.reason,
+                client_uid=client.uid,
+                client_name=client.get_net_id(),
+                source="server",
+            )
+        )
+
     async def _on_client_monitors_updated(
         self, data: Optional[ClientMonitorsUpdatedEvent]
     ):
@@ -2066,14 +1864,13 @@ class Server:
           2. Parse the wire monitor dicts into MonitorInfo (drop malformed).
           3. Detect whether anything actually changed - reconnects send
              the same list, no need to recompute then.
-          4. Reconcile stored placements against the new monitor ids.
-             Placements pointing to a removed monitor are dropped; the
-             rest are kept as-is.
-          5. Refresh the cached edge / intra bindings on the listener
-             via ``CLIENT_LAYOUT_UPDATED`` so the next crossing uses
-             the new topology without forcing a reconnect.
-          6. Notify the GUI so the layout editor can show which (if
-             any) placements were orphaned.
+          4. Fit the placements to the new monitor sizes. Nothing is
+             dropped: a placement whose monitor went away is held out
+             of routing by the resolver until the monitor comes back.
+          5. Resolve the layout in force and refresh the cached edge /
+             intra bindings on the listener via ``CLIENT_LAYOUT_UPDATED``
+             so the next crossing uses the new topology without a reconnect.
+          6. Notify the GUI so the layout editor refreshes.
         """
         if data is None or not data.client_uid:
             return
@@ -2093,7 +1890,6 @@ class Server:
         self, client: ClientObj, data: ClientMonitorsUpdatedEvent
     ) -> None:
         from model.monitor import MonitorInfo
-        from utils.screen import Screen
 
         new_monitors: list[MonitorInfo] = []
         for m in data.monitors or []:
@@ -2119,38 +1915,8 @@ class Server:
 
         client.monitors = new_monitors
 
-        # Drop placements whose ``client_monitor_id`` is no longer
-        # advertised. Other placements survive untouched - the OS
-        # bbox may have changed but the workspace target stays the
-        # same until the admin opens the layout editor.
-        known_ids = {m.monitor_id for m in new_monitors}
-        orphans: list[dict] = []
-        kept: list[dict] = []
-        for p in list(client.placements or []):
-            try:
-                pid = int(p.get("client_monitor_id"))
-            except (TypeError, ValueError):
-                orphans.append(
-                    {
-                        "client_uid": client.uid,
-                        "client_net_id": client.get_net_id(),
-                        "placement": dict(p),
-                    }
-                )
-                continue
-            if pid in known_ids:
-                kept.append(p)
-            else:
-                orphans.append(
-                    {
-                        "client_uid": client.uid,
-                        "client_net_id": client.get_net_id(),
-                        "placement": dict(p),
-                    }
-                )
-
-        if orphans:
-            client.placements = kept
+        server_monitors = self._server_monitors()
+        self._fit_placements_to_monitors(client, server_monitors)
 
         try:
             self.clients_manager.update_client(client)
@@ -2170,21 +1936,8 @@ class Server:
         # Refresh the listener's edge-binding cache so the next
         # crossing routes against the new monitor topology.
         try:
-            server_monitors = Screen.get_monitors_cached()
-        except Exception:
-            server_monitors = []
-        try:
-            edge_bindings = [
-                eb.to_dict() for eb in client.get_edge_bindings(server_monitors)
-            ]
-            intra_client_bindings = client.get_intra_client_bindings(server_monitors)
-            await self.event_bus.dispatch(
-                event_type=BusEventType.CLIENT_LAYOUT_UPDATED,
-                data=ClientLayoutUpdatedEvent(
-                    client_uid=client.uid,
-                    edge_bindings=edge_bindings,
-                    intra_client_bindings=intra_client_bindings,
-                ),
+            await self._resolve_and_publish_layout(
+                "client_monitors", server_monitors, force_uids=[client.uid]
             )
         except Exception as e:
             self._logger.warning(
@@ -2201,7 +1954,6 @@ class Server:
         await self._send_notification(
             MonitorTopologyChangedEvent(
                 monitors=monitor_dicts,
-                orphans=orphans,
                 source_kind="client",
                 client_uid=client.uid,
                 client_net_id=client.get_net_id() or "",

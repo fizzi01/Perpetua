@@ -18,6 +18,13 @@ on:
 permissions:
   contents: write
 
+# One build per release tag: a newer build of the same tag (each alpha
+# refresh dispatches one) cancels the older build. Builds that upload nothing
+# get their own group.
+concurrency:
+  group: build-${{ github.event.release.tag_name || (inputs.update-release && (inputs.release-tag || 'latest')) || github.run_id }}
+  cancel-in-progress: true
+
 env:
   PYTHON_VERSION: "3.12"
   NODE_VERSION: "24"
@@ -86,7 +93,11 @@ jobs:
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
-        run: brew install automake autoconf libtool ccache
+        run: |
+          brew install automake autoconf libtool
+          # Homebrew has no bottles for Intel: ccache would build from source
+          # with llvm and rust. There Nuitka downloads its own ccache.
+          if [ "$(uname -m)" = arm64 ]; then brew install ccache; fi
 
       - name: Install Python dependencies
         run: poetry install --only main,build --no-interaction -v
@@ -97,26 +108,13 @@ jobs:
           workspaces: src-gui/src-tauri -> target
           shared-key: build-${{ matrix.platform }}
 
-      - name: Cache Tauri CLI
-        id: cache-tauri-cli
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/cargo-tauri
-            ~/.cargo/bin/cargo-tauri.exe
-          key: tauri-cli-${{ matrix.platform }}-v2
-
-      - name: Install Tauri CLI
-        if: steps.cache-tauri-cli.outputs.cache-hit != 'true'
-        run: cargo install tauri-cli --version "^2.0.0" --locked
-
       - name: Install npm dependencies
         working-directory: src-gui
         run: npm install
 
       - name: Build GUI
         working-directory: src-gui
-        run: cargo tauri build --target ${{ matrix.rust-target }}
+        run: npm run tauri -- build --target ${{ matrix.rust-target }}
 
       - name: Decode and import certificate
         if: runner.os == 'macOS'
@@ -150,7 +148,20 @@ jobs:
           fi
           echo "PERPETUA_MACOS_SIGN_IDENTITY=$MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
 
+      # Nuitka's cache: ccache (clcache on Windows), module cache, downloads.
+      # A cache entry is immutable, so each run saves a new key and restores
+      # the newest one by prefix.
+      - name: Cache Nuitka
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/nuitka-cache
+          key: nuitka-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nuitka-${{ matrix.platform }}-
+
       - name: Build daemon
+        env:
+          NUITKA_CACHE_DIR: ${{ runner.temp }}/nuitka-cache
+          CCACHE_MAXSIZE: 1G
         run: poetry run python build.py --skip-gui --gui-external --nuitka-args --assume-yes-for-downloads
 
       - name: Clean Nuitka build cache
@@ -220,8 +231,13 @@ jobs:
             build-essential pkg-config \
             libssl-dev libtiff-dev libgtk-3-dev libxdo-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            automake libtool fakeroot patchelf \
-            python3.12 python3.12-venv python3.12-dev python3-pip pipx
+            automake libtool fakeroot patchelf ccache \
+            python3.12 python3.12-venv python3.12-dev python3-pip pipx \
+            libei1 kbd appstream
+          # Build deps: make_appimage.sh copies them into the bundle. Nothing
+          # links against them, so the -dev packages don't pull them in.
+          # appstream: appimagetool validates the metainfo only if
+          # appstreamcli is on PATH, and fails the build on an invalid one.
           # Node ${{ env.NODE_VERSION }} from NodeSource (the apt default is
           # too old for the Tauri JS toolchain we use).
           curl -fsSL https://deb.nodesource.com/setup_${{ env.NODE_VERSION }}.x | bash -
@@ -251,17 +267,6 @@ jobs:
           workspaces: src-gui/src-tauri -> target
           shared-key: build-Linux-${{ matrix.arch }}
 
-      - name: Cache Tauri CLI
-        id: cache-tauri-cli
-        uses: actions/cache@v5
-        with:
-          path: ${{ env.CARGO_HOME }}/bin/cargo-tauri
-          key: tauri-cli-Linux-${{ matrix.arch }}-v2
-
-      - name: Install Tauri CLI
-        if: steps.cache-tauri-cli.outputs.cache-hit != 'true'
-        run: cargo install tauri-cli --version "^2.0.0" --locked
-
       - name: Install Python dependencies
         run: poetry install --only main,build --no-interaction -v
 
@@ -271,9 +276,20 @@ jobs:
 
       - name: Build GUI
         working-directory: src-gui
-        run: cargo tauri build --target ${{ matrix.rust-target }}
+        run: npm run tauri -- build --target ${{ matrix.rust-target }}
+
+      # A fixed path: inside a container runner.temp names the host path.
+      - name: Cache Nuitka
+        uses: actions/cache@v5
+        with:
+          path: /root/.cache/nuitka-cache
+          key: nuitka-Linux-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nuitka-Linux-${{ matrix.arch }}-
 
       - name: Build daemon
+        env:
+          NUITKA_CACHE_DIR: /root/.cache/nuitka-cache
+          CCACHE_MAXSIZE: 1G
         run: poetry run python build.py --skip-gui --gui-external --nuitka-args --assume-yes-for-downloads
 
       - name: Clean Nuitka build cache
@@ -286,8 +302,10 @@ jobs:
           chmod +x ${{ matrix.build-output }}/Perpetua.dist/_perpetua
           bash scripts/make_deb.sh
           bash scripts/make_appimage.sh
-          cp .build/perpetua_*.deb       "${{ matrix.build-output }}/${{ matrix.archive-name }}.deb"
-          cp .build/Perpetua-*.AppImage  "${{ matrix.build-output }}/${{ matrix.archive-name }}.AppImage"
+          cp .build/perpetua_*.deb "${{ matrix.build-output }}/${{ matrix.archive-name }}.deb"
+          # Keep make_appimage.sh's name: the AppImage catalog requires
+          # Name-Version-arch.AppImage.
+          cp .build/Perpetua-*.AppImage "${{ matrix.build-output }}/"
 
       - name: Upload .deb
         uses: actions/upload-artifact@v6
@@ -300,7 +318,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.archive-name }}-appimage
-          path: ${{ matrix.build-output }}/${{ matrix.archive-name }}.AppImage
+          path: ${{ matrix.build-output }}/Perpetua-*.AppImage
           if-no-files-found: error
 
       - name: Upload Nuitka dist (input for RPM packaging)
@@ -373,54 +391,78 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: ubuntu-24.04
+          - label: deb-ubuntu-24.04
             container: ubuntu:24.04
             kind: deb
             install: apt-get update && apt-get install -y --no-install-recommends ./pkg.deb
-          - label: debian-trixie
+          - label: deb-debian-trixie
             container: debian:trixie-slim
             kind: deb
             install: apt-get update && apt-get install -y --no-install-recommends ./pkg.deb
-          - label: fedora-latest
+          - label: rpm-fedora
             container: fedora:latest
             kind: rpm
             install: dnf install -y ./pkg.rpm
-          - label: archlinux
+          # Three distros: "portable" is the claim under test.
+          - label: appimage-ubuntu-24.04
+            container: ubuntu:24.04
+            kind: appimage
+            install: ":"
+          - label: appimage-fedora
+            container: fedora:latest
+            kind: appimage
+            install: ":"
+          - label: appimage-archlinux
             container: archlinux:latest
             kind: appimage
-            install: ":"  # AppImage is portable; no install step
+            install: ":"
 
     env:
       DEBIAN_FRONTEND: noninteractive
 
     steps:
-      - name: Prepare container (needs tools to download + inspect)
-        # For deb/rpm we install only the inspection tools — the package
-        # manager pulls the runtime libs (gtk3 / webkit2gtk-4.1 / glib /
-        # cairo / libsoup / libei / appindicator) via the package's
-        # Depends/Requires when we install ``pkg.deb`` / ``pkg.rpm``.
-        # For the AppImage case there's no package metadata, so we install
-        # the same runtime libs by hand
+      - name: Prepare container
+        # deb/rpm pull their runtime libs through their own Depends/Requires,
+        # which is part of what this job verifies.
+        #
+        # For the AppImage install ONLY what the excludelist says every host
+        # provides, plus Xvfb. Installing gtk3/webkit2gtk/libei here would
+        # make the test tautological. libGLESv2 is in the list though absent
+        # from the excludelist: libglvnd dlopens it, and shipping ours beside
+        # the host's libGLdispatch is the ABI split the excludelist prevents.
         run: |
           set -eux
           if command -v apt-get >/dev/null; then
             apt-get update
-            apt-get install -y --no-install-recommends ca-certificates file libc-bin
+            apt-get install -y --no-install-recommends ca-certificates file libc-bin git xvfb xauth
+            if [ "${{ matrix.kind }}" = "appimage" ]; then
+              apt-get install -y --no-install-recommends \
+                libgl1 libegl1 libgles2 libglx-mesa0 libfontconfig1 \
+                libfreetype6 libharfbuzz0b libwayland-client0 libx11-6 \
+                libxext6 libxrender1 zlib1g
+            fi
           elif command -v dnf >/dev/null; then
-            dnf install -y file glibc
+            dnf install -y file glibc git xorg-x11-server-Xvfb xorg-x11-xauth
+            if [ "${{ matrix.kind }}" = "appimage" ]; then
+              dnf install -y mesa-libGL libglvnd-egl libglvnd-gles \
+                fontconfig freetype harfbuzz libwayland-client libX11 \
+                libXext libXrender zlib
+            fi
           elif command -v pacman >/dev/null; then
-            pacman -Syu --noconfirm \
-              file fuse2 libei \
-              webkit2gtk-4.1 libsoup3 gtk3 cairo pango glib2 gdk-pixbuf2 \
-              libayatana-appindicator openssl
+            pacman -Syu --noconfirm file glibc git xorg-server-xvfb xorg-xauth
+            if [ "${{ matrix.kind }}" = "appimage" ]; then
+              pacman -S --noconfirm libglvnd fontconfig freetype2 harfbuzz \
+                wayland libx11 libxext libxrender zlib
+            fi
           fi
+          git config --global --add safe.directory '*'
+
+      - name: Checkout (for the excludelist)
+        uses: actions/checkout@v6
 
       - name: Download artifact
-        # NOTE: smoke tests run on x86_64 runners only, so we deliberately
-        # exercise the x86_64 packages. The aarch64 .deb/.rpm/.AppImage are
-        # built and released but NOT smoke-tested here (would need arm runners
-        # or qemu-user). Covered manually via scripts/verify_packages.sh
-        # --arch aarch64.
+        # x86_64 runners only; aarch64 artifacts are released untested here.
+        # Cover them with scripts/verify_packages.sh --arch aarch64.
         uses: actions/download-artifact@v7
         with:
           name: Perpetua-Linux-x86_64-${{ matrix.kind }}
@@ -440,49 +482,107 @@ jobs:
         if: matrix.kind != 'appimage'
         run: ${{ matrix.install }}
 
-      - name: Verify binaries resolve all shared libs
+      - name: Verify every bundled ELF resolves its libraries
+        shell: bash
         run: |
-          set -eux
+          set -eu
           if [ "${{ matrix.kind }}" = "appimage" ]; then
             chmod +x pkg.AppImage
             # FUSE may be unavailable in the container; --appimage-extract
             # works without it.
             ./pkg.AppImage --appimage-extract >/dev/null
-            ROOT=squashfs-root/usr/lib/Perpetua
+            ROOT=squashfs-root
           else
             ROOT=/opt/Perpetua
           fi
 
-          # We check both binaries. Nuitka
-          # ``--standalone`` bundles Python's pure-Python files and most
-          # ``.so`` extensions link against at load time, so we have to verify both.
+          # Scan every ELF, not just the two binaries: any Nuitka extension
+          # or WebKit helper can be the one that fails to load. Excludelist
+          # sonames may be missing here - this is a bare container.
+          : > unresolved.txt
+          while IFS= read -r f; do
+            [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
+            for soname in $(ldd "$f" 2>/dev/null | awk '/not found/ {print $1}'); do
+              grep -qx -- "$soname" scripts/appimage-excludelist.txt && continue
+              echo "$f: $soname" >> unresolved.txt
+            done
+          done < <(find "$ROOT" -type f)
+
+          if [ -s unresolved.txt ]; then
+            sort -u -o unresolved.txt unresolved.txt
+            while read -r line; do
+              echo "::error::unresolved on ${{ matrix.label }}: $line"
+            done < unresolved.txt
+            exit 1
+          fi
+          echo "OK: all non-excludelist libs resolved on ${{ matrix.label }}"
+
+      - name: Verify dlopen'd libraries and helper binaries are present
+        # Invisible to ldd, and running the app can't catch them either: the
+        # daemon is a child whose stderr never reaches us. Hence a manifest
+        # check, with the list written here rather than read from
+        # make_appimage.sh - a test must not source its own expectations.
+        if: matrix.kind == 'appimage'
+        shell: bash
+        run: |
+          set -eu
+          BUNDLE=squashfs-root/usr/lib/Perpetua
           fail=0
-          for bin in "$ROOT/Perpetua" "$ROOT/_perpetua"; do
-            [ -f "$bin" ] || { echo "missing: $bin"; fail=1; continue; }
-            file "$bin"
-            # ldd's exit code is unreliable (it returns 0 even with "not
-            # found"), so grep for the marker explicitly.
-            if ldd "$bin" 2>&1 | grep -E 'not found'; then
-              echo "::error::Unresolved shared library in $bin on ${{ matrix.label }}"
-              ldd "$bin" || true
+          for soname in libei.so.1 libayatana-appindicator3.so.1; do
+            if [ ! -f "$BUNDLE/$soname" ]; then
+              echo "::error::$soname is dlopen'd at runtime but not bundled"
+              fail=1
+            elif ldd "$BUNDLE/$soname" 2>&1 | grep -q 'not found'; then
+              echo "::error::$soname is bundled but does not resolve"
+              ldd "$BUNDLE/$soname" || true
               fail=1
             fi
           done
-          if [ "$fail" -ne 0 ]; then exit 1; fi
-          echo "OK: all libs resolved on ${{ matrix.label }}"
+          for exe in dumpkeys; do
+            if [ ! -x "$BUNDLE/$exe" ]; then
+              echo "::error::$exe is executed by pynput but not bundled"
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ] || exit 1
+          echo "OK: dlopen'd libraries and helper binaries present"
+
+      - name: Launch
+        # Catches what static inspection cannot: a bundle that is complete on
+        # paper but does not run.
+        shell: bash
+        run: |
+          set -eu
+          if [ "${{ matrix.kind }}" = "appimage" ]; then
+            TARGET=squashfs-root/AppRun
+          else
+            TARGET=/opt/Perpetua/Perpetua
+          fi
+          set +e
+          timeout --signal=TERM 30 xvfb-run -a "$TARGET" > launch.log 2>&1
+          rc=$?
+          set -e
+          echo "--- launch log ---"
+          cat launch.log || true
+          echo "------------------"
+          # 124 = still running at the timeout, i.e. healthy.
+          if [ "$rc" -ne 124 ]; then
+            echo "::error::Perpetua exited with $rc on ${{ matrix.label }}"
+            exit 1
+          fi
+          for marker in "cannot open shared object file" "is not installed" "Backend import failed"; do
+            if grep -qi "$marker" launch.log; then
+              echo "::error::Missing runtime dependency on ${{ matrix.label }}: $marker"
+              exit 1
+            fi
+          done
+          echo "OK: launched and stayed up on ${{ matrix.label }}"
   update-release:
     name: Update Release
     if: github.event_name == 'release' || inputs.update-release
     needs: [build-desktop, build-linux, build-linux-rpm, smoke-test-linux]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v7
-        with:
-          pattern: Perpetua-*
-          path: artifacts
-          merge-multiple: true
-
       - name: Resolve release tag
         id: release-tag
         env:
@@ -500,7 +600,69 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+      - name: Checkout version file
+        if: steps.release-tag.outputs.tag == 'alpha'
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: src-gui/src-tauri/tauri.conf.json
+          sparse-checkout-cone-mode: false
+
+      # After the checkout: actions/checkout cleans the workspace and would
+      # delete the downloaded assets.
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: Perpetua-*
+          path: artifacts
+          merge-multiple: true
+
+      # The alpha is replaced only once its assets exist, so the README
+      # preview badge never points at a missing or empty release for longer
+      # than the swap itself. GITHUB_TOKEN keeps the new release from
+      # triggering another build.
+      - name: Publish alpha pre-release
+        if: steps.release-tag.outputs.tag == 'alpha'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          shopt -s nullglob
+          VERSION=$(jq -r .version src-gui/src-tauri/tauri.conf.json)
+          FILES=(artifacts/*.zip artifacts/*.deb artifacts/*.rpm artifacts/*.AppImage)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "::error::No build assets found, keeping the current alpha"
+            exit 1
+          fi
+          # A release PR merged while this build ran: the placeholder stays.
+          if gh release view "v${VERSION%-alpha}" >/dev/null 2>&1; then
+            echo "v${VERSION%-alpha} is already released, not publishing a stale alpha"
+            exit 0
+          fi
+
+          retry() {
+            for i in 1 2 3 4 5; do
+              "$@" && return 0
+              echo "Attempt $i failed: $*"
+              sleep $((i * 5))
+            done
+            return 1
+          }
+
+          # A failed attempt may leave a half-uploaded release: each attempt
+          # starts again from the delete.
+          publish() {
+            gh release delete alpha --yes --cleanup-tag || true
+            gh release create alpha "${FILES[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "v${VERSION}" \
+              --prerelease \
+              --generate-notes
+          }
+          retry publish
+
       - name: Upload release assets
+        if: steps.release-tag.outputs.tag != 'alpha'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release-tag.outputs.tag }}

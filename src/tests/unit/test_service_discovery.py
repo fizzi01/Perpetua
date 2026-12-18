@@ -21,7 +21,6 @@ Unit tests for ServiceDiscovery class.
 #
 
 import asyncio
-import hashlib
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -180,82 +179,6 @@ class TestServiceDiscoveryInit:
 
 
 # ============================================================================
-# UID Generation Tests
-# ============================================================================
-
-
-class TestUIDGeneration:
-    """Test UID generation functionality."""
-
-    def test_generate_uid_static_method(self):
-        """Test _generate_uid static method."""
-        host = "192.168.1.100"
-
-        with patch("time.time", return_value=1234567890.0):
-            uid = ServiceDiscovery.generate_uid(host)
-
-            # Verify UID is generated correctly
-            expected_string = f"{host}-{1234567890.0}"
-            expected_hash = hashlib.sha256(expected_string.encode()).hexdigest()[
-                : ServiceDiscovery.UID_LEN
-            ]
-
-            assert uid == expected_hash
-            assert len(uid) == ServiceDiscovery.UID_LEN
-
-    def test_generate_uid_different_hosts(self):
-        """Test that different hosts generate different UIDs."""
-        with patch("time.time", return_value=1234567890.0):
-            uid1 = ServiceDiscovery.generate_uid("192.168.1.100")
-            uid2 = ServiceDiscovery.generate_uid("192.168.1.101")
-
-            assert uid1 != uid2
-
-    def test_generate_uid_different_times(self):
-        """Test that different times generate different UIDs."""
-        host = "192.168.1.100"
-
-        with patch("time.time", return_value=1234567890.0):
-            uid1 = ServiceDiscovery.generate_uid(host)
-
-        with patch("time.time", return_value=1234567891.0):
-            uid2 = ServiceDiscovery.generate_uid(host)
-
-            assert uid1 != uid2
-
-    def test_generate_uid_deterministic(self):
-        """Test that UID generation is deterministic with same inputs."""
-        host = "192.168.1.100"
-        timestamp = 1234567890.0
-
-        with patch("time.time", return_value=timestamp):
-            uid1 = ServiceDiscovery.generate_uid(host)
-            uid2 = ServiceDiscovery.generate_uid(host)
-
-            assert uid1 == uid2
-
-    def test_generate_uid_exception_handling(self):
-        """Test exception handling in _generate_uid."""
-        with patch("hashlib.sha256", side_effect=Exception("Hash error")):
-            with pytest.raises(RuntimeError, match="Failed to generate UID"):
-                ServiceDiscovery.generate_uid("192.168.1.100")
-
-    def test_get_uid_initially_none(self, service_discovery):
-        """Test that get_uid returns None initially."""
-        assert service_discovery.get_uid() is None
-
-    @pytest.mark.anyio
-    async def test_get_uid_after_registration(self, service_discovery_with_mock):
-        """Test that get_uid returns UID after service registration."""
-        await service_discovery_with_mock.register_service("192.168.1.100", 8000)
-
-        uid = service_discovery_with_mock.get_uid()
-        assert uid is not None
-        assert isinstance(uid, str)
-        assert len(uid) == ServiceDiscovery.UID_LEN
-
-
-# ============================================================================
 # Hostname Resolution Tests
 # ============================================================================
 
@@ -351,13 +274,11 @@ class TestServiceRegistration:
         host = "192.168.1.100"
         port = 8000
 
-        await service_discovery_with_mock.register_service(host, port, uid=None)
+        await service_discovery_with_mock.register_service(host, port, uid="test_uid")
 
-        # Verify async_register_service was called
         mock_async_zeroconf.async_register_service.assert_called_once()
-
-        # Verify UID was generated
-        assert service_discovery_with_mock.get_uid() is not None
+        service_info = mock_async_zeroconf.async_register_service.call_args[0][0]
+        assert service_info.name.startswith("test_uid.")
 
     @pytest.mark.anyio
     async def test_register_service_empty_host(self, service_discovery_with_mock):
@@ -372,25 +293,6 @@ class TestServiceRegistration:
             await service_discovery._register_service("192.168.1.100", 8000)
 
     @pytest.mark.anyio
-    async def test_register_service_generates_uid(self, service_discovery_with_mock):
-        """Test that registration generates a UID."""
-        host = "192.168.1.100"
-        port = 8000
-
-        with patch("time.time", return_value=1234567890.0):
-            await service_discovery_with_mock.register_service(host, port, uid=None)
-
-            uid = service_discovery_with_mock.get_uid()
-            assert uid is not None
-
-            # Verify UID format
-            expected_string = f"{host}-{1234567890.0}"
-            expected_hash = hashlib.sha256(expected_string.encode()).hexdigest()[
-                : ServiceDiscovery.UID_LEN
-            ]
-            assert uid == expected_hash
-
-    @pytest.mark.anyio
     async def test_register_service_creates_correct_service_info(
         self, service_discovery_with_mock, mock_async_zeroconf
     ):
@@ -398,7 +300,7 @@ class TestServiceRegistration:
         host = "192.168.1.100"
         port = 8000
 
-        await service_discovery_with_mock.register_service(host, port, uid=None)
+        await service_discovery_with_mock.register_service(host, port, uid="test_uid")
 
         # Get the call arguments
         call_args = mock_async_zeroconf.async_register_service.call_args
@@ -420,23 +322,8 @@ class TestServiceRegistration:
 
         with pytest.raises(RuntimeError, match="Failed to register mDNS service"):
             await service_discovery_with_mock.register_service(
-                "192.168.1.100", 8000, uid=None
+                "192.168.1.100", 8000, uid="test_uid"
             )
-
-    @pytest.mark.anyio
-    async def test_register_service_multiple_times_same_uid(
-        self, service_discovery_with_mock
-    ):
-        """Test that registering multiple times uses the same UID."""
-        host = "192.168.1.100"
-
-        await service_discovery_with_mock.register_service(host, 8000, uid=None)
-        uid1 = service_discovery_with_mock.get_uid()
-
-        await service_discovery_with_mock.register_service(host, 8001, uid=None)
-        uid2 = service_discovery_with_mock.get_uid()
-
-        assert uid1 == uid2
 
     @pytest.mark.anyio
     async def test_register_service_with_custom_uid(self, service_discovery_with_mock):
@@ -447,9 +334,7 @@ class TestServiceRegistration:
 
         await service_discovery_with_mock.register_service(host, port, uid=custom_uid)
 
-        # Verify the custom UID was used
-        uid = service_discovery_with_mock.get_uid()
-        assert uid == custom_uid
+        assert service_discovery_with_mock._uid == custom_uid
 
     @pytest.mark.anyio
     async def test_register_service_with_hostname(
@@ -463,7 +348,9 @@ class TestServiceRegistration:
         with patch.object(
             ServiceDiscovery, "resolve_hostname", return_value="192.168.1.100"
         ) as mock_resolve:
-            await service_discovery_with_mock.register_service(hostname, port, uid=None)
+            await service_discovery_with_mock.register_service(
+                hostname, port, uid="test_uid"
+            )
 
             # Verify hostname was resolved
             mock_resolve.assert_called_once_with(hostname)
@@ -492,7 +379,7 @@ class TestServiceRegistration:
         ):
             with pytest.raises(RuntimeError, match="Failed to resolve"):
                 await service_discovery_with_mock.register_service(
-                    hostname, port, uid=None
+                    hostname, port, uid="test_uid"
                 )
 
 
@@ -527,7 +414,7 @@ class TestServiceUnregistration:
         """Test unregistering after registration."""
         # Register first
         await service_discovery_with_mock.register_service(
-            "192.168.1.100", 8000, uid=None
+            "192.168.1.100", 8000, uid="test_uid"
         )
 
         # Then unregister
@@ -958,11 +845,7 @@ class TestServiceDiscoveryIntegration:
         # Register service
         host = "192.168.1.100"
         port = 8000
-        await sd.register_service(host, port, uid=None)
-
-        # Verify UID was generated
-        uid = sd.get_uid()
-        assert uid is not None
+        await sd.register_service(host, port, uid="test_uid")
 
         # Verify registration was called
         mock_async_zeroconf.async_register_service.assert_called_once()

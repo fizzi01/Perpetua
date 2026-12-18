@@ -27,6 +27,8 @@ import shlex
 from pathlib import Path
 from typing import List, Optional
 
+from utils.fs import atomic_write_text
+
 from ._base import DEFAULT_ARGS, AutostartManager, AutostartStatus
 
 
@@ -99,9 +101,7 @@ class _LinuxAutostartManager(AutostartManager):
             "X-KDE-autostart-after=panel\n"
         )
 
-        path = self._desktop_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(contents, encoding="utf-8")
+        atomic_write_text(self._desktop_path, contents, mode=0o644, make_parents=True)
 
     def disable(self) -> None:
         try:

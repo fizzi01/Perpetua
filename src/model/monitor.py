@@ -17,9 +17,11 @@
 
 from dataclasses import dataclass
 
+from model.geometry import BoxMixin
+
 
 @dataclass(frozen=True)
-class MonitorInfo:
+class MonitorInfo(BoxMixin):
     """Geometry + metadata for a single connected display.
 
     Coordinates are in the OS global display space (primary monitor's

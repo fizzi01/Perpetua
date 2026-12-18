@@ -16,6 +16,10 @@
 #
 
 
+# The id a client knows its server by: the server has one per client.
+SERVER_PEER_ID = "server"
+
+
 class MissingTransportError(Exception):
     """Exception raised when a required transport mechanism is missing."""
 

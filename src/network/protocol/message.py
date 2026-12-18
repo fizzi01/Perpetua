@@ -444,17 +444,16 @@ class MessageBuilder:
 
     def create_keyboard_message(
         self,
-        key: str,
-        event: str,
+        payload: Dict[str, Any],
         source: Optional[str] = None,
         target: Optional[str] = None,
     ) -> ProtocolMessage:
-        """Create a keyboard event message with timestamp."""
+        """Create a keyboard stream message; ``payload`` is a ``KeyboardEvent``'s."""
         return ProtocolMessage(
             message_type=MessageType.KEYBOARD,
             timestamp=time.time(),
             sequence_id=self._next_sequence_id(),
-            payload={"key": key, "event": event},
+            payload=payload,
             source=source,
             target=target,
         )
@@ -538,25 +537,29 @@ class MessageBuilder:
         streams: Optional[List[int]] = None,
         source: Optional[str] = None,
         target: Optional[str] = None,
-        server_uid: Optional[str] = None,
         monitors: Optional[List[Dict[str, Any]]] = None,
+        capabilities: Optional[Dict[str, Any]] = None,
+        host_name: Optional[str] = None,
     ) -> ProtocolMessage:
         """Create a handshake message with timestamp. ``monitors`` is the
-        optional per-monitor layout; legacy peers ignore unknown keys."""
+        optional per-monitor layout, ``capabilities`` what the client can
+        do (``cursor_feedback``) and ``host_name`` its display name, a label;
+        legacy peers ignore unknown keys."""
         return ProtocolMessage(
             message_type=MessageType.EXCHANGE,
             timestamp=time.time(),
             sequence_id=self._next_sequence_id(),
             payload={
                 "client_name": client_name,
+                "host_name": host_name,
                 "screen_resolution": screen_resolution,
                 "screen_position": screen_position,
                 "ack": ack,
                 "ssl": ssl,
                 "streams": streams or [],
                 "additional_params": additional_params or {},
-                "server_uid": server_uid,
                 "monitors": monitors or [],
+                "capabilities": capabilities or {},
             },
             source=source,
             target=target,

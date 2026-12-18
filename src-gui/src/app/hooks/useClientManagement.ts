@@ -36,8 +36,8 @@ export function isPlaced(client: {placements?: MonitorPlacement[]}): boolean {
 }
 
 /**
- * Hook to manage client state consistently
- * Uses robust matching logic based on uid -> ip -> name
+ * Hook to manage client state consistently.
+ * Clients are matched by device id only.
  */
 export function useClientManagement() {
     const [clients, setClients] = useState<Client[]>([]);
@@ -46,59 +46,18 @@ export function useClientManagement() {
     const connectedCount = clients.filter(c => c.status === 'online').length;
 
     /**
-     * Find an existing client using cascading match logic:
-     * 1. If the incoming client has a UID, match ONLY by UID. IP/hostname
-     *    fallback is restricted to records that have no UID yet (upgrading a
-     *    still-anonymous entry) - never merge into a record with a different
-     *    UID, which would clobber a distinct client that merely shares an IP
-     *    or hostname (e.g. two machines behind the same NAT).
-     * 2. If it has no UID, fall back to IP, then hostname (legacy).
+     * Find an existing client: the device id is the only key.
      */
     const findExistingClient = useCallback((clientData: ClientObj, clientList: Client[]) => {
-        if (clientData.uid) {
-            const byUid = clientList.find(c => c.uid === clientData.uid);
-            if (byUid) return byUid;
-
-            // UID present but unknown: only adopt a still-anonymous record
-            // (no UID) that overlaps by IP/hostname; skip records that carry a
-            // different UID.
-            const anon = (c: Client) => !c.uid;
-            if (clientData.ip_addresses && clientData.ip_addresses.length > 0) {
-                const byIp = clientList.find(c => anon(c) && c.ips && clientData.ip_addresses.some(ip => c.ips!.includes(ip)));
-                if (byIp) return byIp;
-            }
-            if (clientData.host_name) {
-                const byName = clientList.find(c => anon(c) && c.name === clientData.host_name);
-                if (byName) return byName;
-            }
-            return undefined;
-        }
-
-        // No UID: match by IP if present (any IP overlap)
-        if (clientData.ip_addresses && clientData.ip_addresses.length > 0) {
-            const byIp = clientList.find(c => c.ips && clientData.ip_addresses.some(ip => c.ips!.includes(ip)));
-            if (byIp) return byIp;
-        }
-
-        // Finally try by hostname
-        if (clientData.host_name) {
-            const byName = clientList.find(c => c.name === clientData.host_name);
-            if (byName) return byName;
-        }
-
-        return undefined;
+        return clientData.uid ? clientList.find(c => c.uid === clientData.uid) : undefined;
     }, []);
 
     /**
-     * Generate a unique ID for the client based on available data
+     * Stable id for the list: the device id. Old records without one fall back
+     * to their name, for display only.
      */
     const generateClientId = useCallback((clientData: ClientObj) => {
-        // Prefer UID if available
-        if (clientData.uid) return clientData.uid;
-        // Otherwise use IP
-        if (clientData.ip_addresses && clientData.ip_addresses.length > 0) return `ip:${clientData.ip_addresses[0]}`;
-        // Lastly use hostname
-        return `host:${clientData.host_name}`;
+        return clientData.uid || `name:${clientData.host_name}`;
     }, []);
 
     /**
@@ -136,7 +95,7 @@ export function useClientManagement() {
                     if (c.id === existing.id) {
                         return {
                             ...c,
-                            uid: clientData.uid || c.uid, // Update UID if now available
+                            uid: clientData.uid || c.uid,
                             name: clientData.host_name || c.name,
                             ips: clientData.ip_addresses || c.ips,
                             status: connected ? 'online' as const : 'offline' as const,
@@ -162,31 +121,6 @@ export function useClientManagement() {
             }
         });
     }, [findExistingClient, createClient]);
-
-    /** Add a client manually (for authorization); lands unplaced until the Layout Editor positions it. */
-    const addClient = useCallback((hostname: string, ips: string[]) => {
-        const newClient: Client = {
-            id: ips[0] || hostname,
-            name: hostname,
-            ips: ips,
-            status: 'offline' as const,
-        };
-
-        setClients(prev => {
-            // Check if it doesn't already exist
-            const exists = prev.some(c =>
-                (ips.length > 0 && c.ips && ips.some(ip => c.ips!.includes(ip))) ||
-                (hostname && c.name === hostname)
-            );
-
-            if (exists) {
-                console.warn(`[ClientManagement] Client already exists:`, hostname || ips[0]);
-                return prev;
-            }
-
-            return [...prev, newClient];
-        });
-    }, []);
 
     /**
      * Remove a client
@@ -215,7 +149,6 @@ export function useClientManagement() {
         clients,
         connectedCount,
         updateClientStatus,
-        addClient,
         removeClient,
         disconnectAll,
         reset,

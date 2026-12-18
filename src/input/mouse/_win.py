@@ -875,9 +875,6 @@ class ClientMouseController(_base.ClientMouseController):
     Its main purpose is to move the mouse cursor and perform clicks.
     """
 
-    MOVEMENT_HISTORY_N_THRESHOLD = 4
-    MOVEMENT_HISTORY_LEN = 5
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # Private user32 handle so our SendInput argtypes don't clobber the
@@ -892,7 +889,7 @@ class ClientMouseController(_base.ClientMouseController):
         ]
         self._user32.SendInput.restype = wintypes.UINT
 
-    def _inject_relative(self, dx: int, dy: int) -> tuple[int, int]:
+    def _inject_relative(self, dx: int, dy: int) -> None:
         """Send a relative mouse motion via ``SendInput``.
 
         pynput's ``Controller.move`` sets an absolute cursor position, which
@@ -900,9 +897,6 @@ class ClientMouseController(_base.ClientMouseController):
         ``MOUSEEVENTF_MOVE`` event (without ``MOUSEEVENTF_ABSOLUTE``) delivers
         genuine dx/dy deltas that DirectInput and the standard input pipeline
         consume.
-
-        The delta always moves the visible cursor here - Windows never pins it
-        on our behalf - so the applied displacement is the delta itself.
         """
         try:
             inp = _INPUT(type=_INPUT_MOUSE)
@@ -915,7 +909,6 @@ class ClientMouseController(_base.ClientMouseController):
                 dwExtraInfo=0,
             )
             self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
-            return (int(dx), int(dy))
         except Exception as e:
             self._logger.error("relative SendInput injection failed", error=str(e))
-            return super()._inject_relative(dx, dy)
+            super()._inject_relative(dx, dy)

@@ -17,67 +17,7 @@
  *
  */
 
-import type {
-    Edge,
-    LayoutBinding,
-    LayoutSlot,
-    MonitorInfo,
-    MonitorPlacement,
-} from "../api/Interface";
-
-// Mirrors utils.screen._monitor's overlap/routing helpers - keep in lock-step with the Python side.
-
-export function slotsOverlap(a: LayoutSlot, b: LayoutSlot): boolean {
-    if (a.monitor_id !== b.monitor_id || a.edge !== b.edge) return false;
-    // Touching at a single point counts as disjoint (clean split at 0.5 is valid).
-    return !(a.segment_end <= b.segment_start || b.segment_end <= a.segment_start);
-}
-
-export interface LayoutValidationResult {
-    ok: boolean;
-    errors: string[];
-    errorsByIndex: Record<number, string[]>;
-}
-
-export function validateLayout(
-    bindings: LayoutBinding[],
-    knownMonitorIds?: Set<number>,
-): LayoutValidationResult {
-    const errors: string[] = [];
-    const errorsByIndex: Record<number, string[]> = {};
-
-    const pushError = (i: number, msg: string) => {
-        errors.push(msg);
-        if (!errorsByIndex[i]) errorsByIndex[i] = [];
-        errorsByIndex[i].push(msg);
-    };
-
-    if (knownMonitorIds) {
-        bindings.forEach((b, i) => {
-            if (!knownMonitorIds.has(b.slot.monitor_id)) {
-                pushError(
-                    i,
-                    `Unknown monitor #${b.slot.monitor_id} for client ${b.client_uid}`,
-                );
-            }
-        });
-    }
-
-    for (let i = 0; i < bindings.length; i++) {
-        for (let j = i + 1; j < bindings.length; j++) {
-            if (slotsOverlap(bindings[i].slot, bindings[j].slot)) {
-                const msg =
-                    `Overlap: client ${bindings[i].client_uid} and ` +
-                    `${bindings[j].client_uid} on monitor #${bindings[i].slot.monitor_id} ` +
-                    `${bindings[i].slot.edge}`;
-                pushError(i, msg);
-                pushError(j, msg);
-            }
-        }
-    }
-
-    return {ok: errors.length === 0, errors, errorsByIndex};
-}
+import type {LayoutStatus, MonitorInfo, MonitorPlacement} from "../api/Interface";
 
 export interface ViewMetrics {
     scale: number;
@@ -170,99 +110,8 @@ export function monitorRectInCanvas(
     };
 }
 
-// Picks the monitor edge closest to a canvas point (canvas px) for drop targeting.
-export interface EdgeHit {
-    monitorId: number;
-    edge: Edge;
-    axisNorm: number;
-    distancePx: number;
-}
-
-export function pickClosestEdge(
-    canvasX: number,
-    canvasY: number,
-    monitors: MonitorInfo[],
-    metrics: CanvasMetrics,
-): EdgeHit | null {
-    let best: EdgeHit | null = null;
-    for (const m of monitors) {
-        const r = monitorRectInCanvas(m, metrics);
-        const candidates: Array<{edge: Edge; dist: number; axisNorm: number}> = [
-            {
-                edge: "left",
-                dist: Math.abs(canvasX - r.left),
-                axisNorm: (canvasY - r.top) / Math.max(1, r.height),
-            },
-            {
-                edge: "right",
-                dist: Math.abs(canvasX - (r.left + r.width)),
-                axisNorm: (canvasY - r.top) / Math.max(1, r.height),
-            },
-            {
-                edge: "top",
-                dist: Math.abs(canvasY - r.top),
-                axisNorm: (canvasX - r.left) / Math.max(1, r.width),
-            },
-            {
-                edge: "bottom",
-                dist: Math.abs(canvasY - (r.top + r.height)),
-                axisNorm: (canvasX - r.left) / Math.max(1, r.width),
-            },
-        ];
-        for (const c of candidates) {
-            if (c.axisNorm < 0 || c.axisNorm > 1) continue;
-            if (best === null || c.dist < best.distancePx) {
-                best = {
-                    monitorId: m.monitor_id,
-                    edge: c.edge,
-                    axisNorm: Math.max(0, Math.min(1, c.axisNorm)),
-                    distancePx: c.dist,
-                };
-            }
-        }
-    }
-    return best;
-}
-
-// Free segment disjoint from existing slots on the same (monitor, edge); null if fully occupied.
-export function findFreeSegment(
-    bindings: LayoutBinding[],
-    monitorId: number,
-    edge: Edge,
-    preferredCenter: number,
-    minWidth = 0.1,
-): [number, number] | null {
-    const taken = bindings
-        .filter(
-            (b) => b.slot.monitor_id === monitorId && b.slot.edge === edge,
-        )
-        .map((b) => [b.slot.segment_start, b.slot.segment_end] as [number, number])
-        .sort((a, b) => a[0] - b[0]);
-
-    const gaps: Array<[number, number]> = [];
-    let cursor = 0;
-    for (const [s, e] of taken) {
-        if (s > cursor) gaps.push([cursor, s]);
-        cursor = Math.max(cursor, e);
-    }
-    if (cursor < 1) gaps.push([cursor, 1]);
-
-    let best: [number, number] | null = null;
-    let bestDist = Infinity;
-    for (const [s, e] of gaps) {
-        if (e - s < minWidth) continue;
-        const mid = (s + e) / 2;
-        const dist = Math.abs(mid - preferredCenter);
-        if (dist < bestDist) {
-            best = [s, e];
-            bestDist = dist;
-        }
-    }
-    return best;
-}
-
-
 // Workspace placement helpers. Adjacency in a shared virtual workspace replaces the old TOP/BOTTOM/LEFT/RIGHT enum.
+// Mirrors model.geometry's overlap/adjacency helpers - keep in lock-step with the Python side.
 
 export interface Rect {
     x: number;
@@ -461,4 +310,63 @@ export function suggestInitialPlacement(
     const primary = serverMonitors.find(m => m.is_primary) || serverMonitors[0];
     const y = primary ? primary.min_y : bounds.y;
     return {x: bounds.x + bounds.width + 20, y};
+}
+
+/** How the daemon treats a placement: as is, moved, in error, or held out (ghost). */
+export type PlacementState = 'active' | 'adjusted' | 'error' | 'inactive';
+
+/** A placement in the editor: where it routes now, plus the daemon's verdict. */
+export interface EditorPlacement extends MonitorPlacement {
+    state?: PlacementState;
+    /** The stored position, when an error keeps the placement elsewhere. */
+    intent?: MonitorPlacement;
+}
+
+const placementKey = (uid: string, mid: number) => `${uid}:${mid}`;
+
+/**
+ * Editor placements from the stored ones and the layout in force.
+ * A placement starts where it routes, so Save confirms what the admin sees;
+ * ghosts keep their stored position and are always saved back.
+ */
+export function placementsForEditor(
+    stored: MonitorPlacement[],
+    status: Partial<LayoutStatus>,
+): EditorPlacement[] {
+    if (!status.layout_in_force) return stored.map((p) => ({...p}));
+    const inForce = new Map<string, MonitorPlacement>();
+    for (const [uid, list] of Object.entries(status.layout_in_force)) {
+        for (const p of list) inForce.set(placementKey(uid, p.client_monitor_id), {...p, client_uid: uid});
+    }
+    const inactive = new Set<string>();
+    for (const [uid, mids] of Object.entries(status.layout_inactive ?? {})) {
+        for (const mid of mids) inactive.add(placementKey(uid, mid));
+    }
+    const states = new Map<string, Set<string>>();
+    for (const i of status.layout_issues ?? []) {
+        const k = placementKey(i.client_uid, i.client_monitor_id);
+        states.set(k, (states.get(k) ?? new Set()).add(i.state));
+    }
+    return stored.map((p) => {
+        const k = placementKey(p.client_uid, p.client_monitor_id);
+        if (inactive.has(k)) return {...p, state: 'inactive'};
+        const issue = states.get(k);
+        const state: PlacementState = issue?.has('error') ? 'error' : issue?.has('adjusted') ? 'adjusted' : 'active';
+        const current = inForce.get(k);
+        if (!current) return {...p, state};
+        const moved = current.workspace_x !== p.workspace_x || current.workspace_y !== p.workspace_y;
+        return state === 'error' && moved ? {...current, state, intent: p} : {...current, state};
+    });
+}
+
+/** The placement as the admin left it: the daemon's verdict no longer applies. */
+export function asEdited<T extends MonitorPlacement>(p: T): MonitorPlacement {
+    return {
+        client_uid: p.client_uid,
+        client_monitor_id: p.client_monitor_id,
+        workspace_x: p.workspace_x,
+        workspace_y: p.workspace_y,
+        width: p.width,
+        height: p.height,
+    };
 }

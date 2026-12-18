@@ -15,14 +15,30 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+from functools import cache
 from importlib import import_module
 from os import environ
 from sys import platform
 from typing import Any, Callable, NamedTuple
 
+from utils import (
+    BACKEND_IMPORT_ERRORS,
+    backend_failures,
+    record_backend_failure,
+    unavailable_symbol,
+)
+
 
 def is_linux() -> bool:
     return platform.startswith("linux")
+
+
+def is_darwin() -> bool:
+    return platform == "darwin"
+
+
+def is_windows() -> bool:
+    return platform == "win32"
 
 
 def is_wayland() -> bool:
@@ -32,23 +48,59 @@ def is_wayland() -> bool:
     )
 
 
-def _current_desktop() -> str:
-    """Return the lowercase XDG_CURRENT_DESKTOP value (first entry)."""
-    raw = environ.get("XDG_CURRENT_DESKTOP", "")
-    return raw.split(":")[0].strip().lower()
+PORTAL_PROBE_TIMEOUT = 2.0
 
 
-def is_gnome() -> bool:
-    return _current_desktop() in ("gnome", "ubuntu", "pop")
+@cache
+def portal_versions() -> dict[str, int]:
+    """Versions of the RemoteDesktop and InputCapture portals; {} off Wayland.
+
+    Asked once per process. Registers the app id first, since the portal ties
+    it to the D-Bus connection on the first call. A portal that cannot be asked
+    offers nothing.
+    """
+    if not (is_linux() and is_wayland()):
+        return {}
+    from utils.logging import get_logger
+
+    log = get_logger("PortalProbe")
+    try:
+        from input._portal import ensure_host_app_registered
+        from pyinputcapture import portal_versions as probe
+
+        ensure_host_app_registered()
+        versions = dict(probe(timeout=PORTAL_PROBE_TIMEOUT))
+    except Exception as exc:
+        log.warning(
+            "Portal capabilities unknown, Wayland input disabled",
+            error=str(exc) or type(exc).__name__,
+        )
+        return {}
+    log.info("Portal capabilities", **versions)
+    return versions
 
 
-def is_wlroots() -> bool:
-    """Compositors based on wlroots (Sway, Hyprland, etc.)."""
-    return _current_desktop() in ("sway", "hyprland", "wayfire", "river", "wlroots")
+def remote_desktop_available() -> bool:
+    """Whether a RemoteDesktop backend exists behind a frontend with ConnectToEIS.
+
+    The version is the frontend's: a backend without ConnectToEIS still reads
+    as available and fails at connect time instead.
+    """
+    return portal_versions().get("remote_desktop", 0) >= 2
 
 
-def is_kde() -> bool:
-    return _current_desktop() in ("kde", "plasma")
+def input_capture_available() -> bool:
+    """Whether input can be captured through libei (any InputCapture version)."""
+    return portal_versions().get("input_capture", 0) >= 1
+
+
+def cursor_feedback_available() -> bool:
+    """Whether this machine, as a client, can read its own cursor position.
+
+    False when input goes through a libei sender, which gets no position back:
+    the server then tracks the cursor and sends absolute positions.
+    """
+    return not remote_desktop_available()
 
 
 class BackendRule(NamedTuple):
@@ -94,7 +146,12 @@ def resolve_backend(
             component, name = rule.pynput_force
             environ[f"PYNPUT_BACKEND_{component.upper()}"] = name
 
-        mod = import_module(rule.module, package)
+        try:
+            mod = import_module(rule.module, package)
+        except BACKEND_IMPORT_ERRORS as exc:
+            # A backend import must never abort process start; see utils.
+            record_backend_failure(package, rule.module, f"{type(exc).__name__}: {exc}")
+            continue
 
         for export_name, attr_name in rule.symbols.items():
             exports.setdefault(export_name, getattr(mod, attr_name))
@@ -102,4 +159,19 @@ def resolve_backend(
         for key, name in rule.names.items():
             backend.setdefault(key, name)
 
+    # Symbols no surviving rule provided become stubs that raise on first use,
+    # so the failure surfaces where the feature is exercised, not at import.
+    for rule in rules:
+        for export_name in rule.symbols:
+            if export_name not in exports:
+                exports[export_name] = _unavailable(package, export_name)
+        for key in rule.names:
+            backend.setdefault(key, "unavailable")
+
     return backend, exports
+
+
+def _unavailable(package: str, symbol: str) -> type:
+    """Build a placeholder for a symbol no backend could provide."""
+    causes = "; ".join(f.error for f in backend_failures()) or "no rule matched"
+    return unavailable_symbol(symbol, f"{package}.{symbol} is unavailable: {causes}")

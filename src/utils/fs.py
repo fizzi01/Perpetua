@@ -39,6 +39,7 @@ def atomic_write_bytes(
     data: bytes,
     *,
     mode: Optional[int] = None,
+    make_parents: bool = False,
 ) -> None:
     """Atomically write *data* to *path*.
 
@@ -49,17 +50,23 @@ def atomic_write_bytes(
             before the rename so the destination never appears with a wider
             permission set. On Windows the call is mostly a no-op for non
             read-only bits; this is intentional.
+        make_parents: Create the parent directory first if it is missing.
 
     The temp file is created in the same directory as *path* to keep the
     final ``os.replace`` atomic (rename across filesystems is not).
     """
     target = os.fspath(path)
     directory = os.path.dirname(target) or "."
+    if make_parents:
+        os.makedirs(directory, exist_ok=True)
 
     fd, tmp = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=directory)
     try:
         try:
-            os.write(fd, data)
+            view = memoryview(data)
+            while view:
+                # os.write may accept only part of the buffer.
+                view = view[os.write(fd, view) :]
             try:
                 os.fsync(fd)
             except OSError:
@@ -88,6 +95,9 @@ def atomic_write_text(
     *,
     encoding: str = "utf-8",
     mode: Optional[int] = None,
+    make_parents: bool = False,
 ) -> None:
     """Atomically write *text* to *path*, encoded with *encoding*."""
-    atomic_write_bytes(path, text.encode(encoding), mode=mode)
+    atomic_write_bytes(
+        path, text.encode(encoding), mode=mode, make_parents=make_parents
+    )

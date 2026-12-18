@@ -114,3 +114,44 @@ def test_atomic_write_bytes_overwrites_existing(tmp_path):
     atomic_write_bytes(target, b"NEW")
 
     assert target.read_bytes() == b"NEW"
+
+
+def test_atomic_write_bytes_make_parents_creates_missing_dirs(tmp_path):
+    target = tmp_path / "a" / "b" / "blob.bin"
+
+    atomic_write_bytes(target, b"data", make_parents=True)
+
+    assert target.read_bytes() == b"data"
+
+
+def test_atomic_write_text_make_parents_creates_missing_dirs(tmp_path):
+    target = tmp_path / "a" / "note.txt"
+
+    atomic_write_text(target, "ciao", make_parents=True)
+
+    assert target.read_text(encoding="utf-8") == "ciao"
+
+
+def test_atomic_write_bytes_without_make_parents_requires_dir(tmp_path):
+    target = tmp_path / "missing" / "blob.bin"
+
+    with pytest.raises(FileNotFoundError):
+        atomic_write_bytes(target, b"data")
+
+    assert not (tmp_path / "missing").exists()
+
+
+def test_atomic_write_bytes_completes_short_writes(tmp_path, monkeypatch):
+    """os.write may accept fewer bytes than given; the rest must still land."""
+    target = tmp_path / "blob.bin"
+    payload = bytes(range(256)) * 4
+    real_write = os.write
+
+    def short_write(fd, data):
+        return real_write(fd, bytes(data[:7]))
+
+    monkeypatch.setattr(os, "write", short_write)
+
+    atomic_write_bytes(target, payload)
+
+    assert target.read_bytes() == payload

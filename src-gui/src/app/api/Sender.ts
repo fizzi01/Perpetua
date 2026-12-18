@@ -31,46 +31,62 @@ export function stopServer(): Promise<void> {
     return invoke(getType(CommandType, CommandType.StopServer));
 }
 
-export function addClient(hostname: string, ip_addresses: string[]): Promise<void> {
-    return invoke(getType(CommandType, CommandType.AddClient), {
-        hostname,
-        ipAddresses: ip_addresses,
-    });
+export function removeClient(client_uid: string): Promise<void> {
+    return invoke(getType(CommandType, CommandType.RemoveClient), {clientUid: client_uid});
 }
 
-export function removeClient(client_uid: string, hostname: string, ip_address: string): Promise<void> {
-    return invoke(getType(CommandType, CommandType.RemoveClient), {clientUid: client_uid, hostname, ipAddress: ip_address});
+export function listPairedServers(): Promise<void> {
+    return invoke(getType(CommandType, CommandType.ListPairedServers));
 }
 
-export function approveClient(peer_ip: string): Promise<void> {
+export function unpairServer(device_id: string): Promise<void> {
+    return invoke(getType(CommandType, CommandType.UnpairServer), {deviceId: device_id});
+}
+
+export function approveClient(client_uid: string): Promise<void> {
     return invoke(getType(CommandType, CommandType.ApproveClient), {
-        peerIp: peer_ip,
+        clientUid: client_uid,
     });
 }
 
-export function denyClient(peer_ip: string): Promise<void> {
-    return invoke(getType(CommandType, CommandType.DenyClient), {peerIp: peer_ip});
+export function denyClient(client_uid: string): Promise<void> {
+    return invoke(getType(CommandType, CommandType.DenyClient), {clientUid: client_uid});
 }
 
-/** Persist a client's workspace placements. UID is preferred; hostname/IP fallbacks for unpaired clients. */
+// Snake-case keys match the daemon's expected dict shape.
+function toWirePlacement(p: MonitorPlacement) {
+    return {
+        client_monitor_id: p.client_monitor_id,
+        workspace_x: p.workspace_x,
+        workspace_y: p.workspace_y,
+        width: p.width,
+        height: p.height,
+    };
+}
+
+/** Persist a client's workspace placements. */
 export function setClientLayout(
-    clientUid: string | undefined,
+    clientUid: string,
     placements: MonitorPlacement[],
-    extra: {hostname?: string; ipAddress?: string} = {},
 ): Promise<void> {
     return invoke(getType(CommandType, CommandType.SetClientLayout), {
         clientUid,
-        hostname: extra.hostname,
-        ipAddress: extra.ipAddress,
-        // Snake-case keys match the daemon's expected dict shape.
-        placements: placements.map((p) => ({
-            client_monitor_id: p.client_monitor_id,
-            workspace_x: p.workspace_x,
-            workspace_y: p.workspace_y,
-            width: p.width,
-            height: p.height,
-        })),
+        placements: placements.map(toWirePlacement),
     });
+}
+
+/** Persist the placements of several clients at once (client uid -> placements). */
+export function setLayout(layout: Record<string, MonitorPlacement[]>): Promise<void> {
+    const wire: Record<string, ReturnType<typeof toWirePlacement>[]> = {};
+    for (const [uid, placements] of Object.entries(layout)) {
+        wire[uid] = placements.map(toWirePlacement);
+    }
+    return invoke(getType(CommandType, CommandType.SetLayout), {layout: wire});
+}
+
+/** Tell the daemon the admin saw the automatic layout changes of `resolutionId`. */
+export function ackLayoutUpdate(resolutionId: string): Promise<void> {
+    return invoke(getType(CommandType, CommandType.AckLayoutUpdate), {resolutionId});
 }
 
 export function saveServerConfig(host: string, port: number, sslEnabled: boolean): Promise<void> {

@@ -18,6 +18,7 @@
 
 import pytest
 
+from model.placement import Placement
 from event import BusEventType, ClientDisconnectedEvent
 from network.stream import StreamType
 
@@ -33,20 +34,8 @@ from tests.integration.test_topology import (
 
 def _placement(server_edge):
     return {
-        "left": {
-            "client_monitor_id": 0,
-            "workspace_x": -1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        },
-        "right": {
-            "client_monitor_id": 0,
-            "workspace_x": 1920,
-            "workspace_y": 0,
-            "width": 1920,
-            "height": 1080,
-        },
+        "left": Placement(0, -1920, 0, 1920, 1080),
+        "right": Placement(0, 1920, 0, 1920, 1080),
     }[server_edge]
 
 

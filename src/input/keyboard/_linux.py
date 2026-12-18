@@ -14,57 +14,23 @@
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
-
-
-from event.bus import EventBus
-from network.stream.handler import StreamHandler
+"""Linux: decode evdev events from the grabbed keyboards."""
 
 from . import _base
-from .backend import Key, KeyCode
+from .backend import KeyboardHook
+from .decode import EvdevDecoder, EvdevRawEvent
+from .keys import Platform, keymap_for
 
 
 class ServerKeyboardListener(_base.ServerKeyboardListener):
-    def __init__(
-        self,
-        event_bus: EventBus,
-        stream_handler: StreamHandler,
-        command_stream: StreamHandler,
-        filtering: bool = True,
-    ):
-        super().__init__(
-            event_bus,
-            stream_handler,
-            command_stream,
-            filtering,
-        )
+    def _create_decoder(self) -> EvdevDecoder:
+        return EvdevDecoder(keymap_for(Platform.EVDEV))
 
-    def _canonical(self, key):
-        if isinstance(key, Key):
-            if key in self._MOD_MAP:
-                return self._MOD_MAP[key]
-            try:
-                return KeyCode.from_vk(key.value.vk)
-            except Exception:
-                pass
-        # Normalize character keys to lowercase so Shift+P matches 'p'
-        if isinstance(key, KeyCode) and key.char is not None:
-            lower = key.char.lower()
-            if lower != key.char:
-                return KeyCode(char=lower)
-        return key
+    def _create_hook(self):
+        return KeyboardHook(on_event=self._on_event)
 
-    def _xorg_suppress_filter(self, event):
-        if self._listening:
-            return False
-
-        return event
+    def _on_event(self, event) -> bool:
+        return self._handle_raw(EvdevRawEvent(event.code, event.value))
 
 
-class ClientKeyboardController(_base.ClientKeyboardController):
-    def __init__(
-        self,
-        event_bus: EventBus,
-        stream_handler: StreamHandler,
-        command_stream: StreamHandler,
-    ):
-        super().__init__(event_bus, stream_handler, command_stream)
+ClientKeyboardController = _base.ClientKeyboardController

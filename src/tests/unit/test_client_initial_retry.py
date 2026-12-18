@@ -19,9 +19,9 @@
 Covers:
 * ``ConnectingEvent`` serialization (new notification type).
 * ``ConnectionHandler.update_target`` retargeting.
-* ``Client._has_server_configured`` predicate.
-* ``Client._handle_server_availability`` no-services branch: proceed-and-retry
-  when a server is configured and auto-reconnect is on; fast-fail otherwise.
+* ``Client._handle_server_availability`` in fixed mode: the address set by the
+  user is the target; an unreachable one is retried when auto-reconnect is on,
+  and fails fast otherwise.
 """
 
 from unittest.mock import AsyncMock
@@ -83,65 +83,43 @@ def make_client(tmp_path, monkeypatch):
     return _make
 
 
-# These build a Client (whose constructor allocates asyncio.Future/Lock), so
-# they run under anyio's loop even though the predicate itself is sync.
-@pytest.mark.anyio
-async def test_has_server_configured_host_only(make_client):
-    client = make_client()
-    client.config.set_server_connection(host="10.0.0.9", port=55655)
-    assert client._has_server_configured() is True
+def _offline(client):
+    client._probe_tcp = AsyncMock(return_value=False)
+    client._probe_identity = AsyncMock(return_value=None)
 
 
 @pytest.mark.anyio
-async def test_has_server_configured_hostname_only(make_client):
-    client = make_client()
-    client.config.set_server_connection(hostname="srv.local", port=55655)
-    assert client._has_server_configured() is True
-
-
-@pytest.mark.anyio
-async def test_has_server_configured_missing_port(make_client):
-    client = make_client()
-    client.config.set_server_connection(host="10.0.0.9", port=0)
-    assert client._has_server_configured() is False
-
-
-@pytest.mark.anyio
-async def test_has_server_configured_nothing(make_client):
-    client = make_client()
-    assert client._has_server_configured() is False
-
-
-@pytest.mark.anyio
-async def test_availability_proceeds_when_configured_and_autoreconnect(make_client):
-    """Configured server + auto-reconnect + nothing discovered -> proceed (retry)."""
+async def test_fixed_address_is_retried_when_autoreconnect(make_client):
     client = make_client()
     client.config.set_server_connection(
         host="10.0.0.9", port=55655, auto_reconnect=True
     )
-    client._found_services = []
-    client.check_server_availability = AsyncMock(return_value=False)
-    # The one-shot probe must NOT be used on the retry path.
-    client._is_server_available = AsyncMock(return_value=False)
+    _offline(client)
 
-    result = await client._handle_server_availability()
-
-    assert result is True
-    client._is_server_available.assert_not_called()
+    assert await client._handle_server_availability() is True
+    assert client.get_target() == ("10.0.0.9", 55655)
 
 
 @pytest.mark.anyio
-async def test_availability_fastfails_when_autoreconnect_disabled(make_client):
-    """Auto-reconnect off -> keep the one-shot probe / fast-fail."""
+async def test_fixed_address_fails_fast_without_autoreconnect(make_client):
     client = make_client()
     client.config.set_server_connection(
         host="10.0.0.9", port=55655, auto_reconnect=False
     )
-    client._found_services = []
-    client.check_server_availability = AsyncMock(return_value=False)
-    client._is_server_available = AsyncMock(return_value=False)
+    _offline(client)
 
-    result = await client._handle_server_availability()
+    assert await client._handle_server_availability() is False
 
-    assert result is False
-    client._is_server_available.assert_awaited_once()
+
+@pytest.mark.anyio
+async def test_fixed_hostname_is_the_target(make_client):
+    """The GUI stores a name in ``hostname`` with an empty ``host``."""
+    client = make_client()
+    client.config.set_server_connection(
+        host="", hostname="studio.local", port=55655, auto_reconnect=True
+    )
+    _offline(client)
+
+    assert await client._handle_server_availability() is True
+    assert client.get_target() == ("studio.local", 55655)
+    assert client.config.get_server_host() == ""

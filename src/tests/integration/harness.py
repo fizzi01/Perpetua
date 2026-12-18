@@ -35,6 +35,7 @@ monitor reconciliation - is production code.
 from tests.unit import _MOCK_PYNPUT
 
 import asyncio
+import functools
 from contextlib import ExitStack, contextmanager
 from typing import Optional
 from unittest.mock import MagicMock, patch
@@ -142,9 +143,10 @@ class BridgeStreamHandler:
     ``send`` builds an outbound frame with the *real* ``MessageExchange``
     builder (identical to :meth:`_ServerStreamHandler._send_logic`) and
     ships the encoded bytes to the peer's :meth:`deliver_bytes`, which
-    decodes with ``ProtocolMessage.from_bytes`` and dispatches through
-    the peer exchange's registered handler - exercising the production
-    encode/decode path while skipping only the socket + TLS + reassembly.
+    decodes with ``ProtocolMessage.from_bytes`` and hands it to the peer
+    exchange's receive path, stamped with this side's id as a real
+    transport would - exercising the production encode/decode path while
+    skipping only the socket + TLS.
     """
 
     def __init__(
@@ -168,9 +170,9 @@ class BridgeStreamHandler:
         """Route this side's outbound sends to ``peer``'s inbound dispatch."""
         self._peer = peer
         await self._exchange.set_transport(
-            send_callback=peer.deliver_bytes,
+            send_callback=functools.partial(peer.deliver_bytes, self._default_source),
             receive_callback=None,
-            tr_id="default",
+            tr_id=peer._default_source,
         )
         self._transport_ready = True
 
@@ -198,9 +200,10 @@ class BridgeStreamHandler:
         asyncio.ensure_future(self.send(data))
         return True
 
-    async def deliver_bytes(self, data: bytes) -> None:
+    async def deliver_bytes(self, origin: str, data: bytes) -> None:
+        """Receive ``data`` from the peer whose transport id is ``origin``."""
         msg = ProtocolMessage.from_bytes(data)
-        await self._exchange.dispatch_message(msg)
+        await self._exchange._receive_message(msg, origin)
 
 
 # ============================================================================
@@ -276,8 +279,31 @@ def _mouse_controller_mock():
     return m
 
 
-def _keyboard_controller_mock():
-    return MagicMock(name="KeyboardController")
+def _keyboard_injector_mock():
+    injector = MagicMock(name="KeyInjector")
+    injector.inject.return_value = True
+    return injector
+
+
+class _PassthroughDecoder:
+    """Raw events are already ``KeyTransition`` objects in the bridge."""
+
+    def decode(self, raw):
+        return (raw,)
+
+
+class BridgeKeyboardListener(ServerKeyboardListener):
+    """Server keyboard listener without an OS hook.
+
+    Tests feed ``KeyTransition`` objects to ``_handle_raw`` as the hook
+    thread would.
+    """
+
+    def _create_decoder(self):
+        return _PassthroughDecoder()
+
+    def _create_hook(self):
+        return MagicMock(name="KeyboardHook")
 
 
 # ============================================================================
@@ -340,6 +366,7 @@ class Harness:
         self.client.bus = self.client_bus
 
         self._guard: Optional[_CursorGuardShim] = None
+        self._driven: Optional[str] = None
         self._reconciler = None
         self._reconcile_clients: Optional[ClientsManager] = None
 
@@ -382,13 +409,12 @@ class Harness:
         await self._c_cmd.connect_to(self._s_cmd)
 
     async def build(self) -> "Harness":
-        from command import CommandHandler
+        from command import ClientCommandHandler, ServerCommandHandler
 
         await self._wire_transports()
 
         # -- server components, under the server geometry ------------------
         self.server.mouse_mock = _mouse_controller_mock()
-        self.server.kbd_mock = _keyboard_controller_mock()
         self.server.clipboard = FakeClipboard()
         with _Geometry(self._server_bboxes, self._server_primary):
             with (
@@ -397,11 +423,7 @@ class Harness:
                     return_value=self.server.mouse_mock,
                 ),
                 patch("input.mouse._base.MouseListener"),
-                patch(
-                    "input.keyboard._base.KeyboardController",
-                    return_value=self.server.kbd_mock,
-                ),
-                patch("input.keyboard._base.KeyboardListener"),
+                patch("input.keyboard._base.LockState", side_effect=OSError),
             ):
                 self.server.listener = ServerMouseListener(
                     self.server_bus,
@@ -410,7 +432,7 @@ class Harness:
                     filtering=False,
                 )
                 self.server.mouse_controller = ServerMouseController(self.server_bus)
-                self.server.kbd_listener = ServerKeyboardListener(
+                self.server.kbd_listener = BridgeKeyboardListener(
                     self.server_bus,
                     self._s_kbd,
                     self._s_cmd,
@@ -427,13 +449,13 @@ class Harness:
                     self._s_clip,
                     clipboard=self.server.clipboard,
                 )
-                self.server.command_handler = CommandHandler(
-                    self.server_bus, self._s_cmd
+                self.server.command_handler = ServerCommandHandler(
+                    self.server_bus, self._s_cmd, driven=lambda: self._driven
                 )
 
         # -- client components, under the client geometry ------------------
         self.client.mouse_mock = _mouse_controller_mock()
-        self.client.kbd_mock = _keyboard_controller_mock()
+        self.client.kbd_mock = _keyboard_injector_mock()
         self.client.clipboard = FakeClipboard()
         with _Geometry(self._client_bboxes, self._client_primary):
             with (
@@ -442,9 +464,10 @@ class Harness:
                     return_value=self.client.mouse_mock,
                 ),
                 patch(
-                    "input.keyboard._base.KeyboardController",
+                    "input.keyboard._base.KeyInjector",
                     return_value=self.client.kbd_mock,
                 ),
+                patch("input.keyboard._base.LockState", side_effect=OSError),
             ):
                 self.client.mouse = ClientMouseController(
                     self.client_bus,
@@ -454,7 +477,6 @@ class Harness:
                 self.client.kbd = ClientKeyboardController(
                     self.client_bus,
                     self._c_kbd,
-                    self._c_cmd,
                 )
                 self.client.clip_listener = ClipboardListener(
                     self.client_bus,
@@ -467,13 +489,30 @@ class Harness:
                     self._c_clip,
                     clipboard=self.client.clipboard,
                 )
-                self.client.command_handler = CommandHandler(
+                self.client.command_handler = ClientCommandHandler(
                     self.client_bus, self._c_cmd
                 )
 
         # Server-bus SCREEN_CHANGE_GUARD -> ACTIVE_SCREEN_CHANGED shim.
         self._guard = _CursorGuardShim(self.server_bus)
+        # The client the server command stream drives: the last one
+        # activated, kept on the return to the server (as in production).
+        self.server_bus.subscribe(
+            BusEventType.ACTIVE_SCREEN_CHANGED, self._on_active_screen_changed
+        )
         return self
+
+    def focus_server_on_client(self) -> None:
+        """Put the server in the state it reaches driving the bridge client."""
+        listener = self.server.listener
+        listener._active_clients = {self.client_uid: True}
+        listener._active_client_uid = self.client_uid
+        listener._listening = True
+        self._driven = self.client_uid
+
+    async def _on_active_screen_changed(self, data):
+        if data is not None and data.active_screen is not None:
+            self._driven = data.active_screen
 
     # -- server monitor reconciliation (step 2f) --------------------------
 
@@ -508,6 +547,7 @@ class Harness:
         server.event_bus = self.server_bus
         server.config = _StubConfig(cm)
         server._client_locks = {}
+        server._reset_layout_state()
         server._known_monitors_signature = ()
         server._notification_callback = None
         server._logger = get_logger("IntegrationReconcileServer")
@@ -551,8 +591,8 @@ class Harness:
         """Spin until ``predicate()`` is true.
 
         Loop-yields first (deterministic loop-bound work); only executor-
-        bound work - the client keyboard injection runs the OS ``press``
-        via ``run_in_executor`` - needs the tiny real-sleep fallback tail.
+        bound work - the client keyboard injection runs on the follower
+        thread - needs the tiny real-sleep fallback tail.
         """
         for _ in range(tries):
             if predicate():

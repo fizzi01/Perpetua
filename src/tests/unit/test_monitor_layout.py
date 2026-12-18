@@ -18,18 +18,14 @@
 
 import pytest
 
+from model.placement import Placement
 from utils.screen import (
     Edge,
     EdgeBinding,
-    LayoutBinding,
-    LayoutReconciliation,
-    LayoutSlot,
-    LayoutValidator,
     MonitorInfo,
     MonitorLayout,
     compute_edge_bindings,
     compute_intra_client_bindings,
-    reconcile_bindings_with_client_monitors,
 )
 
 
@@ -54,164 +50,28 @@ class TestMonitorLayoutNeighbors:
         primary = _mon(monitor_id=0, x=0, y=0, w=1920, h=1080, primary=True)
         layout = MonitorLayout(monitors=(primary, upper))
 
-        assert layout.has_neighbor_left(primary, y=500) is False
-        assert layout.has_neighbor_right(primary, y=500) is False
-        assert layout.has_neighbor_top(primary, x=960) is True
+        assert layout.has_neighbor(primary, Edge.LEFT, 500) is False
+        assert layout.has_neighbor(primary, Edge.RIGHT, 500) is False
+        assert layout.has_neighbor(primary, Edge.TOP, 960) is True
 
     def test_side_by_side_monitors_have_horizontal_neighbours(self):
         left = _mon(monitor_id=0, x=0, y=0, w=1920, h=1080, primary=True)
         right = _mon(monitor_id=1, x=1920, y=0, w=1920, h=1080)
         layout = MonitorLayout(monitors=(left, right))
 
-        assert layout.has_neighbor_right(left, y=500) is True
-        assert layout.has_neighbor_left(right, y=500) is True
-        assert layout.has_neighbor_left(left, y=500) is False
-        assert layout.has_neighbor_right(right, y=500) is False
+        assert layout.has_neighbor(left, Edge.RIGHT, 500) is True
+        assert layout.has_neighbor(right, Edge.LEFT, 500) is True
+        assert layout.has_neighbor(left, Edge.LEFT, 500) is False
+        assert layout.has_neighbor(right, Edge.RIGHT, 500) is False
 
     def test_neighbour_check_respects_y_range(self):
         primary = _mon(monitor_id=0, x=0, y=0, w=1920, h=1080, primary=True)
         partial_top = _mon(monitor_id=1, x=0, y=-720, w=600, h=720)
         layout = MonitorLayout(monitors=(primary, partial_top))
 
-        assert layout.has_neighbor_top(primary, x=300) is True
+        assert layout.has_neighbor(primary, Edge.TOP, 300) is True
         # Past the partial top monitor's right edge.
-        assert layout.has_neighbor_top(primary, x=1500) is False
-
-
-class TestLayoutSlot:
-    def test_segment_validation_rejects_inverted_range(self):
-        with pytest.raises(ValueError):
-            LayoutSlot(
-                monitor_id=0, edge=Edge.RIGHT, segment_start=0.6, segment_end=0.5
-            )
-
-    def test_segment_validation_rejects_empty_range(self):
-        with pytest.raises(ValueError):
-            LayoutSlot(
-                monitor_id=0, edge=Edge.RIGHT, segment_start=0.5, segment_end=0.5
-            )
-
-    def test_segment_validation_rejects_out_of_unit_range(self):
-        with pytest.raises(ValueError):
-            LayoutSlot(
-                monitor_id=0, edge=Edge.RIGHT, segment_start=-0.1, segment_end=0.5
-            )
-        with pytest.raises(ValueError):
-            LayoutSlot(
-                monitor_id=0, edge=Edge.RIGHT, segment_start=0.0, segment_end=1.5
-            )
-
-    def test_is_full_edge(self):
-        assert LayoutSlot(0, Edge.RIGHT).is_full_edge() is True
-        assert LayoutSlot(0, Edge.RIGHT, 0.0, 0.5).is_full_edge() is False
-
-    def test_overlaps_disjoint_when_different_monitor(self):
-        a = LayoutSlot(0, Edge.RIGHT)
-        b = LayoutSlot(1, Edge.RIGHT)
-        assert a.overlaps(b) is False
-
-    def test_overlaps_disjoint_when_different_edge(self):
-        a = LayoutSlot(0, Edge.RIGHT)
-        b = LayoutSlot(0, Edge.LEFT)
-        assert a.overlaps(b) is False
-
-    def test_overlaps_clean_split_is_disjoint(self):
-        # Touching at a single point is disjoint so a 0/0.5/1 split works.
-        top = LayoutSlot(0, Edge.RIGHT, 0.0, 0.5)
-        bottom = LayoutSlot(0, Edge.RIGHT, 0.5, 1.0)
-        assert top.overlaps(bottom) is False
-        assert bottom.overlaps(top) is False
-
-    def test_overlaps_when_segments_intersect(self):
-        a = LayoutSlot(0, Edge.RIGHT, 0.0, 0.6)
-        b = LayoutSlot(0, Edge.RIGHT, 0.4, 1.0)
-        assert a.overlaps(b) is True
-        assert b.overlaps(a) is True
-
-    def test_contains_secondary_half_open_interval(self):
-        slot = LayoutSlot(0, Edge.RIGHT, 0.0, 0.5)
-        assert slot.contains_secondary(0.0) is True
-        assert slot.contains_secondary(0.49) is True
-        # Upper bound is exclusive so split boundaries route deterministically.
-        assert slot.contains_secondary(0.5) is False
-
-    def test_roundtrip_dict(self):
-        slot = LayoutSlot(7, Edge.TOP, 0.25, 0.75)
-        assert LayoutSlot.from_dict(slot.to_dict()) == slot
-
-
-class TestLayoutBinding:
-    def test_roundtrip_dict(self):
-        slot = LayoutSlot(3, Edge.LEFT, 0.0, 0.5)
-        b = LayoutBinding(slot=slot, client_uid="client-A", client_monitor_id=2)
-        assert LayoutBinding.from_dict(b.to_dict()) == b
-
-    def test_roundtrip_dict_without_target_monitor(self):
-        slot = LayoutSlot(0, Edge.RIGHT)
-        b = LayoutBinding(slot=slot, client_uid="client-B")
-        restored = LayoutBinding.from_dict(b.to_dict())
-        assert restored == b
-        assert restored.client_monitor_id is None
-
-
-class TestLayoutValidator:
-    def test_disjoint_layout_validates(self):
-        bindings = [
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.0, 0.5), "client-A"),
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.5, 1.0), "client-B"),
-            LayoutBinding(LayoutSlot(1, Edge.LEFT), "client-C"),
-        ]
-        ok, errors = LayoutValidator().validate(bindings)
-        assert ok is True
-        assert errors == []
-
-    def test_overlap_is_rejected_with_descriptive_error(self):
-        bindings = [
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.0, 0.6), "client-A"),
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.4, 1.0), "client-B"),
-        ]
-        ok, errors = LayoutValidator().validate(bindings)
-        assert ok is False
-        assert len(errors) == 1
-        assert "client-A" in errors[0]
-        assert "client-B" in errors[0]
-
-    def test_multiple_overlaps_all_reported(self):
-        bindings = [
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.0, 0.8), "client-A"),
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.2, 1.0), "client-B"),
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.3, 0.7), "client-C"),
-        ]
-        ok, errors = LayoutValidator().validate(bindings)
-        assert ok is False
-        # Three pairwise conflicts: (A,B), (A,C), (B,C).
-        assert len(errors) == 3
-
-    def test_unknown_monitor_id_reported(self):
-        bindings = [LayoutBinding(LayoutSlot(99, Edge.RIGHT), "client-A")]
-        ok, errors = LayoutValidator(known_monitor_ids={0, 1}).validate(bindings)
-        assert ok is False
-        assert any("99" in e for e in errors)
-
-    def test_slot_for_routes_to_matching_binding(self):
-        bindings = [
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.0, 0.5), "client-A"),
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.5, 1.0), "client-B"),
-        ]
-        v = LayoutValidator()
-        a = v.slot_for(bindings, monitor_id=0, edge=Edge.RIGHT, axis_norm=0.2)
-        b = v.slot_for(bindings, monitor_id=0, edge=Edge.RIGHT, axis_norm=0.8)
-        assert a is not None and a.client_uid == "client-A"
-        assert b is not None and b.client_uid == "client-B"
-
-    def test_slot_for_returns_none_when_segment_unassigned(self):
-        bindings = [
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.0, 0.5), "client-A"),
-        ]
-        v = LayoutValidator()
-        assert v.slot_for(bindings, 0, Edge.RIGHT, 0.7) is None
-        assert v.slot_for(bindings, 0, Edge.LEFT, 0.2) is None
-        assert v.slot_for(bindings, 1, Edge.RIGHT, 0.2) is None
+        assert layout.has_neighbor(primary, Edge.TOP, 1500) is False
 
 
 class TestComplexLayouts:
@@ -222,19 +82,19 @@ class TestComplexLayouts:
         top = _mon(2, 960, -1080, 1920, 1080)
         layout = MonitorLayout(monitors=(primary, right, top))
 
-        assert layout.has_neighbor_bottom(primary, x=100) is False
-        assert layout.has_neighbor_bottom(primary, x=1800) is False
+        assert layout.has_neighbor(primary, Edge.BOTTOM, 100) is False
+        assert layout.has_neighbor(primary, Edge.BOTTOM, 1800) is False
         # top covers primary.top only for x in [960, 1920).
-        assert layout.has_neighbor_top(primary, x=500) is False
-        assert layout.has_neighbor_top(primary, x=1500) is True
-        assert layout.has_neighbor_left(primary, y=500) is False
-        assert layout.has_neighbor_right(primary, y=500) is True
+        assert layout.has_neighbor(primary, Edge.TOP, 500) is False
+        assert layout.has_neighbor(primary, Edge.TOP, 1500) is True
+        assert layout.has_neighbor(primary, Edge.LEFT, 500) is False
+        assert layout.has_neighbor(primary, Edge.RIGHT, 500) is True
 
-        assert layout.has_neighbor_top(top, x=1500) is False
-        assert layout.has_neighbor_left(top, y=-500) is False
-        assert layout.has_neighbor_right(top, y=-500) is False
-        assert layout.has_neighbor_bottom(top, x=1500) is True
-        assert layout.has_neighbor_bottom(top, x=2000) is True
+        assert layout.has_neighbor(top, Edge.TOP, 1500) is False
+        assert layout.has_neighbor(top, Edge.LEFT, -500) is False
+        assert layout.has_neighbor(top, Edge.RIGHT, -500) is False
+        assert layout.has_neighbor(top, Edge.BOTTOM, 1500) is True
+        assert layout.has_neighbor(top, Edge.BOTTOM, 2000) is True
 
     def test_l_shape_layout_has_dead_zone_handled(self):
         # L-shape: primary + smaller monitor on top-left only. Dead zone
@@ -243,8 +103,8 @@ class TestComplexLayouts:
         top_left = _mon(1, 0, -720, 1280, 720)
         layout = MonitorLayout(monitors=(primary, top_left))
 
-        assert layout.has_neighbor_top(primary, x=500) is True
-        assert layout.has_neighbor_top(primary, x=1500) is False
+        assert layout.has_neighbor(primary, Edge.TOP, 500) is True
+        assert layout.has_neighbor(primary, Edge.TOP, 1500) is False
 
         # Dead zone returns None; edge detector snaps to the closest monitor.
         assert layout.find_monitor_at(1500, -300) is None
@@ -257,114 +117,21 @@ class TestComplexLayouts:
         br = _mon(3, 1920, 1080, 1920, 1080)
         layout = MonitorLayout(monitors=(tl, tr, bl, br))
 
-        assert layout.has_neighbor_top(tl, x=500) is False
-        assert layout.has_neighbor_left(tl, y=500) is False
-        assert layout.has_neighbor_right(tl, y=500) is True
-        assert layout.has_neighbor_bottom(tl, x=500) is True
+        assert layout.has_neighbor(tl, Edge.TOP, 500) is False
+        assert layout.has_neighbor(tl, Edge.LEFT, 500) is False
+        assert layout.has_neighbor(tl, Edge.RIGHT, 500) is True
+        assert layout.has_neighbor(tl, Edge.BOTTOM, 500) is True
 
-        assert layout.has_neighbor_bottom(br, x=2400) is False
-        assert layout.has_neighbor_right(br, y=1500) is False
-        assert layout.has_neighbor_top(br, x=2400) is True
-        assert layout.has_neighbor_left(br, y=1500) is True
-
-    def test_complex_layout_full_slot_routing(self):
-        bindings = [
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.0, 0.5), "client-A"),
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT, 0.5, 1.0), "client-B"),
-            LayoutBinding(LayoutSlot(1, Edge.RIGHT), "client-C"),
-            LayoutBinding(LayoutSlot(2, Edge.TOP), "client-D"),
-        ]
-
-        v = LayoutValidator(known_monitor_ids={0, 1, 2})
-        ok, errors = v.validate(bindings)
-        assert ok, errors
-
-        def _route(monitor_id: int, edge: Edge, axis_norm: float) -> str:
-            b = v.slot_for(bindings, monitor_id, edge, axis_norm)
-            assert b is not None, f"no slot for ({monitor_id}, {edge}, {axis_norm})"
-            return b.client_uid
-
-        assert _route(0, Edge.RIGHT, 0.1) == "client-A"
-        assert _route(0, Edge.RIGHT, 0.9) == "client-B"
-        assert _route(1, Edge.RIGHT, 0.3) == "client-C"
-        assert _route(2, Edge.TOP, 0.5) == "client-D"
-        assert v.slot_for(bindings, 1, Edge.LEFT, 0.5) is None
-
-
-class TestLayoutReconciliation:
-    def test_client_disconnects_monitor_drops_pinned_binding(self):
-        bindings = [
-            LayoutBinding(
-                LayoutSlot(0, Edge.RIGHT, 0.0, 0.5),
-                "client-A",
-                client_monitor_id=2,
-            ),
-            # Unpinned binding for the same client must survive.
-            LayoutBinding(
-                LayoutSlot(0, Edge.RIGHT, 0.5, 1.0),
-                "client-A",
-            ),
-        ]
-        result = reconcile_bindings_with_client_monitors(
-            bindings, client_uid="client-A", client_monitor_ids=[0, 1]
-        )
-
-        assert isinstance(result, LayoutReconciliation)
-        assert not result.is_clean
-        assert len(result.dropped) == 1
-        assert result.dropped[0].client_monitor_id == 2
-        assert len(result.kept) == 1
-        assert result.kept[0].client_monitor_id is None
-        assert result.missing_monitor_ids == frozenset({2})
-
-    def test_unrelated_client_bindings_are_kept(self):
-        bindings = [
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT), "client-A", client_monitor_id=5),
-            LayoutBinding(LayoutSlot(0, Edge.LEFT), "client-B", client_monitor_id=99),
-        ]
-        result = reconcile_bindings_with_client_monitors(
-            bindings, client_uid="client-A", client_monitor_ids=[0]
-        )
-
-        assert len(result.dropped) == 1
-        assert result.dropped[0].client_uid == "client-A"
-        kept_uids = {b.client_uid for b in result.kept}
-        assert "client-B" in kept_uids
-
-    def test_all_monitors_present_keeps_everything(self):
-        bindings = [
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT), "client-A", client_monitor_id=0),
-            LayoutBinding(LayoutSlot(0, Edge.LEFT), "client-A", client_monitor_id=1),
-        ]
-        result = reconcile_bindings_with_client_monitors(
-            bindings, client_uid="client-A", client_monitor_ids=[0, 1]
-        )
-        assert result.is_clean
-        assert len(result.kept) == 2
-        assert result.dropped == ()
-
-    def test_client_with_no_monitors_drops_all_pinned(self):
-        bindings = [
-            LayoutBinding(LayoutSlot(0, Edge.RIGHT), "client-A", client_monitor_id=0),
-            LayoutBinding(LayoutSlot(0, Edge.LEFT), "client-A"),
-        ]
-        result = reconcile_bindings_with_client_monitors(
-            bindings, client_uid="client-A", client_monitor_ids=[]
-        )
-        assert len(result.dropped) == 1
-        assert len(result.kept) == 1  # the unpinned one survives
+        assert layout.has_neighbor(br, Edge.BOTTOM, 2400) is False
+        assert layout.has_neighbor(br, Edge.RIGHT, 1500) is False
+        assert layout.has_neighbor(br, Edge.TOP, 2400) is True
+        assert layout.has_neighbor(br, Edge.LEFT, 1500) is True
 
 
 class TestComputeEdgeBindings:
     @staticmethod
     def _placement(client_monitor_id: int, x: int, y: int, w: int, h: int) -> dict:
-        return {
-            "client_monitor_id": client_monitor_id,
-            "workspace_x": x,
-            "workspace_y": y,
-            "width": w,
-            "height": h,
-        }
+        return Placement(client_monitor_id, x, y, w, h)
 
     def test_full_right_abutment_produces_full_segment(self):
         server = _mon(0, 0, 0, 1920, 1080, primary=True)
@@ -496,15 +263,7 @@ class TestClientObjPlacements:
         )
 
     def test_placements_roundtrip_through_dict(self):
-        placements = [
-            {
-                "client_monitor_id": 0,
-                "workspace_x": 1920,
-                "workspace_y": 0,
-                "width": 1280,
-                "height": 1080,
-            }
-        ]
+        placements = [Placement(0, 1920, 0, 1280, 1080)]
         c = self._make_client(placements)
         from model.client import ClientObj
 
@@ -512,15 +271,7 @@ class TestClientObjPlacements:
         assert restored.placements == placements
 
     def test_get_edge_bindings_uses_server_monitors(self):
-        placements = [
-            {
-                "client_monitor_id": 0,
-                "workspace_x": 1920,
-                "workspace_y": 200,
-                "width": 1280,
-                "height": 720,
-            }
-        ]
+        placements = [Placement(0, 1920, 200, 1280, 720)]
         c = self._make_client(placements)
         server_monitors = [_mon(0, 0, 0, 1920, 1080)]
         bindings = c.get_edge_bindings(server_monitors)
@@ -558,8 +309,8 @@ class TestEffectivePlacementSynthesis:
         c = self._make_client("right")
         ps = c.get_effective_placements([server])
         assert len(ps) == 1
-        assert ps[0]["workspace_x"] == 1920
-        assert ps[0]["workspace_y"] == 0
+        assert ps[0].workspace_x == 1920
+        assert ps[0].workspace_y == 0
         bindings = c.get_edge_bindings([server])
         assert len(bindings) == 1
         assert bindings[0].server_edge == Edge.RIGHT
@@ -570,22 +321,22 @@ class TestEffectivePlacementSynthesis:
         server = _mon(0, 0, 0, 1920, 1080, primary=True)
         c = self._make_client("left")
         ps = c.get_effective_placements([server])
-        assert ps[0]["workspace_x"] == -ps[0]["width"]
-        assert ps[0]["workspace_y"] == 0
+        assert ps[0].workspace_x == -ps[0].width
+        assert ps[0].workspace_y == 0
 
     def test_top_synthesizes_above_server(self):
         server = _mon(0, 0, 0, 1920, 1080, primary=True)
         c = self._make_client("top")
         ps = c.get_effective_placements([server])
-        assert ps[0]["workspace_x"] == 0
-        assert ps[0]["workspace_y"] == -ps[0]["height"]
+        assert ps[0].workspace_x == 0
+        assert ps[0].workspace_y == -ps[0].height
 
     def test_bottom_synthesizes_below_server(self):
         server = _mon(0, 0, 0, 1920, 1080, primary=True)
         c = self._make_client("bottom")
         ps = c.get_effective_placements([server])
-        assert ps[0]["workspace_x"] == 0
-        assert ps[0]["workspace_y"] == 1080
+        assert ps[0].workspace_x == 0
+        assert ps[0].workspace_y == 1080
 
     def test_synthesis_uses_client_primary_monitor_dims(self):
         # Mirror the client's primary so denormalisation stays accurate.
@@ -593,23 +344,15 @@ class TestEffectivePlacementSynthesis:
         client_mon = _mon(7, 0, 0, 1280, 720, primary=True)
         c = self._make_client("right", monitors=[client_mon])
         ps = c.get_effective_placements([server])
-        assert ps[0]["client_monitor_id"] == 7
-        assert ps[0]["width"] == 1280
-        assert ps[0]["height"] == 720
+        assert ps[0].client_monitor_id == 7
+        assert ps[0].width == 1280
+        assert ps[0].height == 720
 
     def test_real_placements_take_precedence_over_screen_position(self):
         # Explicit placements win over the legacy screen_position.
         server = _mon(0, 0, 0, 1920, 1080, primary=True)
         c = self._make_client("right")
-        c.placements = [
-            {
-                "client_monitor_id": 0,
-                "workspace_x": 0,
-                "workspace_y": -720,
-                "width": 1280,
-                "height": 720,
-            }
-        ]
+        c.placements = [Placement(0, 0, -720, 1280, 720)]
         ps = c.get_effective_placements([server])
         assert ps == c.placements
 
@@ -642,15 +385,7 @@ class TestEffectivePlacementsExplicitOnly:
         secondary = MonitorInfo(
             monitor_id=1, min_x=0, min_y=1080, max_x=1920, max_y=2160
         )
-        explicit = [
-            {
-                "client_monitor_id": 0,
-                "workspace_x": 1920,
-                "workspace_y": 0,
-                "width": 1920,
-                "height": 1080,
-            }
-        ]
+        explicit = [Placement(0, 1920, 0, 1920, 1080)]
         c = self._make_client(explicit, [primary, secondary])
         ps = c.get_effective_placements([_mon(0, 0, 0, 1920, 1080, primary=True)])
         assert ps == explicit
@@ -663,20 +398,8 @@ class TestEffectivePlacementsExplicitOnly:
             monitor_id=1, min_x=0, min_y=1080, max_x=1920, max_y=2160
         )
         explicit = [
-            {
-                "client_monitor_id": 0,
-                "workspace_x": 1920,
-                "workspace_y": 0,
-                "width": 1920,
-                "height": 1080,
-            },
-            {
-                "client_monitor_id": 1,
-                "workspace_x": -1920,
-                "workspace_y": 0,
-                "width": 1920,
-                "height": 1080,
-            },
+            Placement(0, 1920, 0, 1920, 1080),
+            Placement(1, -1920, 0, 1920, 1080),
         ]
         c = self._make_client(explicit, [primary, secondary])
         ps = c.get_effective_placements([_mon(0, 0, 0, 1920, 1080, primary=True)])
@@ -694,19 +417,13 @@ class TestEffectivePlacementsExplicitOnly:
         c = self._make_client([], [primary, secondary], screen_position="right")
         ps = c.get_effective_placements([_mon(0, 0, 0, 1920, 1080, primary=True)])
         assert len(ps) == 1
-        assert ps[0]["client_monitor_id"] == 0
+        assert ps[0].client_monitor_id == 0
 
 
 class TestComputeIntraClientBindings:
     @staticmethod
     def _placement(client_monitor_id: int, x: int, y: int, w: int, h: int) -> dict:
-        return {
-            "client_monitor_id": client_monitor_id,
-            "workspace_x": x,
-            "workspace_y": y,
-            "width": w,
-            "height": h,
-        }
+        return Placement(client_monitor_id, x, y, w, h)
 
     def test_single_placement_yields_no_bindings(self):
         assert (

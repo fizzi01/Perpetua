@@ -27,6 +27,7 @@ import time
 import threading
 
 from os import path
+from pathlib import PurePath
 import signal
 import socket
 import sys
@@ -34,8 +35,10 @@ from typing import Optional, Dict, Any, Callable
 from enum import StrEnum
 
 from config import ApplicationConfig, ServerConfig, ClientConfig
+from model.client import MAX_NAME_LEN, ClientObj
 from service.client import Client
 from service.server import Server, ServerStartError
+from utils.crypto.legacy import archive_legacy_files
 from utils.crypto.sharing import CertificateReceiveError
 from utils import BackgroundTasks
 from utils.logging import Logger, get_logger
@@ -43,6 +46,9 @@ from utils.cli import DaemonArguments
 from utils.permissions import PermissionChecker
 from utils.permissions._base import PermissionResult, PermissionStatus, PermissionType
 from utils.runtime import (
+    DAEMON_SOCKET_NAME,
+    DAEMON_TCP_HOST,
+    DEFAULT_DAEMON_PORT,
     env_endpoint_override,
     endpoint_to_socket_path,
     format_tcp_endpoint,
@@ -101,7 +107,6 @@ class DaemonCommand(StrEnum):
     GET_CLIENT_CONFIG = "get_client_config"
     SET_CLIENT_CONFIG = "set_client_config"
     SAVE_CONFIG = "save_config"
-    RELOAD_CONFIG = "reload_config"
 
     # Stream management
     ENABLE_STREAM = "enable_stream"
@@ -109,7 +114,6 @@ class DaemonCommand(StrEnum):
     GET_STREAMS = "get_streams"
 
     # Client management (server only)
-    ADD_CLIENT = "add_client"
     REMOVE_CLIENT = "remove_client"
     EDIT_CLIENT = "edit_client"
     LIST_CLIENTS = "list_clients"
@@ -118,6 +122,8 @@ class DaemonCommand(StrEnum):
     LIST_PENDING_APPROVALS = "list_pending_approvals"
     # Multi-monitor layout (server only)
     SET_CLIENT_LAYOUT = "set_client_layout"
+    SET_LAYOUT = "set_layout"
+    ACK_LAYOUT_UPDATE = "ack_layout_update"
 
     # SSL/Certificate management
     ENABLE_SSL = "enable_ssl"
@@ -131,6 +137,8 @@ class DaemonCommand(StrEnum):
     CHECK_SERVER_CHOICE_NEEDED = "check_server_choice_needed"
     GET_FOUND_SERVERS = "get_found_servers"
     CHOOSE_SERVER = "choose_server"
+    LIST_PAIRED_SERVERS = "list_paired_servers"
+    UNPAIR_SERVER = "unpair_server"
     CHECK_OTP_NEEDED = "check_otp_needed"
 
     # Service discovery
@@ -218,6 +226,17 @@ class CommandHandler:
         cls._handlers.clear()
 
 
+def _wire_hook(obj: Any) -> Any:
+    """Cleanup for the GUI wire: a path travels as a string.
+
+    Inside the daemon paths stay Path objects. Any other unknown type is
+    still refused, so a wrong payload is not hidden.
+    """
+    if isinstance(obj, PurePath):
+        return str(obj)
+    raise TypeError(f"Encoding objects of type {type(obj).__name__} is unsupported")
+
+
 class Daemon:
     """Command-socket daemon controlling the Client/Server services.
 
@@ -226,18 +245,23 @@ class Daemon:
     """
 
     if IS_WINDOWS:
-        DEFAULT_SOCKET_PATH = f"127.0.0.1:{ApplicationConfig.DEFAULT_DAEMON_PORT}"
+        DEFAULT_SOCKET_PATH = f"{DAEMON_TCP_HOST}:{DEFAULT_DAEMON_PORT}"
     else:
         # Unix socket lives under $XDG_RUNTIME_DIR on Linux (tmpfs, per-session)
         # and falls back to the state dir if that's not available; macOS keeps
         # the historical location under ~/Library/Caches/Perpetua.
         DEFAULT_SOCKET_PATH: str = path.join(
             ApplicationConfig.get_runtime_path(),
-            ApplicationConfig.DEFAULT_UNIX_SOCK_NAME,
+            DAEMON_SOCKET_NAME,
         )
 
     MAX_CONNECTIONS = 1
     BUFFER_SIZE = 16384
+    # Generous ceiling on one payload: large enough for any status snapshot,
+    # small enough that a corrupt length cannot drive an unbounded allocation.
+    MAX_FRAME_BYTES = 16 * 1024 * 1024
+    # Bytes a frame adds to its payload: the 4-byte length and the trailer.
+    FRAME_OVERHEAD = 5
     # Cap concurrent commands so an abusive client can't spam the
     # fire-and-forget task set unbounded.
     MAX_CONCURRENT_COMMANDS = 16
@@ -253,7 +277,7 @@ class Daemon:
     # so a hung shutdown surfaces in diagnostics instead of being masked.
     FORCE_EXIT_ENV_VAR = "PERPETUA_DAEMON_FORCE_EXIT"
 
-    _encoder = msgspec.json.Encoder()
+    _encoder = msgspec.json.Encoder(enc_hook=_wire_hook)
     _decoder = msgspec.json.Decoder()
 
     def __init__(
@@ -599,6 +623,19 @@ class Daemon:
             )
             os._exit(0)
 
+    def _archive_legacy_certificates(self) -> None:
+        """Set aside the files of the old CA scheme: every device pairs again once."""
+        try:
+            moved = archive_legacy_files(self.app_config.get_certificate_path())
+        except OSError as e:
+            self._logger.warning("Could not archive old certificates", error=str(e))
+            return
+        if moved:
+            self._logger.warning(
+                "Old certificates archived: pair each device again once",
+                files=moved,
+            )
+
     def _pre_configure(self):
         """Backfill missing hostname/UID on Client/Server configs before start."""
         if self._client_config:
@@ -647,6 +684,7 @@ class Daemon:
                 self._logger.warning("Could not load configurations", error=str(e))
 
         self._pre_configure()
+        self._archive_legacy_certificates()
 
         try:
             if IS_WINDOWS:
@@ -790,8 +828,8 @@ class Daemon:
             host, port_str = self.socket_path.split(":", 1)
             preferred_port = int(port_str)
         else:
-            host = "127.0.0.1"
-            preferred_port = ApplicationConfig.DEFAULT_DAEMON_PORT
+            host = DAEMON_TCP_HOST
+            preferred_port = DEFAULT_DAEMON_PORT
 
         self._logger.debug(
             f"Checking if daemon is already running on {host}:{preferred_port}..."
@@ -837,24 +875,50 @@ class Daemon:
                 self._endpoint_url = format_tcp_endpoint(host, port)
                 return
             except OSError as e:
-                # errno 48 on macOS, 98 on Linux, 10048 on Windows
+                # Busy (48 macOS, 98 Linux, 10048 Windows) and denied
+                # (13 EACCES, 10013 WSAEACCES) are both "unusable port".
+                # On Windows a port inside an excluded range (Hyper-V, WSL,
+                # winnat) denies the bind instead of reporting it in use.
+                msg = str(e).lower()
                 if (
-                    e.errno in (48, 98, 10048)
-                    or "address already in use" in str(e).lower()
+                    e.errno in (48, 98, 10048, errno.EACCES, 10013)
+                    or "address already in use" in msg
+                    or "permission" in msg
                 ):
                     last_err = e
-                    self._logger.info("Port busy, trying next fallback", port=port)
+                    self._logger.info(
+                        "Port unusable, trying next fallback",
+                        port=port,
+                        error=str(e),
+                    )
                     continue
                 self._logger.error("Failed to start TCP server", error=str(e))
                 raise
 
-        # Exhausted all candidates.
-        error_msg = (
-            f"Could not bind any port in range "
-            f"{preferred_port}..{preferred_port + self.TCP_FALLBACK_PORT_RANGE}"
+        # Excluded ranges are often wider than the fallback window, so land on
+        # an ephemeral port rather than refusing to start. The GUI reads the
+        # bound port from the endpoint file anyway.
+        try:
+            self._socket_server = await asyncio.start_server(
+                self._handle_client_connection, host=host, port=0
+            )
+        except OSError as e:
+            error_msg = (
+                f"Could not bind any port in range "
+                f"{preferred_port}..{preferred_port + self.TCP_FALLBACK_PORT_RANGE} "
+                f"nor an ephemeral one"
+            )
+            self._logger.error(error_msg, error=str(e))
+            raise DaemonPortOccupiedException(error_msg) from (last_err or e)
+
+        port = self._socket_server.sockets[0].getsockname()[1]
+        self._logger.warning(
+            "No port available in the preferred range; bound an ephemeral port",
+            preferred_port=preferred_port,
+            port=port,
         )
-        self._logger.error(error_msg)
-        raise DaemonPortOccupiedException(error_msg) from last_err
+        self.socket_path = f"{host}:{port}"
+        self._endpoint_url = format_tcp_endpoint(host, port)
 
     async def stop(self):
         """Stop the daemon and cleanup resources."""
@@ -904,11 +968,11 @@ class Daemon:
                     self._connected_client_writer = None
 
         if self._server:
-            await self._server.stop()
+            await self._stop_service_bounded("server", self._server)
             self._server = None
 
         if self._client:
-            await self._client.stop()
+            await self._stop_service_bounded("client", self._client)
             self._client = None
 
         if self._socket_server:
@@ -940,6 +1004,35 @@ class Daemon:
         # about it and loses state on the way out.
         threading.Thread(target=self.delayed_exit, daemon=True).start()
 
+    # Ceiling on a single service teardown. Past this we stop waiting and say
+    # which service is stuck: an unbounded await here meant one wedged
+    # component (a blocking xdg-desktop-portal call, say) hung the whole
+    # shutdown and left the process alive with no explanation.
+    SERVICE_STOP_TIMEOUT = 15.0
+
+    async def _stop_service_bounded(self, name: str, service) -> bool:
+        """Stop a service, giving up after ``SERVICE_STOP_TIMEOUT``.
+
+        Returns whether it stopped cleanly. Either way the service is marked
+        stopped afterwards, so a wedged stop can't block starting the other one.
+        """
+        try:
+            await asyncio.wait_for(service.stop(), timeout=self.SERVICE_STOP_TIMEOUT)
+            return True
+        except asyncio.TimeoutError:
+            self._logger.error(
+                "Service did not stop in time",
+                service=name,
+                timeout=self.SERVICE_STOP_TIMEOUT,
+            )
+        except Exception as e:
+            self._logger.error("Error stopping service", service=name, error=str(e))
+        try:
+            service.abandon()
+        except Exception as e:
+            self._logger.error("Error abandoning service", service=name, error=str(e))
+        return False
+
     def delayed_exit(self):
         time.sleep(self.DELAYED_EXIT_TIMEOUT)
         # Clean shutdown + idle loop = nothing to escalate.
@@ -968,6 +1061,21 @@ class Daemon:
 
     async def wait_for_shutdown(self):
         await self._shutdown_event.wait()
+
+    async def _report_backend_failures(self) -> None:
+        """Tell the GUI about input backends that could not be imported.
+
+        On connect, not at startup: NotificationManager drops anything sent
+        before a GUI is attached.
+        """
+        from utils import backend_failures
+
+        for failure in backend_failures():
+            await self._notification_manager.notify_warning(
+                warning=f"Input backend unavailable: {failure.error}",
+                context=failure.package,
+                module=failure.module,
+            )
 
     async def _handle_client_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -1018,14 +1126,9 @@ class Daemon:
                 info="Connected to daemon", version=ApplicationConfig.version
             )
             await self._send_to_client(welcome)
+            await self._report_backend_failures()
 
             buff = bytearray()
-            # ``scan_from`` marks how far into ``buff`` we've already scanned
-            # for a frame trailer without success. Without it, a frame that
-            # arrives across many small reads forces a full re-scan of the
-            # buffer every cycle (O(N²)). On a successful parse it resets
-            # to 0 because ``del buff[:bytes_read]`` shifts everything.
-            scan_from = 0
             while self._running and not reader.at_eof():
                 try:
                     data = await asyncio.wait_for(
@@ -1038,18 +1141,11 @@ class Daemon:
 
                     buff.extend(data)
 
-                    commands_data, bytes_read = self.parse_msg_bytes(buff, scan_from)
+                    commands_data, bytes_read = self.parse_msg_bytes(buff)
 
                     if bytes_read > 0:
                         # In-place clear keeps the bytearray's allocation.
                         del buff[:bytes_read]
-                        scan_from = 0
-                    else:
-                        # No new frame parsed: next iteration only needs to
-                        # search the bytes we haven't looked at yet. Leave
-                        # 4 bytes of slack so a trailer split exactly on
-                        # the read boundary is still picked up.
-                        scan_from = max(0, len(buff) - 4)
 
                     for command_data in commands_data:
                         try:
@@ -1110,42 +1206,43 @@ class Daemon:
             message_bytes = Daemon._encoder.encode(data)
         else:
             message_bytes = Daemon._encoder.encode(data.to_dict())
+        # Length first, so the reader never has to search for the boundary.
         length_prefix = len(message_bytes).to_bytes(4, byteorder="big")
-        return message_bytes + length_prefix + b"\n"
+        return length_prefix + message_bytes + b"\n"
 
     @staticmethod
-    def parse_msg_bytes(
-        data: "bytes | bytearray", scan_from: int = 0
-    ) -> tuple[list[dict], int]:
-        """Parse a buffer of length-prefixed, newline-delimited messages.
+    def parse_msg_bytes(data: "bytes | bytearray") -> tuple[list[dict], int]:
+        """Parse a buffer of framed messages.
 
-        ``scan_from`` is a hint - bytes before it have already been
-        searched for a trailer and contain no newline. Used to avoid
-        re-scanning the whole buffer when a frame straddles several
-        reads. Returns ``(parsed_messages, bytes_consumed)``.
+        A frame is ``4-byte big-endian length + payload + b"\\n"``. The
+        length leads, so the payload bounds are known before reading it and
+        no byte of the frame is ever searched for. Returns
+        ``(parsed_messages, bytes_consumed)``; a trailing partial frame is
+        left for the next read.
         """
         offset = 0
         d_len = len(data)
+        lines = []
         try:
-            if d_len <= 5:
-                return [], 0
-            lines = []
-            search_from = max(scan_from, 4)
-            while offset < d_len - 5:
-                if offset + 4 > d_len:
-                    raise ValueError("Incomplete length prefix")
-                idx = data.find(b"\n", max(search_from, offset + 4))
-                if idx == -1:
-                    # Partial trailer — wait for more bytes.
+            while d_len - offset >= Daemon.FRAME_OVERHEAD:
+                msg_length = int.from_bytes(data[offset : offset + 4], byteorder="big")
+                if msg_length > Daemon.MAX_FRAME_BYTES:
+                    raise ValueError(
+                        f"Frame of {msg_length} bytes exceeds the "
+                        f"{Daemon.MAX_FRAME_BYTES} byte limit"
+                    )
+                trailer = offset + 4 + msg_length
+                if trailer >= d_len:
+                    # Payload or trailer still in flight.
                     break
-                length_bytes = data[idx - 4 : idx]
-                msg_length = int.from_bytes(length_bytes, byteorder="big")
-                msg_data = data[offset : offset + msg_length]
-                lines.append(Daemon._decoder.decode(msg_data))
-                offset += msg_length + 5
-                # After the first hit ``search_from`` is no longer ahead
-                # of ``offset``; reset so the next find starts there.
-                search_from = offset
+                if data[trailer] != 0x0A:
+                    # Length and trailer disagree: the stream is out of sync
+                    # and no later byte can be trusted to start a frame.
+                    raise ValueError(
+                        f"Frame of {msg_length} bytes is not newline-terminated"
+                    )
+                lines.append(Daemon._decoder.decode(data[offset + 4 : trailer]))
+                offset = trailer + 1
             return lines, offset
         except msgspec.DecodeError as e:
             raise ValueError(f"Invalid msgspec data ({e})")
@@ -1153,13 +1250,25 @@ class Daemon:
             raise
 
     async def _send_to_client(self, event: NotificationEvent) -> bool:
+        # Encode first: a payload that cannot be encoded is a bug in one
+        # message, not a broken connection, so the GUI channel stays up.
+        try:
+            frame = self.prepare_msg_bytes(event)
+        except (TypeError, ValueError, msgspec.EncodeError) as e:
+            self._logger.error(
+                "Cannot encode notification, dropped",
+                event_type=str(getattr(event, "event_type", type(event).__name__)),
+                error=str(e),
+            )
+            return False
+
         async with self._client_connection_lock:
             if self._connected_client_writer is None:
                 self._logger.warning("No client connected, cannot send notification")
                 return False
 
             try:
-                self._connected_client_writer.write(self.prepare_msg_bytes(event))
+                self._connected_client_writer.write(frame)
                 await self._connected_client_writer.drain()
                 return True
             except Exception as e:
@@ -1383,8 +1492,14 @@ class Daemon:
             return
 
         try:
-            await self._server.stop()
+            stopped = await self._stop_service_bounded("server", self._server)
             self._state["server"].stop()
+            if not stopped:
+                await self._notification_manager.notify_command_error(
+                    command,
+                    "Server did not stop cleanly; see the daemon log",
+                )
+                return
             await self._notification_manager.notify_command_success(
                 command, "Server stopped successfully"
             )
@@ -1459,7 +1574,24 @@ class Daemon:
             return
 
         try:
-            res = await self._client.stop()
+            # Bounded like the server path: a stop that never returns would
+            # otherwise wedge the command socket with no reply to the GUI.
+            try:
+                res = await asyncio.wait_for(
+                    self._client.stop(), timeout=self.SERVICE_STOP_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                self._logger.error(
+                    "Service did not stop in time",
+                    service="client",
+                    timeout=self.SERVICE_STOP_TIMEOUT,
+                )
+                self._client.abandon()
+                self._state["client"].stop()
+                await self._notification_manager.notify_command_error(
+                    command, "Client did not stop cleanly; see the daemon log"
+                )
+                return
             if not res:
                 await self._notification_manager.notify_command_error(
                     command, "Failed to stop client"
@@ -1514,6 +1646,8 @@ class Daemon:
                 "start_time": self._state["server"].get_timestamp(),
                 "monitors": server_monitors,
                 "pending_approvals": pending_approvals,
+                "security_info": self._server.get_security_info(),
+                **self._server.get_layout_status(),
             }  # ty:ignore[invalid-assignment]
 
         if self._client_config and self._client:
@@ -1526,6 +1660,8 @@ class Daemon:
                 "otp_needed": await self._client.otp_needed(),
                 "service_choice_needed": await self._client.server_choice_needed(),
                 "security_info": client_security_info,
+                # The server in use; server_info holds only the settings.
+                "connection": self._client.connection_info(),
             }  # ty:ignore[invalid-assignment]
             status["client_info"]["server_info"]["security_info"] = (  # ty:ignore[index]
                 client_security_info
@@ -1555,7 +1691,6 @@ class Daemon:
             "uid": self._server_config.uid,
             "host": self._server_config.host,
             "port": self._server_config.port,
-            "pairing_port": self._server_config.pairing_port,
             "heartbeat_interval": self._server_config.heartbeat_interval,
             "ssl_enabled": self._server_config.ssl_enabled,
             "log_level": self._server_config.log_level,
@@ -1673,16 +1808,11 @@ class Daemon:
                     "server_hostname", self._client_config.get_server_hostname()
                 )
                 port = params.get("server_port", self._client_config.get_server_port())
-                uid = params.get("server_uid", self._client_config.get_server_uid())
                 auto_reconnect = params.get(
                     "auto_reconnect", self._client_config.do_auto_reconnect()
                 )
 
-                if host == "" and hostname == "":
-                    uid = ""
-
                 self._client_config.set_server_connection(
-                    uid=uid,
                     host=host,
                     hostname=hostname,
                     port=port,
@@ -1706,7 +1836,15 @@ class Daemon:
             if "streams_enabled" in params:
                 self._client_config.streams_enabled = params["streams_enabled"]
             if "client_hostname" in params:
-                self._client_config.set_hostname(params["client_hostname"])
+                name = params["client_hostname"]
+                if ClientObj.clean_name(name) != name:
+                    await self._notification_manager.notify_command_error(
+                        command,
+                        f"Invalid client name: printable text, at most "
+                        f"{MAX_NAME_LEN} characters",
+                    )
+                    return
+                self._client_config.set_hostname(name)
             if "uid" in params:
                 self._client_config.uid = params.get("uid")
 
@@ -1739,30 +1877,6 @@ class Daemon:
 
             await self._notification_manager.notify_command_success(
                 command, f"Configuration saved ({config_type})"
-            )
-        except Exception as e:
-            await self._notification_manager.notify_command_error(command, f"{str(e)}")
-
-    @CommandHandler.register(DaemonCommand.RELOAD_CONFIG)
-    async def _handle_reload_config(self, params: Dict[str, Any]) -> None:
-        """Reload configurations from disk."""
-        command = DaemonCommand.RELOAD_CONFIG.value
-
-        try:
-            config_type = params.get("type", "both")
-
-            if config_type in ("server", "both"):
-                if not self._server_config:
-                    raise Exception("Server configuration not initialized")
-                await self._server_config.load()
-
-            if config_type in ("client", "both"):
-                if not self._client_config:
-                    raise Exception("Client configuration not initialized")
-                await self._client_config.load()
-
-            await self._notification_manager.notify_command_success(
-                command, f"Configuration reloaded ({config_type})"
             )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
@@ -1896,7 +2010,10 @@ class Daemon:
         """
         command = DaemonCommand.LIST_NETWORK_INTERFACES.value
         try:
-            from utils.net import list_local_interfaces_async
+            from utils.net import (
+                list_local_interfaces_async,
+                resolve_advertise_addresses,
+            )
 
             # Include link-local: a direct cable with no DHCP lands on
             # 169.254/16, and omitting it would hide the very interface a
@@ -1904,7 +2021,7 @@ class Daemon:
             interfaces = await list_local_interfaces_async(include_unusable=True)
             selected = self._server_config.host if self._server_config else None
             advertised = (
-                self._server_config.get_advertise_addresses()
+                resolve_advertise_addresses(self._server_config.host)
                 if self._server_config
                 else []
             )
@@ -2068,58 +2185,9 @@ class Daemon:
             command, f"Streams info for {service_name}", result_data=result_data
         )
 
-    @CommandHandler.register(DaemonCommand.ADD_CLIENT)
-    async def _handle_add_client(self, params: Dict[str, Any]) -> None:
-        """Add a client to the server allowlist."""
-        command = DaemonCommand.ADD_CLIENT.value
-
-        if not self._server:
-            await self._notification_manager.notify_command_error(
-                command, "Server is not running"
-            )
-            return
-
-        try:
-            hostname = params.get("hostname")
-            # Back-compat: legacy ``ip_address`` (str) vs ``ip_addresses`` (list).
-            ip_addresses = params.get("ip_addresses", params.get("ip_address"))
-            screen_position = params.get("screen_position")
-
-            if not hostname and not ip_addresses:
-                await self._notification_manager.notify_command_error(
-                    command, "Must provide either hostname or ip_addresses"
-                )
-                return
-
-            # No screen_position = unplaced; admin runs the Layout Editor
-            # to position monitors. Legacy callers still hit the synthesis
-            # fallback in :meth:`ClientObj.get_effective_placements`.
-            await self._server.add_client(
-                hostname=hostname,
-                ip_addresses=ip_addresses,
-                screen_position=screen_position,
-            )
-
-            placement_hint = (
-                f"at position {screen_position}"
-                if screen_position
-                else "(unplaced - open the Layout Editor to place its monitors)"
-            )
-            await self._notification_manager.notify_command_success(
-                command,
-                f"Client added {placement_hint}",
-                result_data={
-                    "hostname": hostname,
-                    "ip_addresses": ip_addresses,
-                    "screen_position": screen_position,
-                },
-            )
-        except Exception as e:
-            await self._notification_manager.notify_command_error(command, f"{str(e)}")
-
     @CommandHandler.register(DaemonCommand.REMOVE_CLIENT)
     async def _handle_remove_client(self, params: Dict[str, Any]) -> None:
-        """Remove a client from the server allowlist."""
+        """Remove a client: its pinned certificate and its configuration."""
         command = DaemonCommand.REMOVE_CLIENT.value
 
         if not self._server:
@@ -2130,27 +2198,22 @@ class Daemon:
 
         try:
             client_uid = params.get("client_uid")
-            hostname = params.get("hostname")
-            ip_address = params.get("ip_address")
-
-            if not client_uid and not hostname and not ip_address:
+            if not client_uid:
                 await self._notification_manager.notify_command_error(
-                    command, "Must provide client_uid, hostname or ip_address"
+                    command, "Must provide client_uid"
                 )
                 return
 
-            await self._server.remove_client(
-                uid=client_uid, hostname=hostname, ip_address=ip_address
-            )
+            if not await self._server.remove_client(uid=client_uid):
+                await self._notification_manager.notify_command_error(
+                    command, f"Client {client_uid} not found"
+                )
+                return
 
             await self._notification_manager.notify_command_success(
                 command,
                 "Client removed",
-                result_data={
-                    "client_uid": client_uid,
-                    "hostname": hostname,
-                    "ip_address": ip_address,
-                },
+                result_data={"client_uid": client_uid},
             )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
@@ -2167,31 +2230,31 @@ class Daemon:
             return
 
         try:
-            peer_ip = params.get("peer_ip") or params.get("ip_address")
+            client_uid = params.get("client_uid")
             # Optional: omitted means unplaced; GUI opens the Layout Editor.
             screen_position = params.get("screen_position")
-            if not peer_ip:
+            if not client_uid:
                 await self._notification_manager.notify_command_error(
-                    command, "Must provide peer_ip"
+                    command, "Must provide client_uid"
                 )
                 return
 
             ok = await self._server.approve_pending_client(
-                peer_ip=peer_ip, screen_position=screen_position
+                uid=client_uid, screen_position=screen_position
             )
             if ok:
                 await self._notification_manager.notify_command_success(
                     command,
-                    f"Client {peer_ip} approved at {screen_position}",
+                    f"Client {client_uid} approved at {screen_position}",
                     result_data={
-                        "peer_ip": peer_ip,
+                        "client_uid": client_uid,
                         "screen_position": screen_position,
                     },
                 )
             else:
                 await self._notification_manager.notify_command_error(
                     command,
-                    f"No pending approval for {peer_ip} (already resolved or timed out)",
+                    f"No pending approval for {client_uid} (already resolved or timed out)",
                 )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
@@ -2208,24 +2271,24 @@ class Daemon:
             return
 
         try:
-            peer_ip = params.get("peer_ip") or params.get("ip_address")
-            if not peer_ip:
+            client_uid = params.get("client_uid")
+            if not client_uid:
                 await self._notification_manager.notify_command_error(
-                    command, "Must provide peer_ip"
+                    command, "Must provide client_uid"
                 )
                 return
 
-            ok = await self._server.deny_pending_client(peer_ip=peer_ip)
+            ok = await self._server.deny_pending_client(uid=client_uid)
             if ok:
                 await self._notification_manager.notify_command_success(
                     command,
-                    f"Client {peer_ip} denied",
-                    result_data={"peer_ip": peer_ip},
+                    f"Client {client_uid} denied",
+                    result_data={"client_uid": client_uid},
                 )
             else:
                 await self._notification_manager.notify_command_error(
                     command,
-                    f"No pending approval for {peer_ip}",
+                    f"No pending approval for {client_uid}",
                 )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
@@ -2253,7 +2316,7 @@ class Daemon:
 
     @CommandHandler.register(DaemonCommand.EDIT_CLIENT)
     async def _handle_edit_client(self, params: Dict[str, Any]) -> None:
-        """Edit a client configuration."""
+        """Change the legacy screen position of a client."""
         command = DaemonCommand.EDIT_CLIENT.value
 
         if not self._server:
@@ -2264,29 +2327,15 @@ class Daemon:
 
         try:
             client_uid = params.get("client_uid")
-            hostname = params.get("hostname")
-            ip_address = params.get("ip_address")
             new_screen_position = params.get("new_screen_position")
-            new_ip_addresses = params.get("new_ip_addresses")
-
-            if not client_uid and not hostname and not ip_address:
+            if not client_uid or not new_screen_position:
                 await self._notification_manager.notify_command_error(
-                    command, "Must provide client_uid, hostname or ip_address"
-                )
-                return
-
-            if not new_screen_position and new_ip_addresses is None:
-                await self._notification_manager.notify_command_error(
-                    command, "Must provide new_screen_position or new_ip_addresses"
+                    command, "Must provide client_uid and new_screen_position"
                 )
                 return
 
             await self._server.edit_client(
-                uid=client_uid,
-                hostname=hostname,
-                ip_address=ip_address,
-                new_screen_position=new_screen_position,
-                new_ip_addresses=new_ip_addresses,
+                uid=client_uid, new_screen_position=new_screen_position
             )
 
             await self._notification_manager.notify_command_success(
@@ -2294,10 +2343,7 @@ class Daemon:
                 "Client updated",
                 result_data={
                     "client_uid": client_uid,
-                    "hostname": hostname,
-                    "ip_address": ip_address,
                     "new_screen_position": new_screen_position,
-                    "new_ip_addresses": new_ip_addresses,
                 },
             )
         except Exception as e:
@@ -2307,8 +2353,7 @@ class Daemon:
     async def _handle_set_client_layout(self, params: Dict[str, Any]) -> None:
         """Persist the workspace placements of one client.
 
-        Params: ``client_uid`` / ``hostname`` / ``ip_address`` (lookup),
-        ``placements`` (list of
+        Params: ``client_uid``, ``placements`` (list of
         ``{client_monitor_id, workspace_x, workspace_y, width, height}``).
         """
         command = DaemonCommand.SET_CLIENT_LAYOUT.value
@@ -2322,20 +2367,14 @@ class Daemon:
         try:
             placements = params.get("placements", []) or []
             client_uid = params.get("client_uid")
-            hostname = params.get("hostname")
-            ip_address = params.get("ip_address")
-            if not (client_uid or hostname or ip_address):
+            if not client_uid:
                 await self._notification_manager.notify_command_error(
-                    command,
-                    "Must provide client_uid, hostname, or ip_address",
+                    command, "Must provide client_uid"
                 )
                 return
 
             updated = await self._server.set_client_layout(
-                placements=placements,
-                uid=client_uid,
-                hostname=hostname,
-                ip_address=ip_address,
+                uid=client_uid, placements=placements
             )
 
             await self._notification_manager.notify_command_success(
@@ -2344,11 +2383,62 @@ class Daemon:
                 result_data={
                     "client_uid": updated.uid,
                     "net_id": updated.get_net_id(),
-                    "placements": list(updated.placements),
+                    "placements": [p.to_dict() for p in updated.placements],
                 },
             )
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
+
+    @CommandHandler.register(DaemonCommand.SET_LAYOUT)
+    async def _handle_set_layout(self, params: Dict[str, Any]) -> None:
+        """Replace the layout of several clients at once: validated as the final picture.
+
+        Params: ``layout``, a map from client device id to its placements
+        (same shape as SET_CLIENT_LAYOUT). Nothing is saved if one is rejected.
+        """
+        command = DaemonCommand.SET_LAYOUT.value
+        if not self._server:
+            await self._notification_manager.notify_command_error(
+                command, "Server is not enabled"
+            )
+            return
+        raw = params.get("layout")
+        if not isinstance(raw, dict):
+            await self._notification_manager.notify_command_error(
+                command, "Must provide layout"
+            )
+            return
+        try:
+            layout = {str(uid): list(p or []) for uid, p in raw.items()}
+            updated = await self._server.set_layout(layout)
+            await self._notification_manager.notify_command_success(
+                command,
+                "Layout saved",
+                result_data={
+                    "clients": {
+                        c.uid: [p.to_dict() for p in c.placements] for c in updated
+                    }
+                },
+            )
+        except Exception as e:
+            await self._notification_manager.notify_command_error(command, f"{str(e)}")
+
+    @CommandHandler.register(DaemonCommand.ACK_LAYOUT_UPDATE)
+    async def _handle_ack_layout_update(self, params: Dict[str, Any]) -> None:
+        """The admin saw the automatic layout changes: drop the blue dot.
+
+        Params: ``resolution_id``, the ``layout_resolution_id`` the GUI showed.
+        """
+        command = DaemonCommand.ACK_LAYOUT_UPDATE.value
+        if not self._server:
+            await self._notification_manager.notify_command_error(
+                command, "Server is not enabled"
+            )
+            return
+        await self._server.ack_layout_update(str(params.get("resolution_id") or ""))
+        await self._notification_manager.notify_command_success(
+            command, "Layout update acknowledged"
+        )
 
     @CommandHandler.register(DaemonCommand.LIST_CLIENTS)
     async def _handle_list_clients(self, params: Dict[str, Any]) -> None:
@@ -2368,6 +2458,7 @@ class Daemon:
             for client in clients:
                 clients_data.append(
                     {
+                        "uid": client.uid,
                         "net_id": client.get_net_id(),
                         "hostname": client.host_name,
                         "ip_addresses": list(client.ip_addresses),
@@ -2464,22 +2555,18 @@ class Daemon:
             return
 
         try:
-            # This is a bind address for the pairing listener, not an advertise
-            # preference: it must stay the wildcard, or pairing would only be
-            # reachable on one interface while the data port listens on all.
-            host = params.get("host", self._server.config.host)
             timeout = params.get("timeout", 30)
-            res, otp = await self._server.share_certificate(host=host, timeout=timeout)
-            if res and otp:
+            otp, remaining = await self._server.share_certificate(timeout=timeout)
+            if otp:
                 await self._notification_manager.send(
-                    OtpGeneratedEvent(otp=otp, timeout=timeout)
+                    OtpGeneratedEvent(otp=otp, timeout=remaining)
                 )
                 await self._notification_manager.notify_command_success(
                     command,
                     "Certificate sharing started",
                     result_data={
                         "otp": otp,
-                        "timeout": timeout,
+                        "timeout": remaining,
                         "instructions": "Provide this OTP to clients",
                     },
                 )
@@ -2578,6 +2665,56 @@ class Daemon:
         except Exception as e:
             await self._notification_manager.notify_command_error(command, f"{str(e)}")
 
+    @CommandHandler.register(DaemonCommand.LIST_PAIRED_SERVERS)
+    async def _handle_list_paired_servers(self, params: Dict[str, Any]) -> None:
+        """List the servers this client is paired with."""
+        command = DaemonCommand.LIST_PAIRED_SERVERS.value
+
+        if not self._client:
+            await self._notification_manager.notify_command_error(
+                command, "Client not initialized"
+            )
+            return
+
+        try:
+            servers = self._client.get_paired_servers()
+            await self._notification_manager.notify_command_success(
+                command,
+                "Paired servers retrieved",
+                result_data={"servers": servers},
+            )
+        except Exception as e:
+            await self._notification_manager.notify_command_error(command, f"{str(e)}")
+
+    @CommandHandler.register(DaemonCommand.UNPAIR_SERVER)
+    async def _handle_unpair_server(self, params: Dict[str, Any]) -> None:
+        """Forget a paired server: the next connection to it needs pairing."""
+        command = DaemonCommand.UNPAIR_SERVER.value
+
+        if not self._client:
+            await self._notification_manager.notify_command_error(
+                command, "Client not initialized"
+            )
+            return
+
+        try:
+            device_id = params.get("device_id")
+            if not device_id:
+                await self._notification_manager.notify_command_error(
+                    command, "Must provide device_id"
+                )
+                return
+            if not await self._client.unpair_server(device_id):
+                await self._notification_manager.notify_command_error(
+                    command, f"Server {device_id} is not paired"
+                )
+                return
+            await self._notification_manager.notify_command_success(
+                command, "Server unpaired", result_data={"device_id": device_id}
+            )
+        except Exception as e:
+            await self._notification_manager.notify_command_error(command, f"{str(e)}")
+
     @CommandHandler.register(DaemonCommand.CHOOSE_SERVER)
     async def _handle_choose_server(self, params: Dict[str, Any]) -> None:
         """Choose a server from found servers (client only)."""
@@ -2597,9 +2734,7 @@ class Daemon:
                 )
                 return
 
-            # This is the admin picking a server, so a genuine switch may drop
-            # the old server's trust material.
-            chosen = await self._client.choose_server(uid, user_initiated=True)
+            chosen = await self._client.choose_server(uid)
             if not chosen:
                 # Previously this reported success even when the uid matched
                 # nothing and no config was written.
@@ -2612,8 +2747,8 @@ class Daemon:
                 command,
                 f"Server {uid} selected",
                 result_data={
-                    "server_host": self._client.config.get_server_host(),
-                    "server_port": self._client.config.get_server_port(),
+                    "server_host": (self._client.get_target() or ("", 0))[0],
+                    "server_port": (self._client.get_target() or ("", 0))[1],
                 },
             )
         except Exception as e:

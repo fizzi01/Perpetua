@@ -34,9 +34,10 @@ import threading
 from contextlib import redirect_stdout
 
 import pytest
+from unittest.mock import patch
 import structlog
 
-from utils.logging import StructLogger, get_logger, BaseLogger
+from utils.logging import RateLimit, StructLogger, get_logger, BaseLogger
 
 
 class TestStructLoggerInitialization:
@@ -630,6 +631,25 @@ class TestStructLoggerEdgeCases:
 
         output_str = output.getvalue()
         assert "Caught exception" in output_str
+
+
+class TestRateLimit:
+    """One event per interval, measured on the monotonic clock."""
+
+    def test_the_first_event_passes(self):
+        assert RateLimit(10).allow()
+
+    def test_events_within_the_interval_are_dropped(self):
+        with patch("utils.logging.time.monotonic", side_effect=[100.0, 100.2, 100.24]):
+            limit = RateLimit(0.25)
+            assert [limit.allow(), limit.allow(), limit.allow()] == [True, False, False]
+
+    def test_the_interval_counts_from_the_last_event_let_through(self):
+        with patch(
+            "utils.logging.time.monotonic", side_effect=[100.0, 100.2, 100.25, 100.4]
+        ):
+            limit = RateLimit(0.25)
+            assert [limit.allow() for _ in range(4)] == [True, False, True, False]
 
 
 if __name__ == "__main__":

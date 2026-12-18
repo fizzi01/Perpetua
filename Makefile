@@ -166,7 +166,7 @@ hooks-config-venv: ## Configure a local Python venv for git hooks. Use VENV=.ven
 
 gui-dev: ## Run GUI in development mode
 	@echo "$(BLUE)Starting GUI development server...$(NC)"
-	cd $(GUI_DIR) && cargo tauri dev
+	cd $(GUI_DIR) && npm run tauri dev
 	@echo "$(GREEN)GUI development server stopped$(NC)"
 
 ## Info targets

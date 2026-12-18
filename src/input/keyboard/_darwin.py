@@ -14,65 +14,47 @@
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
+"""macOS: decode the event tap's raw events."""
 
-from Quartz import (
-    CGEventGetFlags,  # ty:ignore[unresolved-import]
-    NSEventModifierFlagCapsLock,  # ty:ignore[unresolved-import]
-    kCGEventFlagMaskAlphaShift,  # ty:ignore[unresolved-import]
-    kCGEventKeyDown,  # ty:ignore[unresolved-import]
-)
 from AppKit import NSEvent  # ty:ignore[unresolved-import]
-
-from event.bus import EventBus
-from network.stream.handler import StreamHandler
+from Quartz import (  # ty:ignore[unresolved-import]
+    CGEventGetFlags,
+    CGEventGetIntegerValueField,
+    kCGKeyboardEventAutorepeat,
+    kCGKeyboardEventKeycode,
+)
 
 from . import _base
+from .backend import KeyboardHook
+from .backend._quartz import mac_keymap
+from .decode import DarwinDecoder, DarwinRawEvent
+from .decode.darwin import SYSTEM_DEFINED
 
 
 class ServerKeyboardListener(_base.ServerKeyboardListener):
-    MEDIA_VOLUME_EVENT = 14
+    def _create_decoder(self) -> DarwinDecoder:
+        return DarwinDecoder(mac_keymap())
 
-    def __init__(
-        self,
-        event_bus: EventBus,
-        stream_handler: StreamHandler,
-        command_stream: StreamHandler,
-        filtering: bool = True,
-    ):
-        super().__init__(
-            event_bus,
-            stream_handler,
-            command_stream,
-            filtering,
-        )
+    def _create_hook(self):
+        return KeyboardHook(darwin_intercept=self._intercept)
 
-    @staticmethod
-    def _get_lock_state() -> bool:
-        return NSEvent.modifierFlags() & NSEventModifierFlagCapsLock != 0
-
-    def _darwin_suppress_filter(self, event_type, event):
-        if self._listening:
-            flags = CGEventGetFlags(event)
-
-            # Handle Caps Lock state
-            caps_lock = flags & kCGEventFlagMaskAlphaShift
-            if caps_lock != 0 and not self._get_lock_state():
-                return event
-            elif event_type == kCGEventKeyDown:  # Key press event
-                pass
-            elif event_type == self.MEDIA_VOLUME_EVENT:
-                pass
-            else:
-                return event
+    def _intercept(self, event_type, event):
+        """Tap callback: return the event to pass it on, None to swallow it."""
+        if event_type == SYSTEM_DEFINED:
+            ns_event = NSEvent.eventWithCGEvent_(event)
+            raw = DarwinRawEvent(
+                kind=event_type, subtype=ns_event.subtype(), data1=ns_event.data1()
+            )
         else:
-            return event
+            raw = DarwinRawEvent(
+                kind=event_type,
+                keycode=CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode),
+                flags=CGEventGetFlags(event),
+                autorepeat=bool(
+                    CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)
+                ),
+            )
+        return event if self._handle_raw(raw) else None
 
 
-class ClientKeyboardController(_base.ClientKeyboardController):
-    def __init__(
-        self,
-        event_bus: EventBus,
-        stream_handler: StreamHandler,
-        command_stream: StreamHandler,
-    ):
-        super().__init__(event_bus, stream_handler, command_stream)
+ClientKeyboardController = _base.ClientKeyboardController

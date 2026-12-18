@@ -18,6 +18,7 @@
 import logging
 import sys
 import threading
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime
 from pathlib import Path
@@ -724,6 +725,25 @@ class StructLogger(BaseLogger):
             return self.CRITICAL
         else:
             return self.INFO
+
+
+class RateLimit:
+    """Lets one event through per ``interval`` seconds.
+
+    For diagnostics evaluated on every tick of a hot path: the point of such a
+    line is the state, not the count.
+    """
+
+    def __init__(self, interval: float):
+        self.interval = interval
+        self._last = float("-inf")
+
+    def allow(self) -> bool:
+        now = time.monotonic()
+        if now - self._last < self.interval:
+            return False
+        self._last = now
+        return True
 
 
 def get_logger(

@@ -28,6 +28,7 @@ import pytest
 
 from utils import net as net_module
 from utils.net import (
+    BIND_ALL,
     MissingIpError,
     is_bind_all,
     normalize_bind_host,
@@ -275,3 +276,9 @@ def test_an_ipv4_literal_is_kept(addr):
 
 def test_surrounding_whitespace_is_tolerated():
     assert normalize_bind_host("  10.0.0.1 ") == "10.0.0.1"
+
+
+def test_the_wildcard_is_bind_all():
+    assert BIND_ALL == "0.0.0.0"
+    assert is_bind_all(BIND_ALL) is True
+    assert normalize_bind_host("eth0") == BIND_ALL
