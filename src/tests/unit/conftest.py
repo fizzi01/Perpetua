@@ -34,7 +34,6 @@ from event import (
     CommandEvent,
     CrossScreenCommandEvent,
     MouseEvent,
-    KeyboardEvent,
     ClipboardEvent,
     ScreenEvent,
 )
@@ -90,6 +89,17 @@ def disable_permission_watchdog():
         yield
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    """Keep the default config dir, and the device identity in it, off the real home."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+
+
 # ============================================================================
 # Directory and Config Fixtures
 # ============================================================================
@@ -132,7 +142,7 @@ def test_config_dir(cur_dir):
 @pytest.fixture
 def app_config(temp_dir) -> ApplicationConfig:
     """Provide test application config with temp directory."""
-    config = ApplicationConfig()
+    config = ApplicationConfig(auto_init=False)
     config.set_save_path(str(temp_dir))
     return config
 
@@ -142,7 +152,7 @@ def app_config_with_test_files(test_config_dir) -> ApplicationConfig:
     """Provide application config pointing to tests/unit/config directory."""
     import os
 
-    config = ApplicationConfig()
+    config = ApplicationConfig(auto_init=False)
     # Set main_path to the parent of config dir
     config.set_save_path(os.path.dirname(test_config_dir))
     # Config files are in the 'config' subdirectory
@@ -292,24 +302,6 @@ def mouse_click_event():
 
 
 @pytest.fixture
-def keyboard_event():
-    """Provide a sample KeyboardEvent."""
-    return KeyboardEvent(
-        key="a",
-        action=KeyboardEvent.PRESS_ACTION,
-    )
-
-
-@pytest.fixture
-def keyboard_release_event():
-    """Provide a sample keyboard release event."""
-    return KeyboardEvent(
-        key="a",
-        action=KeyboardEvent.RELEASE_ACTION,
-    )
-
-
-@pytest.fixture
 def clipboard_event():
     """Provide a sample ClipboardEvent."""
     return ClipboardEvent(
@@ -380,20 +372,6 @@ def protocol_message_mouse():
             "button": 1,
             "event": "move",
             "is_pressed": False,
-        },
-    )
-
-
-@pytest.fixture
-def protocol_message_keyboard():
-    """Provide a sample keyboard ProtocolMessage."""
-    return create_protocol_message(
-        message_type=MessageType.KEYBOARD,
-        source="client1",
-        target="server",
-        payload={
-            "key": "a",
-            "event": "press",
         },
     )
 

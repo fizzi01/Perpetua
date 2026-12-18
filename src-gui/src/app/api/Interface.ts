@@ -103,6 +103,8 @@ export enum EventType {
     ScreenTransitionStarted,
     ScreenTransitionCompleted,
     MonitorTopologyChanged,
+    // Issues of the layout in force changed (payload: the STATUS layout fields)
+    LayoutStatusChanged,
 
     // Transfer events
     FileTransferStarted,
@@ -119,6 +121,8 @@ export enum EventType {
     // Permission events (macOS Accessibility / Input Monitoring gate)
     PermissionsRequired,
     PermissionsGranted,
+    // Wayland RemoteDesktop consent on a client (pending / granted / denied)
+    InputConsent,
 
     // General events
     StatusUpdate,
@@ -157,7 +161,6 @@ export enum CommandType {
     GetClientConfig,
     SetClientConfig,
     SaveConfig,
-    ReloadConfig,
 
     // Stream management
     EnableStream,
@@ -165,7 +168,6 @@ export enum CommandType {
     GetStreams,
 
     // Client management (server only)
-    AddClient,
     RemoveClient,
     EditClient,
     ListClients,
@@ -173,6 +175,8 @@ export enum CommandType {
     DenyClient,
     ListPendingApprovals,
     SetClientLayout,
+    SetLayout,
+    AckLayoutUpdate,
 
     // SSL/Certificate management
     EnableSsl,
@@ -186,6 +190,8 @@ export enum CommandType {
     CheckServerChoiceNeeded,
     GetFoundServers,
     ChooseServer,
+    ListPairedServers,
+    UnpairServer,
     CheckOtpNeeded,
 
     // Service discovery
@@ -277,21 +283,6 @@ export interface MonitorInfo {
 
 export type Edge = "left" | "right" | "top" | "bottom";
 
-export interface LayoutSlot {
-    monitor_id: number;
-    edge: Edge;
-    // Half-open [start, end) along the edge's secondary axis (Y for LEFT/RIGHT, X for TOP/BOTTOM).
-    segment_start: number;
-    segment_end: number;
-}
-
-export interface LayoutBinding {
-    slot: LayoutSlot;
-    client_uid: string;
-    // null = client picks.
-    client_monitor_id: number | null;
-}
-
 // Workspace model: places one client monitor in the server's virtual workspace; server monitors anchor it.
 export interface MonitorPlacement {
     client_uid: string;
@@ -300,6 +291,36 @@ export interface MonitorPlacement {
     workspace_y: number;
     width: number;
     height: number;
+}
+
+// Mirrors utils.screen._layout_check (LayoutAlert, IssueKind, IssueState, LayoutResolution.status()).
+export type AlertLevel = 'error' | 'update';
+export type IssueState = 'adjusted' | 'error' | 'inactive';
+
+export interface LayoutIssue {
+    client_uid: string;
+    client_monitor_id: number;
+    kind: 'overlap_server' | 'overlap_client' | 'overlap_self' | 'detached' | 'unknown_monitor';
+    state: IssueState;
+    other: {server_monitor_id?: number; client_uid?: string; client_monitor_id?: number} | null;
+    delta: [number, number] | null;
+    /** describe_issue(): shown as is. */
+    message: string;
+}
+
+/** A stored placement without its client uid, as the daemon sends it per client. */
+export type ClientPlacement = Omit<MonitorPlacement, 'client_uid'>;
+
+export interface LayoutStatus {
+    layout_issues: LayoutIssue[];
+    layout_alert: AlertLevel | null;
+    /** LayoutResolution.summary(): shown as is. */
+    layout_summary: string | null;
+    layout_resolution_id: string;
+    /** Where each placement routes now, per client uid. */
+    layout_in_force: Record<string, ClientPlacement[]>;
+    /** Monitor ids held out of routing (ghosts), per client uid. */
+    layout_inactive: Record<string, number[]>;
 }
 
 export interface WorkspaceLayout {
@@ -328,7 +349,7 @@ export interface ClientEditObj {
     screen_position?: string;
 }
 
-export interface ServerStatus {
+export interface ServerStatus extends Partial<LayoutStatus> {
     start_time?: string;
     running: boolean;
     uid: string;
@@ -343,27 +364,25 @@ export interface ServerStatus {
     // Snapshot of unknown clients currently awaiting admin approval.
     // Surfaced on STATUS so a late-launching GUI doesn't miss pending requests.
     pending_approvals?: ClientApprovalRequest[];
+    security_info?: ServerSecurityInfo;
 }
 
-export interface CertificateMetadata {
-    present: boolean;
-    subject_common_name?: string | null;
-    issuer_common_name?: string | null;
-    valid_from?: string;
-    valid_until?: string;
-    expired?: boolean;
-    sha256_fingerprint?: string;
-    public_key_algorithm?: string;
-    public_key_size?: number | null;
-    error?: string;
-}
-
-export interface ClientSecurityInfo {
+export interface DeviceIdentityInfo {
+    device_id: string;
+    key_algorithm: string;
+    key_size?: number | null;
     ssl_enabled: boolean;
+}
+
+export interface ServerSecurityInfo extends DeviceIdentityInfo {
+    paired_clients: number;
+}
+
+export interface ClientSecurityInfo extends DeviceIdentityInfo {
     mutual_tls_available: boolean;
-    server_ca: CertificateMetadata;
-    client_certificate: CertificateMetadata;
-    private_key_present: boolean;
+    paired_servers: number;
+    // The server in use, else the last one used.
+    server: {device_id: string; name: string} | null;
 }
 
 export interface ClientConnectionInfo {
@@ -388,7 +407,19 @@ export interface ClientStatus {
     streams_enabled: number[];
     ssl_enabled: boolean;
     server_info: ClientConnectionInfo;
+    // The server in use, while running. server_info holds only the settings.
+    connection?: ClientConnectionInfo;
     security_info?: ClientSecurityInfo;
+}
+
+export interface PairedServer {
+    device_id: string;
+    // Reported by the server, not verified.
+    name: string;
+    added_at: number;
+    last_connected: number;
+    last_address: string;
+    in_use: boolean;
 }
 
 export interface ServiceStatus {
@@ -421,6 +452,7 @@ export interface ClientApprovalRequest {
 
 export interface ClientApprovalResolved {
     peer_ip: string;
+    uid: string;
     approved: boolean;
     request_id: string;
     // Legacy — kept for backward compatibility; new approvals open the Layout Editor instead.
@@ -451,4 +483,13 @@ export interface ServerChoice {
 export interface ServiceError {
     error: string;
     service_name: string;
+    reason?: string;
+}
+
+export interface InputConsent {
+    state: 'pending' | 'granted' | 'denied';
+    reason?: string | null;
+    // Set on the server: the client whose dialog it is.
+    client_uid?: string | null;
+    client_name?: string | null;
 }

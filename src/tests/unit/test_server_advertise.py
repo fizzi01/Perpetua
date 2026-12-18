@@ -25,7 +25,9 @@ two cannot disagree because one is derived from the other.
 
 import pytest
 
+from model.monitor import MonitorInfo
 from service.server import Server, ServerStartError
+from utils.screen import Screen
 from utils.net._base import LocalInterface
 
 
@@ -95,15 +97,11 @@ class TestBind:
         assert captured["connection_host"] == "10.0.0.1"
 
     @pytest.mark.anyio
-    async def test_pairing_listener_binds_the_same_address(
+    async def test_pairing_rides_the_data_listener(
         self, app_config, server_config, monkeypatch
     ):
-        """Otherwise pairing stays reachable everywhere while the data port
-        does not, which is the confusing half-open state.
-
-        The handler is allowed to start so ``start()`` actually reaches the
-        pairing call: asserting a value this test passed in itself would prove
-        nothing about production.
+        """Pairing has no socket of its own: it is a channel of the data port,
+        so it listens exactly where the data port does.
         """
         captured = _stub_start(monkeypatch, handler_starts=True)
         server_config.enable_ssl()
@@ -113,8 +111,9 @@ class TestBind:
         assert await server.start() is True
         await server.stop(True)
 
-        assert "pairing_host" in captured, "start() never reached the pairing listener"
-        assert captured["pairing_host"] == "10.0.0.1"
+        assert "pairing_on" in captured, "start() never enabled pairing"
+        assert captured["pairing_on"] is not None
+        assert captured["connection_host"] == "10.0.0.1"
 
     @pytest.mark.anyio
     async def test_port_probe_uses_the_bind_address(
@@ -185,7 +184,7 @@ class TestAdvertisingFollowsTheBind:
         server = _make_server(app_config, server_config)
         server.config.host = "0.0.0.0"
 
-        assert server.config.get_advertise_addresses(TWO_LINKS) == [
+        assert server._advertise_addresses(TWO_LINKS) == [
             "192.168.1.20",
             "10.0.0.1",
         ]
@@ -196,7 +195,7 @@ class TestAdvertisingFollowsTheBind:
         server = _make_server(app_config, server_config)
         server.config.host = "10.0.0.1"
 
-        assert server.config.get_advertise_addresses(TWO_LINKS) == ["10.0.0.1"]
+        assert server._advertise_addresses(TWO_LINKS) == ["10.0.0.1"]
 
     def test_wildcard_never_advertises_loopback(self, app_config, server_config):
         """Automatic selection filters; it has no way to know loopback was
@@ -205,7 +204,7 @@ class TestAdvertisingFollowsTheBind:
         server.config.host = "0.0.0.0"
         ifaces = TWO_LINKS + [_iface("127.0.0.1", "lo0")]
 
-        assert "127.0.0.1" not in server.config.get_advertise_addresses(ifaces)
+        assert "127.0.0.1" not in server._advertise_addresses(ifaces)
 
     def test_a_pinned_loopback_is_advertised(self, app_config, server_config):
         """An explicit pick is intent, and the bind succeeded, so the address
@@ -213,7 +212,7 @@ class TestAdvertisingFollowsTheBind:
         server = _make_server(app_config, server_config)
         server.config.host = "127.0.0.1"
 
-        assert server.config.get_advertise_addresses(TWO_LINKS) == ["127.0.0.1"]
+        assert server._advertise_addresses(TWO_LINKS) == ["127.0.0.1"]
 
     def test_resolution_needs_no_enumeration_when_pinned(
         self, app_config, server_config, monkeypatch
@@ -229,7 +228,7 @@ class TestAdvertisingFollowsTheBind:
 
         monkeypatch.setattr("utils.net.list_local_interfaces", _boom)
 
-        assert server.config.get_advertise_addresses() == ["10.0.0.1"]
+        assert server._advertise_addresses() == ["10.0.0.1"]
 
 
 class TestStartWiring:
@@ -270,32 +269,18 @@ class TestStartWiring:
         assert kwargs["extra_props"]["addresses"] == "192.168.1.20,10.0.0.1"
 
     @pytest.mark.anyio
-    async def test_san_is_rechecked_at_start_even_with_certs_loaded(
+    async def test_the_layout_in_force_is_resolved_at_start(
         self, app_config, server_config, monkeypatch
     ):
-        """Certificates are set up in __init__, i.e. at SERVICE_CHOICE time.
-
-        The address set can change before Start (a cable plugged in meanwhile),
-        and the ``not self.certfile`` guard skips the whole certificate block -
-        so without an explicit re-check the server would advertise an address
-        its leaf does not cover.
-        """
-        _stub_start(monkeypatch)
-        server_config.enable_ssl()
+        monitors = [MonitorInfo(0, 0, 0, 1920, 1080, is_primary=True)]
+        monkeypatch.setattr(Screen, "get_monitors", classmethod(lambda cls: monitors))
+        captured = _stub_start(monkeypatch, handler_starts=True)
         server = _make_server(app_config, server_config)
-        server_config.enable_ssl()
-        server.certfile, server.keyfile = "cert.pem", "key.pem"  # already loaded
 
-        checked = []
-        monkeypatch.setattr(
-            Server,
-            "_reissue_server_cert_if_ip_changed",
-            lambda self: checked.append(True),
-        )
+        assert await server.start() is True
+        await server.stop(True)
 
-        await server.start()
-
-        assert checked, "SAN check skipped at start"
+        assert captured["layout"][0][0][1:] == ("start", monitors)
 
 
 class TestRefreshAdvertisement:
@@ -425,15 +410,15 @@ def _stub_start(monkeypatch, handler_starts: bool = False, bind_result=None) -> 
     monkeypatch.setattr(
         "service.ServiceDiscovery.unregister_service", _async_returning(None)
     )
-    monkeypatch.setattr("service.ServiceDiscovery.get_uid", lambda self: "uid-test")
     monkeypatch.setattr(Server, "_initialize_streams", _async_returning(None))
     monkeypatch.setattr(Server, "_initialize_components", _async_returning(None))
+    captured["layout"] = []
     monkeypatch.setattr(
-        Server, "_reconcile_layouts_with_monitors", _async_returning([])
+        Server, "_resolve_and_publish_layout", _async_recording(captured["layout"])
     )
 
-    async def _pairing(self, host=None, port=None):
-        captured["pairing_host"] = host
+    async def _pairing(self):
+        captured["pairing_on"] = self.connection_handler
         return True
 
     monkeypatch.setattr(Server, "start_pairing_service", _pairing)
@@ -445,12 +430,6 @@ def _stub_start(monkeypatch, handler_starts: bool = False, bind_result=None) -> 
 
         async def start(self):
             return handler_starts
-
-        def set_server_uid(self, uid):
-            captured["handler_uid"] = uid
-
-        def invalidate_ssl_context(self):
-            captured["ssl_invalidated"] = True
 
         async def stop(self, *a, **k):
             return None

@@ -20,6 +20,7 @@ from typing import Optional
 from event.bus import EventBus
 from event import ClientActiveEvent, ClientStreamReconnectedEvent
 from model.client import ClientsManager
+from network.connection.streams import Connections
 
 from utils.metrics import MetricsCollector
 
@@ -56,7 +57,6 @@ class UnidirectionalStreamHandler(_ClientStreamHandler):
                 client=self._main_client,
                 stream_type=self.stream_type,
                 msg_exchange=self.msg_exchange,
-                transport_id=None,
             ):
                 self._is_active = False
                 self._notify_send_not_ready()
@@ -67,7 +67,11 @@ class UnidirectionalStreamHandler(_ClientStreamHandler):
     async def _on_client_inactive(self, data: Optional[ClientActiveEvent]):
         """
         Async event handler for when a client becomes inactive.
+        Without active_only the stream keeps reading, so nothing queues up
+        in the socket to be replayed at the next activation.
         """
+        if not self._active_only:
+            return
         try:
             self._is_active = False
             self._notify_send_not_ready()
@@ -100,7 +104,6 @@ class UnidirectionalStreamHandler(_ClientStreamHandler):
             client=self._main_client,
             stream_type=self.stream_type,
             msg_exchange=self.msg_exchange,
-            transport_id=None,
         ):
             self._is_active = False
             self._notify_send_not_ready()
@@ -117,6 +120,7 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
         self,
         stream_type: int,
         clients: ClientsManager,
+        connections: Connections,
         event_bus: EventBus,
         handler_id: Optional[str] = None,
         active_only: bool = False,
@@ -129,6 +133,7 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
         Args:
             stream_type (int): Indicates the type of the stream.
             clients (ClientsManager): Manages client connections and interactions.
+            connections (Connections): Open connections by peer id, read only.
             event_bus (EventBus): The event handling system to subscribe and listen for events.
             handler_id (Optional[str]): Unique identifier for the handler. If not provided, it
                 generates one based on the stream type and class name.
@@ -139,6 +144,7 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
         super().__init__(
             stream_type=stream_type,
             clients=clients,
+            connections=connections,
             event_bus=event_bus,
             handler_id=handler_id,
             active_only=active_only,
@@ -171,7 +177,6 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
                 client=self._main_client,
                 stream_type=self.stream_type,
                 msg_exchange=self.msg_exchange,
-                transport_id=None,
             ):
                 self._is_active = False
                 self._notify_send_not_ready()
@@ -214,7 +219,6 @@ class BidirectionalStreamHandler(_ClientStreamHandler):
             client=self._main_client,
             stream_type=self.stream_type,
             msg_exchange=self.msg_exchange,
-            transport_id=None,
         ):
             self._is_active = False
             self._notify_send_not_ready()

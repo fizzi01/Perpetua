@@ -81,6 +81,9 @@ class Clipboard:
         self._task: Optional[asyncio.Task] = None
         self._last_hash: Optional[str] = None
         self._last_content: Optional[str] = None
+        # A read and its hash check never interleave with our own write,
+        # or our write would be reported as a local change.
+        self._io_lock = asyncio.Lock()
 
         self._logger = get_logger(self.__class__.__name__)
 
@@ -168,11 +171,12 @@ class Clipboard:
         """
         try:
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, copy, content)
+            async with self._io_lock:
+                await loop.run_in_executor(None, copy, content)
 
-            # Update our tracking
-            self._last_content = content
-            self._last_hash = self._hash_content(content)
+                # Update our tracking
+                self._last_content = content
+                self._last_hash = self._hash_content(content)
 
             return True
         except Exception as e:
@@ -186,39 +190,37 @@ class Clipboard:
         self._logger.debug("Polling started")
 
         # Get initial state
-        initial_content, _ = await self._get_clipboard_content()
-        if initial_content:
-            self._last_hash = self._hash_content(initial_content)
-            self._last_content = initial_content
+        async with self._io_lock:
+            initial_content, _ = await self._get_clipboard_content()
+            if initial_content:
+                self._last_hash = self._hash_content(initial_content)
+                self._last_content = initial_content
 
         while self._running:
             try:
-                # Get current clipboard content
-                content, content_type = await self._get_clipboard_content()
-                if content is not None:
-                    # Calculate hash for efficient comparison
-                    current_hash = self._hash_content(content)
-
-                    # Check if content has changed
-                    if current_hash != self._last_hash:
+                async with self._io_lock:
+                    content, content_type = await self._get_clipboard_content()
+                    current_hash = (
+                        self._hash_content(content) if content is not None else None
+                    )
+                    changed = current_hash not in (None, self._last_hash)
+                    if changed:
                         self._last_hash = current_hash
                         self._last_content = content
 
-                        # Invoke callback if registered
-                        if self.on_change:
-                            try:
-                                if asyncio.iscoroutinefunction(self.on_change):
-                                    await self.on_change(content, content_type)
-                                else:
-                                    # Support sync callbacks too
-                                    loop = asyncio.get_running_loop()
-                                    await loop.run_in_executor(
-                                        None, self.on_change, content, content_type
-                                    )
-                            except Exception as e:
-                                self._logger.error(
-                                    "Error in clipboard callback", error=str(e)
-                                )
+                # Invoke callback if registered
+                if changed and self.on_change:
+                    try:
+                        if asyncio.iscoroutinefunction(self.on_change):
+                            await self.on_change(content, content_type)
+                        else:
+                            # Support sync callbacks too
+                            loop = asyncio.get_running_loop()
+                            await loop.run_in_executor(
+                                None, self.on_change, content, content_type
+                            )
+                    except Exception as e:
+                        self._logger.error("Error in clipboard callback", error=str(e))
 
                 # Sleep until next poll
                 await asyncio.sleep(self.poll_interval)

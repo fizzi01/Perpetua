@@ -25,16 +25,16 @@ use tauri::tray::{MouseButton, TrayIconEvent};
 use tauri::Listener;
 
 use tauri::{
+    AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder,
     menu::{CheckMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use handler::{EventHandler, Handable};
 use ipc::{
-    connection::{connect, ConnectionError},
     AtomicAsyncWriter,
+    connection::{ConnectionError, connect},
 };
 use ipc::{ConnectionHandler, DataListener};
 use std::{panic, sync::Mutex, time::Duration};
@@ -42,6 +42,7 @@ use std::{panic, sync::Mutex, time::Duration};
 pub mod commands;
 pub mod handler;
 pub mod process;
+pub mod tray_badge;
 
 pub use process::{DaemonConfig, DaemonProcess};
 
@@ -278,14 +279,8 @@ where
     //   As Client -> autostart + start the client service at login
     // Checked state is hydrated asynchronously from the daemon once connected
     // (see ``hydrate_autostart_state``); start with "Off" selected.
-    let autostart_off = CheckMenuItem::with_id(
-        app,
-        "autostart_off",
-        "Off",
-        true,
-        true,
-        None::<&str>,
-    )?;
+    let autostart_off =
+        CheckMenuItem::with_id(app, "autostart_off", "Off", true, true, None::<&str>)?;
     let autostart_server = CheckMenuItem::with_id(
         app,
         "autostart_server",
@@ -309,6 +304,8 @@ where
         .build()?;
     // A disabled header reports the last confirmed service state.
     let role_info = MenuItem::with_id(app, "role_info", "Loading status…", false, None::<&str>)?;
+    // Inserted at the top while the layout has an alert (tray_badge::set_layout_status).
+    let layout_alert = MenuItem::with_id(app, tray_badge::LAYOUT_ALERT_ID, "", true, None::<&str>)?;
     let mut menu = MenuBuilder::new(app);
 
     menu = menu.item(&role_info).separator().item(&show);
@@ -326,6 +323,11 @@ where
         .separator()
         .item(&quit_i)
         .build()?;
+    app.manage(Mutex::new(tray_badge::TrayAlertMenu {
+        menu: menu.clone(),
+        item: layout_alert,
+        shown: false,
+    }));
 
     // Clones for the menu-event handler (user clicks) and the notification
     // listener (daemon echoes the authoritative state).
@@ -377,6 +379,7 @@ where
     // Reuse authoritative replies already received by the GUI, including its
     // periodic STATUS snapshots. Never infer a role from an unconfirmed click.
     let confirmed_role = Mutex::new(None::<&'static str>);
+    let status_handle = app.clone();
     app.listen("command_success", move |evt| {
         let Ok(payload) = serde_json::from_str::<serde_json::Value>(evt.payload()) else {
             return;
@@ -384,15 +387,15 @@ where
         let data = &payload["data"];
         let mut role = confirmed_role.lock().unwrap();
         match data["command"].as_str() {
-            Some("service_choice") => {
-                match payload["message"].as_str() {
-                    Some("server") => *role = Some("server"),
-                    Some("client") => *role = Some("client"),
-                    _ => return,
-                }
-            }
+            Some("service_choice") => match payload["message"].as_str() {
+                Some("server") => *role = Some("server"),
+                Some("client") => *role = Some("client"),
+                _ => return,
+            },
             Some("status") => {
                 let result = &data["result"];
+                // No server_info (client mode) means no layout alert.
+                tray_badge::set_layout_status(&status_handle, &result["server_info"]);
                 let server = result["server_info"].is_object();
                 let client = result["client_info"].is_object();
                 if result["server_info"]["running"].as_bool() == Some(true) {
@@ -417,10 +420,19 @@ where
         }
     });
 
+    // The notification arrives without waiting for the next STATUS poll,
+    // which a hidden webview may slow down. Same payload as STATUS.
+    let layout_handle = app.clone();
+    app.listen("layout_status_changed", move |evt| {
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(evt.payload()) {
+            tray_badge::set_layout_status(&layout_handle, &payload["data"]);
+        }
+    });
+
     let tray = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
-            "show_window" => {
+            "show_window" | tray_badge::LAYOUT_ALERT_ID => {
                 show_window(app, "main");
             }
             "show_log" => {
@@ -589,23 +601,27 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
             connected: false,
             start_minimized,
         }))
+        .manage(Mutex::new(tray_badge::TrayVisual::default()))
         .invoke_handler(tauri::generate_handler![
             // -- Server Commands --
             commands::start_server,
             commands::stop_server,
             commands::share_certificate,
-            commands::add_client,
             commands::approve_client,
             commands::deny_client,
             commands::remove_client,
             commands::set_server_config,
             commands::set_client_layout,
+            commands::set_layout,
+            commands::ack_layout_update,
             // -- Client Commands --
             commands::start_client,
             commands::stop_client,
             commands::set_otp,
             commands::request_pairing,
             commands::choose_server,
+            commands::list_paired_servers,
+            commands::unpair_server,
             commands::set_client_config,
             // -- General Commands --
             commands::status,
@@ -647,7 +663,7 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 let app_handle = window.app_handle();
                 let state = app_handle.state::<Mutex<AppState>>();
-                
+
                 let (hard_close, connected) = {
                     let s = state.lock().unwrap();
                     (s.hard_close, s.connected)
@@ -681,6 +697,10 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
                     }
                 }
             }
+            // The tinted glyph under the dot follows the menu bar's theme.
+            tauri::WindowEvent::ThemeChanged(_) if window.label() == "main" => {
+                tray_badge::apply_tray_icon(window.app_handle());
+            }
             _ => {}
         });
 
@@ -691,7 +711,7 @@ pub fn run(daemon_config: Option<DaemonConfig>, start_minimized: bool) {
     app.run(|_app_handle, _e| match _e {
         tauri::RunEvent::ExitRequested { api, .. } => {
             let state = _app_handle.state::<Mutex<AppState>>();
-            
+
             let (hard_close, connected) = {
                 let s = state.lock().unwrap();
                 (s.hard_close, s.connected)
@@ -761,24 +781,48 @@ mod tray_status_tests {
             (true, false, "Client: Disconnected"),
             (true, true, "Client: Connected"),
         ] {
-            assert_eq!(tray_status_label(Some("client"), &json!({
-                "client_info": {"running": running, "connected": connected}
-            })), expected);
+            assert_eq!(
+                tray_status_label(
+                    Some("client"),
+                    &json!({
+                        "client_info": {"running": running, "connected": connected}
+                    })
+                ),
+                expected
+            );
         }
         for (running, expected) in [(true, "Server: Running"), (false, "Server: Stopped")] {
-            assert_eq!(tray_status_label(Some("server"), &json!({
-                "server_info": {"running": running}
-            })), expected);
+            assert_eq!(
+                tray_status_label(
+                    Some("server"),
+                    &json!({
+                        "server_info": {"running": running}
+                    })
+                ),
+                expected
+            );
         }
     }
 
     #[test]
     fn unknown_state_is_not_reported_as_stopped() {
         assert_eq!(tray_status_label(None, &json!({})), "Loading status…");
-        assert_eq!(tray_status_label(Some("client"), &json!({})), "Loading status…");
-        assert_eq!(tray_status_label(Some("server"), &json!({})), "Loading status…");
-        assert_eq!(tray_status_label(Some("client"), &json!({
-            "client_info": {"running": true}
-        })), "Loading status…");
+        assert_eq!(
+            tray_status_label(Some("client"), &json!({})),
+            "Loading status…"
+        );
+        assert_eq!(
+            tray_status_label(Some("server"), &json!({})),
+            "Loading status…"
+        );
+        assert_eq!(
+            tray_status_label(
+                Some("client"),
+                &json!({
+                    "client_info": {"running": true}
+                })
+            ),
+            "Loading status…"
+        );
     }
 }

@@ -44,6 +44,9 @@ else:
 # re-deriving "is this advertisable", or the two copies drift.
 is_usable_ip = _is_usable_ip
 
+# The bind address that listens on every interface.
+BIND_ALL = "0.0.0.0"
+
 _logger = get_logger("net")
 
 
@@ -113,7 +116,7 @@ def is_bind_all(host: Optional[str]) -> bool:
     the address became selectable from the GUI, so treating it as the wildcard
     is what lets those carry over untouched.
     """
-    return not host or host.strip() in ("0.0.0.0", "")
+    return not host or host.strip() in (BIND_ALL, "")
 
 
 def normalize_bind_host(host: Optional[str]) -> str:
@@ -126,7 +129,7 @@ def normalize_bind_host(host: Optional[str]) -> str:
     that no client resolves.
     """
     if is_bind_all(host):
-        return "0.0.0.0"
+        return BIND_ALL
 
     candidate = (host or "").strip()
     try:
@@ -137,7 +140,7 @@ def normalize_bind_host(host: Optional[str]) -> str:
             "listening on every interface",
             host=candidate,
         )
-        return "0.0.0.0"
+        return BIND_ALL
     return candidate
 
 

@@ -18,69 +18,72 @@
 
 import pytest
 
-from event import BusEventType, KeyboardEvent, ClientActiveEvent
-from input.keyboard._base import KeyCode
+from input.keyboard.keys import KeyAction, KeyTransition
+from input.keyboard.keys import PhysicalKey as K
 
 from tests.integration.harness import build_bridge
 
 
+def _down(key):
+    return KeyTransition(key, KeyAction.DOWN)
+
+
+def _up(key):
+    return KeyTransition(key, KeyAction.UP)
+
+
+def _injected(injector):
+    return [call.args[0] for call in injector.inject.call_args_list]
+
+
+async def _open_session(h):
+    # The server stream frames the session on focus changes.
+    await h._s_kbd.send(h.server.kbd_listener.framing.opening())
+    await h.settle()
+
+
 @pytest.mark.anyio
 async def test_server_keypress_injected_on_client():
-    """A key press/release on the server is injected on the active client."""
+    """A physical press and release on the server are injected on the client."""
     h = await build_bridge()
     try:
-        # Activate the client so its keyboard controller accepts events.
-        await h.client_bus.dispatch(
-            event_type=BusEventType.CLIENT_ACTIVE,
-            data=ClientActiveEvent(client_uid=h.client_uid),
-        )
-        await h.settle()
-
+        await _open_session(h)
         kbd = h.client.kbd_mock
 
-        # Server listener must be "listening" to forward keystrokes; that is
-        # normally set by ACTIVE_SCREEN_CHANGED. Drive it directly here.
-        h.server.kbd_listener._listening = True
-
-        await h.server.kbd_listener.stream.send(
-            KeyboardEvent(key="a", action=KeyboardEvent.PRESS_ACTION)
-        )
-        await h.wait_until(lambda: kbd.press.called)
-        assert kbd.press.called, "expected the client to inject the key press"
-
-        await h.server.kbd_listener.stream.send(
-            KeyboardEvent(key="a", action=KeyboardEvent.RELEASE_ACTION)
-        )
-        await h.wait_until(lambda: kbd.release.called)
-        assert kbd.release.called, "expected the client to inject the key release"
+        h.server.kbd_listener._handle_raw(_down(K.KEY_W))
+        h.server.kbd_listener._handle_raw(_up(K.KEY_W))
+        assert await h.wait_until(lambda: len(_injected(kbd)) >= 2)
+        assert _injected(kbd) == [_down(K.KEY_W), _up(K.KEY_W)]
     finally:
         await h.stop()
 
 
 @pytest.mark.anyio
-async def test_keyboard_not_forwarded_when_server_not_focused():
-    """The server must not forward keystrokes while focused on itself.
-
-    Gating lives on the capture side: ``on_press`` only emits onto the
-    keyboard stream when ``_listening`` is set (an active screen is a
-    client). With the server unfocused, nothing crosses the bridge.
-    """
+async def test_keyboard_not_forwarded_without_a_session():
+    """With no session open, keystrokes never cross the bridge."""
     h = await build_bridge()
     try:
-        await h.client_bus.dispatch(
-            event_type=BusEventType.CLIENT_ACTIVE,
-            data=ClientActiveEvent(client_uid=h.client_uid),
-        )
-        await h.settle()
+        kbd = h.client.kbd_mock
+        h.server.kbd_listener._handle_raw(_down(K.KEY_A))
+        h.server.kbd_listener._handle_raw(_up(K.KEY_A))
+        await h.settle(30)
+        assert not kbd.inject.called
+    finally:
+        await h.stop()
+
+
+@pytest.mark.anyio
+async def test_focus_leaving_releases_a_held_key():
+    """A key held when focus leaves the client is released there."""
+    h = await build_bridge()
+    try:
+        await _open_session(h)
         kbd = h.client.kbd_mock
 
-        # Server focused on itself -> capture must swallow the keystroke.
-        h.server.kbd_listener._listening = False
-        h.server.kbd_listener.on_press(KeyCode(char="a"))
-        h.server.kbd_listener.on_release(KeyCode(char="a"))
-        await h.settle(30)
+        h.server.kbd_listener._handle_raw(_down(K.KEY_W))
+        assert await h.wait_until(lambda: _down(K.KEY_W) in _injected(kbd))
 
-        assert not kbd.press.called
-        assert not kbd.release.called
+        await h._s_kbd.send(h.server.kbd_listener.framing.closing())
+        assert await h.wait_until(lambda: _up(K.KEY_W) in _injected(kbd))
     finally:
         await h.stop()

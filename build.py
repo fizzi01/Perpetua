@@ -195,25 +195,9 @@ class Builder:
 
         self._run(["npm", "install"], cwd=self.gui_dir)
 
-        # Check if tauri is installed
-        try:
-            subprocess.run(
-                ["cargo", "tauri", "--version"],
-                shell=self.is_windows,
-                check=True,
-                capture_output=True,
-            )
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            self.log.info("Installing Tauri CLI")
-            res = self._run(
-                ["cargo", "install", "tauri-cli", "--version", "^2.0.0", "--locked"],
-                cwd=self.gui_dir,
-            )
-            if res.returncode != 0:
-                self.log.error("Failed to install Tauri CLI")
-                return res.returncode
-
-        build_cmd = ["cargo", "tauri", "build"]
+        # The Tauri CLI comes from the @tauri-apps/cli dev dependency, so its
+        # version is the one in package-lock.json.
+        build_cmd = ["npm", "run", "tauri", "--", "build"]
         if not self.release:
             build_cmd.append("--debug")
 
@@ -307,7 +291,8 @@ class Builder:
                     "--macos-create-app-bundle",
                     f"--macos-app-version={self.version}",
                     "--macos-prohibit-multiple-instances",
-                    "--macos-signed-app-name=com.federicoizzi.Perpetua",
+                    # Pinned to Tauri's identifier by test_portal_identity.
+                    f"--macos-signed-app-name={ApplicationConfig.app_id}",
                     f"--macos-app-name={APP_NAME}",
                     f"--macos-app-icon={self.icons_dir / 'icon.icns'}",
                     "--macos-app-mode=gui",

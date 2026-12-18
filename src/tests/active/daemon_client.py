@@ -154,16 +154,6 @@ class DaemonClient:
             help="Which configuration to save",
         )
 
-        reload_config_parser = subparsers.add_parser(
-            "reload-config", help="Reload configuration from disk"
-        )
-        reload_config_parser.add_argument(
-            "--type",
-            choices=["server", "client", "both"],
-            default="both",
-            help="Which configuration to reload",
-        )
-
         # Stream management
         enable_stream_parser = subparsers.add_parser(
             "enable-stream", help="Enable a stream"
@@ -382,7 +372,7 @@ class DaemonClient:
             if args.log_level is not None:
                 params["log_level"] = args.log_level
 
-        elif command in ("save-config", "reload-config"):
+        elif command == "save-config":
             params["type"] = args.type
 
         elif command == "enable-stream":
@@ -451,7 +441,6 @@ class DaemonClient:
             "get-client-config": DaemonCommand.GET_CLIENT_CONFIG,
             "set-client-config": DaemonCommand.SET_CLIENT_CONFIG,
             "save-config": DaemonCommand.SAVE_CONFIG,
-            "reload-config": DaemonCommand.RELOAD_CONFIG,
             "enable-stream": DaemonCommand.ENABLE_STREAM,
             "disable-stream": DaemonCommand.DISABLE_STREAM,
             "get-streams": DaemonCommand.GET_STREAMS,

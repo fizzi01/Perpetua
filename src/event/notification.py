@@ -113,6 +113,8 @@ class NotificationEventType(str, Enum):
     # resolution/DPI change). Carries the new monitor list + a per-client
     # report of placements that became orphaned by the change.
     MONITOR_TOPOLOGY_CHANGED = "monitor_topology_changed"
+    # The issues of the layout in force changed (adjusted, inactive, error).
+    LAYOUT_STATUS_CHANGED = "layout_status_changed"
 
     # Transfer events
     FILE_TRANSFER_STARTED = "file_transfer_started"
@@ -129,6 +131,8 @@ class NotificationEventType(str, Enum):
     # Permission events (macOS Accessibility / Input Monitoring gate)
     PERMISSIONS_REQUIRED = "permissions_required"
     PERMISSIONS_GRANTED = "permissions_granted"
+    # Wayland RemoteDesktop consent on a client: pending / granted / denied.
+    INPUT_CONSENT = "input_consent"
 
     # General events
     STATUS_UPDATE = "status_update"
@@ -556,6 +560,7 @@ class ClientApprovalResolvedEvent(NotificationEvent):
         self,
         peer_ip: str,
         approved: bool,
+        uid: str = "",
         request_id: str = "",
         screen_position: str = "",
         reason: str = "",
@@ -563,6 +568,7 @@ class ClientApprovalResolvedEvent(NotificationEvent):
     ):
         data = {
             "peer_ip": peer_ip,
+            "uid": uid,
             "approved": approved,
             "request_id": request_id,
             "screen_position": screen_position,
@@ -574,7 +580,7 @@ class ClientApprovalResolvedEvent(NotificationEvent):
             event_type=NotificationEventType.CLIENT_APPROVAL_RESOLVED,
             data=data,
             source="server",
-            message=f"Client {peer_ip} {verb}",
+            message=f"Client {uid or peer_ip} {verb}",
         )
 
 
@@ -659,10 +665,9 @@ class MonitorTopologyChangedEvent(NotificationEvent):
     """Server-side monitor topology changed at runtime.
 
     Lets the GUI re-fetch status to refresh the layout editor's monitor
-    panel and surface any client placements that became orphaned (no
-    longer touch any server monitor). The daemon prunes orphans
-    automatically so routing stays consistent; this event is purely
-    informational.
+    panel. The daemon no longer drops placements: ``orphans`` stays empty
+    for compatibility, and LayoutStatusChangedEvent reports what the
+    resolver did.
     """
 
     def __init__(
@@ -704,6 +709,21 @@ class MonitorTopologyChangedEvent(NotificationEvent):
             data=data,
             source="server",
             message=msg,
+        )
+
+
+@dataclass
+class LayoutStatusChangedEvent(NotificationEvent):
+    """The layout in force changed its issues: the GUI and the tray refresh their dot."""
+
+    def __init__(self, status: dict, **kwargs):
+        # ``status`` is LayoutResolution.status(): the same payload STATUS carries.
+        super().__init__(
+            event_type=NotificationEventType.LAYOUT_STATUS_CHANGED,
+            data=dict(status),
+            source="server",
+            message=status.get("layout_summary") or "Layout clean",
+            **kwargs,
         )
 
 
@@ -936,6 +956,42 @@ class PermissionsRequiredEvent(NotificationEvent):
             data=data,
             source="daemon",
             message="Required system permissions are missing",
+        )
+
+
+@dataclass
+class InputConsentEvent(NotificationEvent):
+    """A client's remote input consent changed.
+
+    On the client ``client_name`` is None and the dialog is on this machine;
+    on the server it names the client whose dialog it is.
+    """
+
+    def __init__(
+        self,
+        state: str,
+        reason: Optional[str] = None,
+        client_uid: Optional[str] = None,
+        client_name: Optional[str] = None,
+        source: str = "client",
+    ):
+        data = {
+            "state": state,
+            "reason": reason,
+            "client_uid": client_uid,
+            "client_name": client_name,
+        }
+        where = client_name or "this computer"
+        messages = {
+            "pending": f"Remote control needs permission: accept the system dialog on {where}",
+            "granted": f"Remote control allowed on {where}",
+            "denied": reason or f"Remote control was not allowed on {where}",
+        }
+        super().__init__(
+            event_type=NotificationEventType.INPUT_CONSENT,
+            data=data,
+            source=source,
+            message=messages.get(state, state),
         )
 
 

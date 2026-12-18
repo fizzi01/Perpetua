@@ -22,54 +22,34 @@ Client-side connection Handler
 import time
 
 import asyncio
-import os
 import ssl
 from typing import Optional, Callable, Any, Tuple
 
+from input._platform import cursor_feedback_available
+from network.protocol import capabilities
 from model.client import ClientsManager, ClientObj
-from model.connection import StreamWrapper, ClientConnection
 
+from network.data import SERVER_PEER_ID
 from network.data.exchange import MessageExchange, MessageExchangeConfig
-from network.protocol.message import MessageType, ProtocolMessage
+from network.protocol.message import MessageType
 from network.stream import StreamType
 
+from utils.crypto.identity import DeviceIdentity, device_id_from_der
+from utils.crypto.tls import build_context
+from utils.crypto.trust import TrustStore
 from utils.logging import Logger, get_logger
 from utils import ExponentialBackoff
 from utils.net import set_socket_nodelay
+from utils.net.channel import Channel, open_channel
 
-from .handler import (
-    CallbackError,
-    BaseConnectionHandler,
-    apply_skew_tolerant_time_policy,
-    peer_cert_is_expired,
-)
+from .handler import CallbackError, BaseConnectionHandler
+from .streams import ClientConnection, Connections, StreamWrapper
 
 
 class StaleCertificateError(Exception):
-    """Raised when the locally stored CA certificate fails TLS verification
-    against the server. Signals that the cert needs to be deleted and a new
-    pairing flow must run before connections can resume.
-    """
+    """The server is not a paired device."""
 
     pass
-
-
-def _is_hostname_mismatch(error: ssl.SSLCertVerificationError) -> bool:
-    """True when the TLS failure is a hostname/IP-SAN mismatch, not distrust.
-
-    A mismatch means the CA still trusts the presented chain but the leaf's
-    Subject Alternative Name does not cover the address we dialed (typically
-    the server changed IP and hasn't re-issued its leaf yet). This is NOT a
-    stale CA and must NOT trigger a cert purge / OTP re-pair. OpenSSL reports
-    it with verify_code 62 ("Hostname mismatch"); the ``verify_message`` reads
-    "IP address mismatch" or "Hostname mismatch" depending on the SAN type.
-    """
-    message = (getattr(error, "verify_message", "") or "").lower()
-    if "mismatch" in message:
-        return True
-    # Fall back to the verify code (62 == X509_V_ERR_HOSTNAME_MISMATCH) for
-    # builds where verify_message is empty.
-    return getattr(error, "verify_code", None) == 62
 
 
 class ConnectionHandler(BaseConnectionHandler):
@@ -94,6 +74,12 @@ class ConnectionHandler(BaseConnectionHandler):
     BACKOFF_MAX_DELAY = 60.0  # Cap at 1 minute
     BACKOFF_MULTIPLIER = 2.0  # Double each time
     BACKOFF_ERROR_THRESHOLD = 5  # Errors before backoff
+    # Consecutive identity failures before giving up: a spoofed mDNS record or
+    # a stale address can point us to an unpaired device for a while.
+    MAX_IDENTITY_FAILURES = 5
+    # Consecutive closes right after TLS before reporting that the server no
+    # longer pins this device. One close can still be a transient server error.
+    MAX_REJECTIONS = 2
 
     def __init__(
         self,
@@ -102,18 +88,20 @@ class ConnectionHandler(BaseConnectionHandler):
         reconnected_callback: Optional[Callable[["ClientObj", list[int]], Any]] = None,
         connecting_callback: Optional[Callable[["ClientObj"], Any]] = None,
         stale_cert_callback: Optional[Callable[[], Any]] = None,
-        cert_mismatch_callback: Optional[Callable[[str, int, str], Any]] = None,
-        server_uid_callback: Optional[Callable[[str], Any]] = None,
+        rejected_callback: Optional[Callable[["ClientObj"], Any]] = None,
+        unpaired_callback: Optional[Callable[["ClientObj"], Any]] = None,
+        server_changed_callback: Optional[Callable[[str], Any]] = None,
         host: str = "127.0.0.1",
         port: int = 5001,
         wait: int = 5,
         heartbeat_interval: int = 10,
         max_errors: int = 10,
         clients: Optional[ClientsManager] = None,
+        connections: Optional[Connections] = None,
         open_streams: Optional[list[int]] = None,
-        certfile: Optional[str] = None,
-        client_certfile: Optional[str] = None,
-        client_keyfile: Optional[str] = None,
+        identity: Optional[DeviceIdentity] = None,
+        trust: Optional[TrustStore] = None,
+        server_id: Optional[str] = None,
         use_ssl: bool = False,
         auto_reconnect: bool = True,
     ):
@@ -130,8 +118,11 @@ class ConnectionHandler(BaseConnectionHandler):
             heartbeat_interval: Interval for heartbeat checks (seconds)
             max_errors: Maximum consecutive errors before stopping
             clients: ClientsManager instance
+            connections: Open connections, shared with the stream handlers
             open_streams: List of stream types to open (default: MOUSE, KEYBOARD, CLIPBOARD)
-            certfile: Path to SSL certificate file
+            identity: This device's TLS identity
+            trust: Pinned peer certificates
+            server_id: Device id of the last server we connected to
             auto_reconnect: Automatically reconnect on disconnection
         """
         self.connected_callback = connected_callback
@@ -142,23 +133,20 @@ class ConnectionHandler(BaseConnectionHandler):
         # service turns this into a "connecting" status notification for the
         # GUI. Not fired on terminal paths (stale cert) since the loop breaks.
         self.connecting_callback = connecting_callback
-        # Invoked at most once per ConnectionHandler instance when TLS
-        # verification fails against the server (stale local CA). The Client
-        # service uses this to delete the cached cert and re-trigger the
-        # OTP pairing flow so the user isn't left staring at a cryptic
-        # SSL error in the log.
+        # The server kept presenting another identity: the loop stops.
         self.stale_cert_callback = stale_cert_callback
-        # Reported when the CA still trusts the chain but the leaf's SAN does
-        # not cover the address we dialed. Retryable, so without a callback the
-        # client would retry forever with nothing visible to the user.
-        self.cert_mismatch_callback = cert_mismatch_callback
-        # Last (host, port) already reported, so a retry loop does not spam.
-        self._mismatch_reported: Optional[Tuple[str, int]] = None
-        # Invoked with the server's UID once it arrives in the handshake
-        # ack. The Client service uses this to persist the UID locally so
-        # the certificate mapping has a stable, non-empty key even when
-        # mDNS discovery wasn't the entry point.
-        self.server_uid_callback = server_uid_callback
+        # The server closed the connection right after TLS: with TLS 1.3 this is
+        # how it rejects a client certificate it has not pinned.
+        self.rejected_callback = rejected_callback
+        self._rejection_reported = False
+        # The close repeated MAX_REJECTIONS times: the server has forgotten
+        # this device. Called again after every further streak, the loop keeps
+        # retrying meanwhile.
+        self.unpaired_callback = unpaired_callback
+        self._rejections = 0
+        # Another paired server answered: called with its device id, taken
+        # from its certificate.
+        self.server_changed_callback = server_changed_callback
 
         self.host = host
         self.port = port
@@ -171,20 +159,21 @@ class ConnectionHandler(BaseConnectionHandler):
         self.heartbeat_interval = heartbeat_interval
         self.auto_reconnect = auto_reconnect
 
-        self.certfile = certfile
-        # Client identity for mutual TLS: the CA-signed leaf cert and its
-        # private key. Presented to the server so it can cryptographically
-        # authenticate this client (CN == UID). The key never leaves here.
-        self.client_certfile = client_certfile
-        self.client_keyfile = client_keyfile
+        self.identity = identity
+        self.trust = trust
+        self.server_id = server_id
         self.use_ssl = use_ssl
-        self._ssl_context_cache: Optional[tuple[Optional[tuple], ssl.SSLContext]] = None
+        self._ssl_context: Optional[ssl.SSLContext] = None
 
-        if self.use_ssl and self.certfile is None:
-            raise ValueError("SSL is enabled but no certificate file provided")
+        if self.use_ssl and (identity is None or trust is None):
+            raise ValueError("SSL is enabled but no device identity provided")
 
         self.clients = (
             clients if clients is not None else ClientsManager(client_mode=True)
+        )
+        # The connection to the server, under SERVER_PEER_ID.
+        self.connections: Connections = (
+            connections if connections is not None else Connections()
         )
 
         self.open_streams = open_streams if open_streams is not None else []
@@ -310,6 +299,7 @@ class ConnectionHandler(BaseConnectionHandler):
         # loop tick / backoff sleep). Reset on a successful handshake so the
         # next disconnect->reconnect streak announces again.
         announced_connecting = False
+        identity_failures = 0
 
         while self._running:
             try:
@@ -348,14 +338,15 @@ class ConnectionHandler(BaseConnectionHandler):
                         conn.add_stream(
                             stream_type=StreamType.COMMAND, stream=self._command_stream
                         )
-                        self._client_obj.set_connection(connection=conn)
-                        self.clients.update_client(self._client_obj)
+                        self.connections[SERVER_PEER_ID] = conn
 
                         # Perform handshake
                         if await self._handshake():
                             self._connected = True
                             error_count = 0
+                            identity_failures = 0
                             self._backoff.reset()
+                            self._rejection_reported = False
                             # A new disconnect streak should re-announce.
                             announced_connecting = False
 
@@ -427,18 +418,23 @@ class ConnectionHandler(BaseConnectionHandler):
                 await self.stop()
                 break
             except StaleCertificateError as e:
-                # Stop the loop, the cert can't verify and retrying would
-                # just produce the same error. Hand control to the upper
-                # layer via the callback so it can wipe the cert, surface a
-                # notification, and (optionally) re-pair.
-                self._logger.log(
-                    f"Stale CA certificate detected ({e}); stopping reconnect loop.",
-                    Logger.WARNING,
+                identity_failures += 1
+                if identity_failures < self.MAX_IDENTITY_FAILURES:
+                    delay = self._backoff.get_next_delay()
+                    self._logger.warning(
+                        "Server identity check failed, retrying",
+                        attempt=identity_failures,
+                        max_attempts=self.MAX_IDENTITY_FAILURES,
+                        retry_in=delay,
+                    )
+                    await self._close_all_streams()
+                    await asyncio.sleep(delay)
+                    continue
+                self._logger.warning(
+                    "Server identity check failed too many times, stopping",
+                    error=str(e),
                 )
-                # Full disconnection path: closes streams, marks the client
-                # as disconnected and - critically - fires
-                # disconnected_callback so the upper layer transitions out
-                # of the "connecting" UI state instead of staying pending.
+                # Fires disconnected_callback so the GUI leaves "connecting".
                 await self._handle_disconnection(err=e)
                 if self.stale_cert_callback:
                     try:
@@ -488,36 +484,12 @@ class ConnectionHandler(BaseConnectionHandler):
             host, port = self._target
 
             # Connect to server
-            if ssl_context is not None:
-                open_coro = asyncio.open_connection(
-                    host,
-                    port,
-                    ssl=ssl_context,
-                    server_hostname=host,
-                )
-            else:
-                open_coro = asyncio.open_connection(host, port)
             _command_reader, _command_writer = await asyncio.wait_for(
-                open_coro,
+                open_channel(host, port, Channel.SESSION, ssl_context),
                 timeout=self.CONNECTION_ATTEMPT_TIMEOUT,
             )
             set_socket_nodelay(_command_writer)
-
-            # The handshake tolerates clock skew (no notBefore check), but a
-            # genuinely expired server cert must still be refused. All streams
-            # reuse this server cert, so one check on the command connection
-            # covers them. Surface it as a stale-cert error so the service
-            # purges and re-pairs rather than looping.
-            if ssl_context is not None and peer_cert_is_expired(
-                _command_writer.get_extra_info("ssl_object")
-            ):
-                self._logger.log(
-                    f"Server certificate from {self.host}:{self.port} has "
-                    f"expired; re-pairing required.",
-                    Logger.ERROR,
-                )
-                _command_writer.close()
-                raise StaleCertificateError("server certificate expired")
+            await self._adopt_server_identity(_command_writer)
 
             self._command_stream = StreamWrapper(
                 reader=_command_reader, writer=_command_writer
@@ -542,55 +514,51 @@ class ConnectionHandler(BaseConnectionHandler):
             )
             return False
         except ssl.SSLCertVerificationError as e:
-            if _is_hostname_mismatch(e):
-                # The CA still trusts the chain; only the leaf's SAN is out of
-                # date (e.g. the server changed IP and hasn't re-issued its leaf
-                # yet). Purging our CA and re-pairing would NOT fix this, so
-                # treat it as a retryable connection failure and let the server
-                # catch up while auto-reconnect keeps trying.
-                self._logger.log(
-                    f"TLS hostname/IP mismatch connecting to {self.host}:{self.port}: {e}. "
-                    f"The server's certificate does not cover this address yet; "
-                    f"retrying without re-pairing.",
-                    Logger.WARNING,
-                )
-                # Retryable, so the loop keeps going - but silently, which is
-                # what made this failure so hard to diagnose: the user saw
-                # "connecting" forever with nothing to act on. Report it once
-                # per target so the GUI can say what is actually wrong.
-                if self.cert_mismatch_callback and self._mismatch_reported != (
-                    self.host,
-                    self.port,
-                ):
-                    self._mismatch_reported = (self.host, self.port)
-                    try:
-                        result = self.cert_mismatch_callback(
-                            self.host, self.port, str(e)
-                        )
-                        if asyncio.iscoroutine(result):
-                            await result
-                    except Exception as cb_err:  # noqa: BLE001
-                        self._logger.log(
-                            f"Error in cert_mismatch_callback ({cb_err})", Logger.ERROR
-                        )
-                return False
-            # Genuine CA-trust failure: the server regenerated its CA but we
-            # still hold an old one. Surface a specific error so the service can
-            # purge and re-pair instead of looping on a cryptic SSL log line.
-            self._logger.log(
-                f"TLS verification failed connecting to {self.host}:{self.port}: {e}. "
-                f"The locally stored CA certificate looks stale.",
-                Logger.ERROR,
+            self._logger.error(
+                "Server is not a paired device",
+                host=self.host,
+                port=self.port,
+                reason=e.verify_message,
             )
             raise StaleCertificateError(str(e)) from e
         except StaleCertificateError:
-            # Expired-server-cert path above: propagate to the service's
-            # purge/re-pair handler instead of being swallowed as a generic
-            # connection error.
             raise
         except Exception as e:
             self._logger.error("Connection error", error=str(e))
             return False
+
+    @staticmethod
+    def _peer_id(writer: asyncio.StreamWriter) -> str:
+        der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        return device_id_from_der(der)
+
+    async def _adopt_server_identity(self, writer: asyncio.StreamWriter) -> None:
+        """Follow the paired server that answered, as proven by its certificate."""
+        if not self.use_ssl:
+            return
+        peer_id = self._peer_id(writer)
+        if peer_id == self.server_id:
+            return
+        self._logger.info(
+            "Connected to another paired server",
+            previous=self.server_id,
+            current=peer_id,
+        )
+        self.server_id = peer_id
+        if self.server_changed_callback is None:
+            return
+        try:
+            result = self.server_changed_callback(peer_id)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception as e:
+            self._logger.error("Error in server changed callback", error=str(e))
+
+    def _check_same_server(self, writer: asyncio.StreamWriter) -> None:
+        """Every stream of a connection must reach the server of its command stream."""
+        if self.use_ssl and self._peer_id(writer) != self.server_id:
+            writer.close()
+            raise StaleCertificateError("stream reached another server")
 
     async def _handshake(self) -> bool:
         """Perform handshake with server"""
@@ -608,6 +576,7 @@ class ConnectionHandler(BaseConnectionHandler):
             await self._msg_exchange.set_transport(
                 self._command_stream.get_writer_call(),
                 self._command_stream.get_reader_call(),
+                tr_id=SERVER_PEER_ID,
             )
 
             # Start receive loop
@@ -623,15 +592,39 @@ class ConnectionHandler(BaseConnectionHandler):
                 timeout=self.HANDSHAKE_MSG_TIMEOUT,
             )
 
-            if not handshake_req or handshake_req.message_type != MessageType.EXCHANGE:
-                self._logger.log("Invalid handshake request", Logger.ERROR)
+            if handshake_req is None:
+                # The server sends its request first on every session it
+                # accepts, a duplicate one included: a close before it means
+                # the TLS layer refused our certificate.
+                self._logger.warning(
+                    "Server closed the connection after TLS, "
+                    "this device may not be paired with it",
+                    host=self.host,
+                )
+                if not self._rejection_reported:
+                    self._rejection_reported = True
+                    try:
+                        await self._invoke_callback(
+                            callback=self.rejected_callback, client=self._client_obj
+                        )
+                    except CallbackError as e:
+                        self._logger.error("Error in rejected callback", error=str(e))
+                self._rejections += 1
+                if self._rejections >= self.MAX_REJECTIONS:
+                    self._rejections = 0
+                    try:
+                        await self._invoke_callback(
+                            callback=self.unpaired_callback, client=self._client_obj
+                        )
+                    except CallbackError as e:
+                        self._logger.error("Error in unpaired callback", error=str(e))
                 return False
 
-            if handshake_req.source != "server":
-                self._logger.log(
-                    f"Handshake source is not server: {handshake_req.source}",
-                    Logger.ERROR,
-                )
+            # The server accepted our certificate.
+            self._rejections = 0
+
+            if handshake_req.message_type != MessageType.EXCHANGE:
+                self._logger.log("Invalid handshake request", Logger.ERROR)
                 return False
 
             self._logger.log(
@@ -659,13 +652,17 @@ class ConnectionHandler(BaseConnectionHandler):
             await self._msg_exchange.send_handshake_message(
                 ack=True,
                 client_name=self._client_obj.uid,
-                source=self._client_obj.host_name,
+                host_name=self._client_obj.host_name,
                 target="server",
                 streams=self.open_streams,
                 screen_position=self._client_obj.screen_position,
                 screen_resolution=self._client_obj.screen_resolution,
                 ssl=self.use_ssl,
                 monitors=monitors_payload,
+                capabilities={
+                    capabilities.CURSOR_FEEDBACK: cursor_feedback_available(),
+                    capabilities.KEYBOARD: capabilities.KEYBOARD_VERSION,
+                },
             )
 
             self._logger.debug(
@@ -695,22 +692,6 @@ class ConnectionHandler(BaseConnectionHandler):
                 handshake_ack.payload.get("screen_position", "unknown")
             )
 
-            # Server now advertises its UID in the ack so the client can
-            # persist a stable identifier (used as the cert-mapping key)
-            # without depending on mDNS discovery. Fire the callback once
-            # per handshake; the upstream Client service decides whether
-            # to write it to disk.
-            server_uid = handshake_ack.payload.get("server_uid", "")
-            if server_uid and self.server_uid_callback:
-                try:
-                    result = self.server_uid_callback(server_uid)
-                    if asyncio.iscoroutine(result):
-                        await result
-                except Exception as e:
-                    self._logger.log(
-                        f"Error in server_uid_callback ({e})", Logger.ERROR
-                    )
-
             # Open additional streams
             if self.open_streams:
                 success = await self._open_additional_streams(streams=self.open_streams)
@@ -738,59 +719,19 @@ class ConnectionHandler(BaseConnectionHandler):
             self._logger.log(traceback.format_exc(), Logger.ERROR)
             return False
 
-    @staticmethod
-    def _file_stamp(path: Optional[str]) -> tuple:
-        """(path, mtime_ns, size), degrading to path-only if it cannot be read."""
-        if not path:
-            return (path, None, None)
-        try:
-            st = os.stat(path)
-        except OSError:
-            return (path, None, None)
-        return (path, st.st_mtime_ns, st.st_size)
-
     def invalidate_ssl_context(self) -> None:
-        """Drop the cached context so the next attempt re-reads the key files.
-
-        Re-pairing writes a *new* CA to the same path. Keyed on paths alone the
-        cache would keep the old CA and reject the new server until the process
-        restarted.
-        """
-        self._ssl_context_cache = None
+        """Rebuild the context on the next attempt, after the trust store changed."""
+        self._ssl_context = None
 
     def _get_ssl_context(self) -> Optional[ssl.SSLContext]:
-        """
-        Lazily build and cache the client SSL context.
-        Re-uses the same context across all streams to avoid re-parsing the CA.
-        """
-        if not self.use_ssl or not self.certfile:
+        """Shared by the command connection and every stream."""
+        if not self.use_ssl:
             return None
-        # Include mtime/size: the paths do not change when a certificate is
-        # replaced in place, so paths alone would serve stale key material.
-        cache_key = tuple(
-            self._file_stamp(p)
-            for p in (self.certfile, self.client_certfile, self.client_keyfile)
-        )
-        if (
-            self._ssl_context_cache is not None
-            and self._ssl_context_cache[0] == cache_key
-        ):
-            return self._ssl_context_cache[1]
-        context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
-        context.load_verify_locations(self.certfile)
-        # Tolerate clock skew: a client whose clock trails the server must not
-        # reject a valid server cert as "not yet valid". CA/chain/hostname
-        # verification stays intact; expiry is re-checked post-handshake.
-        apply_skew_tolerant_time_policy(context)
-        # Present our client identity for mutual TLS. Absent it, a TLS-mode
-        # server (verify_mode=CERT_REQUIRED) refuses the connection — which is
-        # the signal to (re-)pair and obtain a client certificate.
-        if self.client_certfile and self.client_keyfile:
-            context.load_cert_chain(
-                certfile=self.client_certfile, keyfile=self.client_keyfile
+        if self._ssl_context is None:
+            self._ssl_context = build_context(
+                ssl.Purpose.SERVER_AUTH, self.identity, self.trust
             )
-        self._ssl_context_cache = (cache_key, context)
-        return context
+        return self._ssl_context
 
     async def _open_additional_streams(self, streams: list[int]) -> bool:
         """
@@ -810,39 +751,26 @@ class ConnectionHandler(BaseConnectionHandler):
 
         for stream_type in streams:
             try:
-                # Connect to server for this stream. When TLS is on the stream
-                # is wrapped from the start (matching the server listener), so
-                # there is no separate start_tls upgrade step.
                 # Same endpoint the command stream used, not whatever
                 # update_target may have written in the meantime.
                 s_host, s_port = self._target or (self.host, self.port)
-                if ssl_context is not None:
-                    open_coro = asyncio.open_connection(
-                        s_host,
-                        s_port,
-                        ssl=ssl_context,
-                        server_hostname=s_host,
-                    )
-                else:
-                    open_coro = asyncio.open_connection(s_host, s_port)
                 reader, writer = await asyncio.wait_for(
-                    open_coro,
+                    open_channel(s_host, s_port, Channel.SESSION, ssl_context),
                     timeout=self.CONNECTION_ATTEMPT_TIMEOUT,
                 )
                 set_socket_nodelay(writer)
+                self._check_same_server(writer)
 
                 # Store connected stream readers and writers in ClientConnection
                 if self._client_obj is None:
                     raise Exception(
                         "Client object is None when opening additional streams"
                     )
-                conn = self._client_obj.get_connection()
+                conn = self.connections.get(SERVER_PEER_ID)
                 if conn is not None:
                     conn.add_stream(
                         stream_type=stream_type, reader=reader, writer=writer
                     )
-                self._client_obj.set_connection(connection=conn)
-                self.clients.update_client(self._client_obj)
 
                 self._logger.debug("Stream connected", stream_type=stream_type)
 
@@ -852,51 +780,17 @@ class ConnectionHandler(BaseConnectionHandler):
                 )
                 return False
             except ssl.SSLCertVerificationError as e:
-                if _is_hostname_mismatch(e):
-                    # Leaf SAN out of date (e.g. server IP changed), CA still
-                    # valid. Retryable — don't wipe the CA or force re-pairing.
-                    self._logger.log(
-                        f"TLS hostname/IP mismatch on stream {stream_type}: {e}. "
-                        f"Retrying without re-pairing.",
-                        Logger.WARNING,
-                    )
-                    return False
-                # The local CA can't verify the server's cert. Almost always
-                # means the server regenerated its CA but we still hold an
-                # older one. Surface this as a specific error so the upper
-                # layer can wipe the cert and re-pair instead of looping
-                # forever on a cryptic SSL log line.
-                self._logger.log(
-                    f"TLS verification failed on stream {stream_type}: {e}. "
-                    f"The locally stored CA certificate looks stale.",
-                    Logger.ERROR,
+                self._logger.error(
+                    "Server is not a paired device",
+                    stream_type=stream_type,
+                    reason=e.verify_message,
                 )
                 raise StaleCertificateError(str(e)) from e
+            except StaleCertificateError:
+                raise
             except ssl.SSLError as e:
-                # Some Python builds raise the generic SSLError instead of
-                # the specific subclass for verification failures. Detect by
-                # message and treat the same.
-                msg = str(e).lower()
-                if "mismatch" in msg:
-                    # Leaf SAN out of date, CA still valid — retryable.
-                    self._logger.log(
-                        f"TLS hostname/IP mismatch on stream {stream_type}: {e}. "
-                        f"Retrying without re-pairing.",
-                        Logger.WARNING,
-                    )
-                    return False
-                if (
-                    "certificate verify failed" in msg
-                    or "certificate signature failure" in msg
-                ):
-                    self._logger.log(
-                        f"TLS verification failed on stream {stream_type}: {e}. "
-                        f"The locally stored CA certificate looks stale.",
-                        Logger.ERROR,
-                    )
-                    raise StaleCertificateError(str(e)) from e
-                self._logger.log(
-                    f"SSL error on stream {stream_type} ({e})", Logger.ERROR
+                self._logger.error(
+                    "TLS error on stream", stream_type=stream_type, error=str(e)
                 )
                 return False
             except Exception as e:
@@ -919,22 +813,36 @@ class ConnectionHandler(BaseConnectionHandler):
                 if not self._command_stream or not await self._command_stream.is_open():
                     raise ConnectionResetError("Command stream closed")
 
-                # Send heartbeat message
-                # await self._msg_exchange.send_custom_message(message_type="HEARTBEAT", payload={})
                 # Get reader from client connection and check if eof is reached
                 if self._client_obj is None:
                     raise Exception("Client object is None during heartbeat")
 
-                c_conn = self._client_obj.get_connection()
+                c_conn = self.connections.get(SERVER_PEER_ID)
+                frame = self._heartbeat_frame("client")
                 if c_conn is not None and c_conn.has_stream(StreamType.COMMAND):
                     command_reader = c_conn.get_reader(StreamType.COMMAND)
                     if command_reader is None or command_reader.is_closed():
                         raise ConnectionResetError("Command stream EOF reached")
 
+                    # The server sends on the command stream at every
+                    # heartbeat: silence means it is gone, even when TCP has
+                    # not noticed. Already past the threshold: no retries.
+                    silent = c_conn.silent_for(time.monotonic())
+                    if silent > self.silence_timeout:
+                        await self._handle_disconnection(
+                            err=ConnectionResetError(
+                                f"Nothing from the server for {silent:.1f}s"
+                            )
+                        )
+                        break
+                    self._write_heartbeat(c_conn.get_writer(StreamType.COMMAND), frame)
+
                 # st = c_conn.get_stream(StreamType.MOUSE)
                 # if dbg_b:
                 #     await st.close()
-                # Check others streams to handle reconnection
+                # Check others streams to handle reconnection. No heartbeat
+                # on them: we read them all the time, so a closed one shows
+                # here, and the server reads some only from the active client.
                 closed_streams: list[int] = []
                 for stream_type in self.open_streams:
                     if c_conn is not None and c_conn.has_stream(stream_type):
@@ -947,23 +855,6 @@ class ConnectionHandler(BaseConnectionHandler):
                             if stream_writer:
                                 await stream_writer.close()
                             closed_streams.append(stream_type)
-                        else:
-                            # Send heartbeat
-                            hb_msg = ProtocolMessage(
-                                message_type=MessageType.HEARTBEAT,
-                                source="server",
-                                payload={},
-                                timestamp=time.time(),
-                                sequence_id=0,
-                            )
-
-                            try:
-                                await stream_writer.send(hb_msg.to_bytes())
-                            except Exception as e:
-                                self._logger.warning(
-                                    f"Heartbeat send failed on stream {stream_type} ({e})"
-                                )
-                                closed_streams.append(stream_type)
 
                 # Attempt to reopen closed streams
                 if len(closed_streams) > 0:
@@ -1043,13 +934,10 @@ class ConnectionHandler(BaseConnectionHandler):
 
     async def _close_all_streams(self):
         """Close all stream connections"""
+        conn = self.connections.pop(SERVER_PEER_ID, None)
         try:
-            # Get current client
-            if self._client_obj is not None:
-                conn = self._client_obj.get_connection()
-                if conn is not None:
-                    await conn.wait_closed()
-
+            if conn is not None:
+                await conn.wait_closed()
         except Exception as e:
             self._logger.warning("Error closing streams", error=str(e))
 

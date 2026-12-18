@@ -27,6 +27,13 @@ Inspired by Apple's Universal Control, it provides seamless cursor
 movement between devices, keyboard sharing, and automatic clipboard
 synchronization. All secured with TLS encryption."
 
+# The app's identity: the window's class/app_id, and the id the XDG portal
+# Registry accepts only if a desktop entry of that name exists (it is what
+# keeps a Wayland client's remote-control consent across restarts). Read from
+# the Tauri config so the two cannot drift apart.
+APP_ID="$(grep -m1 '"identifier"' src-gui/src-tauri/tauri.conf.json |
+          sed -E 's/.*"identifier"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
+[ -n "$APP_ID" ] || { echo "error: no identifier in tauri.conf.json" >&2; exit 1; }
 VERSION="$(grep -m1 '^version\s*=\s*"' pyproject.toml | sed -E 's/^version\s*=\s*"([^"]+)"/\1/')"
 case "$(uname -m)" in
   x86_64|amd64)   RPM_ARCH="x86_64"; RUST_TARGET="x86_64-unknown-linux-gnu" ;;
@@ -82,6 +89,10 @@ find "$STAGE${INSTALL_PREFIX}" \
   -type f \( -name "$BINARY_NAME" -o -name "_perpetua" \) \
   -exec chmod 755 {} +
 
+# Also next to the daemon, not just as the maintainer script: that is where
+# the permission check looks when the rules need reinstalling later.
+install -m 0755 "scripts/enable_uinput.sh" "$STAGE${INSTALL_PREFIX}/enable_uinput.sh"
+
 ln -sf "${INSTALL_PREFIX}/${BINARY_NAME}" "$STAGE/usr/bin/${APP_NAME}"
 
 if [ -f "$ICON_SRC" ]; then
@@ -89,7 +100,7 @@ if [ -f "$ICON_SRC" ]; then
   cp "$ICON_SRC" "$STAGE/usr/share/pixmaps/${APP_NAME}.png"
 fi
 
-cat > "$STAGE/usr/share/applications/${APP_NAME}.desktop" <<EOF
+cat > "$STAGE/usr/share/applications/${APP_ID}.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=${APP_DISPLAY_NAME}
@@ -100,21 +111,26 @@ Icon=${APP_NAME}
 Terminal=false
 NoDisplay=false
 StartupNotify=true
-StartupWMClass=${APP_DISPLAY_NAME}
+StartupWMClass=${APP_ID}
 Categories=Network;Utility;
 Keywords=mouse;keyboard;clipboard;sharing;kvm;
 EOF
 
-cat > "$STAGE/usr/share/metainfo/${APP_NAME}.metainfo.xml" <<EOF
+# Named after the component id, as the AppStream spec asks.
+cat > "$STAGE/usr/share/metainfo/${APP_ID}.metainfo.xml" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>${APP_NAME}</id>
+  <id>${APP_ID}</id>
   <name>${APP_DISPLAY_NAME}</name>
   <summary>${DESCRIPTION_SHORT}</summary>
   <metadata_license>MIT</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <description><p>${DESCRIPTION_SHORT}.</p></description>
-  <launchable type="desktop-id">${APP_NAME}.desktop</launchable>
+  <launchable type="desktop-id">${APP_ID}.desktop</launchable>
+  <categories>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
   <icon type="stock">${APP_NAME}</icon>
   <url type="homepage">${HOMEPAGE}</url>
   <provides><binary>${BINARY_NAME}</binary></provides>
@@ -171,9 +187,10 @@ Requires:       glib2
 Requires:       gdk-pixbuf2
 Requires:       libayatana-appindicator-gtk3
 Requires:       openssl-libs
+# pynput shells out to dumpkeys to read the keymap.
+Requires:       kbd
 Recommends:     xclip
 Recommends:     wl-clipboard
-Recommends:     liboeffis
 
 %description
 ${DESCRIPTION_LONG}
@@ -211,10 +228,10 @@ fi
 %files
 ${INSTALL_PREFIX}
 /usr/bin/${APP_NAME}
-/usr/share/applications/${APP_NAME}.desktop
+/usr/share/applications/${APP_ID}.desktop
 /usr/share/icons/hicolor/256x256/apps/${APP_NAME}.png
 /usr/share/pixmaps/${APP_NAME}.png
-/usr/share/metainfo/${APP_NAME}.metainfo.xml
+/usr/share/metainfo/${APP_ID}.metainfo.xml
 EOF
 
   if [ -f "scripts/systemd/perpetua-daemon.service" ]; then

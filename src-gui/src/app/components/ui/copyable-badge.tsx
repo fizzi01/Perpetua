@@ -18,12 +18,12 @@
  */
 
 import {AnimatePresence, motion} from 'motion/react';
-import {useState} from 'react';
+import {useLayoutEffect, useRef, useState} from 'react';
 
 export interface CopyableBadgeProps {
     /** Full text to copy to clipboard */
     fullText: string;
-    /** Display text (can be abbreviated) */
+    /** Optional alternative text; automatically shortened to fit the badge. */
     displayText?: string;
     /** Label to show before the text */
     label?: string;
@@ -50,6 +50,35 @@ export function CopyableBadge({
                                   style = {},
                               }: CopyableBadgeProps) {
     const [isCopied, setIsCopied] = useState(false);
+    const textToDisplay = displayText || fullText;
+    const [fittedText, setFittedText] = useState(textToDisplay);
+    const textRef = useRef<HTMLSpanElement>(null);
+    const measureRef = useRef<HTMLSpanElement>(null);
+
+    useLayoutEffect(() => {
+        const viewport = textRef.current;
+        const measure = measureRef.current;
+        if (!viewport || !measure) return;
+        let disposed = false;
+        const fit = () => {
+            if (disposed) return;
+            const available = viewport.clientWidth;
+            if (available <= 0) return;
+            setFittedText(abbreviateToWidth(textToDisplay, available, (text) => {
+                measure.textContent = text;
+                return measure.offsetWidth;
+            }));
+        };
+        fit();
+        const observer = new ResizeObserver(fit);
+        observer.observe(viewport);
+        // Font loading can change glyph widths without changing the container.
+        document.fonts?.ready.then(fit);
+        return () => {
+            disposed = true;
+            observer.disconnect();
+        };
+    }, [textToDisplay, label, showIcon]);
 
     const handleCopy = () => {
         navigator.clipboard.writeText(fullText);
@@ -61,12 +90,12 @@ export function CopyableBadge({
         }, 1500);
     };
 
-    const textToDisplay = displayText || fullText;
-
     const title = titleText || `Click to copy: ${fullText}`;
 
     return (
         <motion.button
+            type="button"
+            aria-label={title}
             initial={{
                 // opacity: 0,
                 // y: 5,
@@ -82,38 +111,26 @@ export function CopyableBadge({
             whileHover={{scale: 1.05}}
             whileTap={{scale: 0.95}}
             onClick={handleCopy}
-            className={`cursor-pointer px-3 py-1 rounded-md flex items-center gap-2 transition-all ${className}`}
+            className={`cursor-pointer w-full min-w-0 max-w-full px-3 py-1 rounded-md flex items-center gap-2 transition-all ${className}`}
             style={{
+                // The text must fit its parent, never size an auto grid column.
+                contain: 'inline-size',
                 color: isCopied ? 'var(--app-success)' : 'var(--app-text-muted)',
                 border: isCopied ? '1px solid var(--app-success)' : '1px solid var(--app-border)',
                 ...style,
             }}
             title={title}
         >
-            <AnimatePresence mode="wait">
-                {isCopied ? (
-                    <motion.span
-                        key="copied"
-                        initial={{opacity: 0, scale: 0.8}}
-                        animate={{opacity: 1, scale: 1}}
-                        exit={{opacity: 0, scale: 0.8}}
-                        className="text-xs font-semibold"
-                    >
-                        Copied!
-                    </motion.span>
-                ) : (
-                    <motion.span
-                        key="text"
-                        initial={{opacity: 0}}
-                        animate={{opacity: 1}}
-                        exit={{opacity: 0}}
-                        className="text-xs font-mono"
-                    >
-                        {label && `${label}: `}
-                        {textToDisplay}
-                    </motion.span>
-                )}
-            </AnimatePresence>
+            <span className="relative flex flex-1 min-w-0 items-center gap-1 overflow-hidden text-xs font-mono text-left">
+                {label && <span className="shrink-0" style={{visibility: isCopied ? 'hidden' : undefined}}>{label}:</span>}
+                <span ref={textRef} className="relative block flex-1 min-w-0 overflow-hidden whitespace-nowrap"
+                      style={{visibility: isCopied ? 'hidden' : undefined}}>
+                    {fittedText}
+                    <span ref={measureRef} aria-hidden="true"
+                          className="absolute invisible pointer-events-none whitespace-pre w-max"/>
+                </span>
+                {isCopied && <span className="absolute inset-0 font-sans font-semibold">Copied!</span>}
+            </span>
             {showIcon && (
                 <AnimatePresence mode="wait">
                     {isCopied ? (
@@ -122,6 +139,7 @@ export function CopyableBadge({
                             initial={{scale: 0, rotate: -180}}
                             animate={{scale: 1, rotate: 0}}
                             exit={{scale: 0, rotate: 180}}
+                            className="shrink-0"
                             width="12"
                             height="12"
                             viewBox="0 0 24 24"
@@ -137,6 +155,7 @@ export function CopyableBadge({
                             initial={{opacity: 0}}
                             animate={{opacity: 1}}
                             exit={{opacity: 0}}
+                            className="shrink-0"
                             width="12"
                             height="12"
                             viewBox="0 0 24 24"
@@ -166,4 +185,25 @@ export function abbreviateText(text: string, startChars: number = 8, endChars: n
         return text;
     }
     return `${text.slice(0, startChars)}...${text.slice(-endChars)}`;
+}
+
+/** Keep as many characters as fit, sharing them between the start and end. */
+export function abbreviateToWidth(text: string, width: number, measure: (text: string) => number): string {
+    if (measure(text) <= width) return text;
+    const ellipsis = '…';
+    if (measure(ellipsis) > width) return '';
+    const chars = Array.from(text);
+    const candidate = (count: number) => {
+        const start = Math.ceil(count / 2);
+        const end = Math.floor(count / 2);
+        return chars.slice(0, start).join('') + ellipsis + (end ? chars.slice(-end).join('') : '');
+    };
+    let low = 0;
+    let high = chars.length - 1;
+    while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (measure(candidate(middle)) <= width) low = middle;
+        else high = middle - 1;
+    }
+    return candidate(low);
 }

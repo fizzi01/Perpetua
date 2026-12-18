@@ -17,13 +17,13 @@
  *
  */
 
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 
 import {Switch} from "./ui/switch";
 
 import {ScrollArea} from './ui/scrollbar';
 
-import {Activity, Info, Key, Layout as LayoutIcon, Lock, Plus, Settings, Shield, Trash2, Users, X} from 'lucide-react';
+import {Activity, Key, Layout as LayoutIcon, Lock, Settings, Shield, Trash2, Users, X} from 'lucide-react';
 import {AnimatePresence, motion} from 'motion/react';
 import {InlineNotification, Notification} from './ui/inline-notification';
 import {PowerButton} from './ui/power-button';
@@ -33,13 +33,13 @@ import {PendingApprovalCard} from './ui/pending-approval-card';
 import {useEventListeners} from '../hooks/useEventListeners';
 import {useClientManagement} from '../hooks/useClientManagement';
 import {
-    addClient as addClientCommand,
+    ackLayoutUpdate,
     approveClient as approveClientCommand,
     denyClient as denyClientCommand,
     listNetworkInterfaces,
     removeClient as removeClientCommand,
     saveServerConfig,
-    setClientLayout,
+    setLayout,
     shareCertificate,
     startServer,
     stopServer,
@@ -51,10 +51,11 @@ import {
     ClientApprovalRequest,
     ClientApprovalResolved,
     ClientRejected,
-    ClientEditObj,
     ClientObj,
     CommandType,
     EventType,
+    InputConsent,
+    LayoutStatus,
     NetworkInterfaceInfo,
     NetworkInterfacesResult,
     OtpInfo,
@@ -64,12 +65,14 @@ import {
 } from '../api/Interface';
 
 import {ServerTabProps} from '../commons/Tab'
-import {isValidIpAddress, parseStreams} from '../api/Utility'
-import {abbreviateText, CopyableBadge} from './ui/copyable-badge';
+import {parseStreams} from '../api/Utility'
+import {CopyableBadge} from './ui/copyable-badge';
+import {DeviceIdBadge, EncryptionStatus, formatKey, SecurityRow} from './ui/security-details';
 import {NetworkAddressesPopover} from './ui/network-addresses-popover';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from './ui/select';
 import {ActionButton} from './ui/action-button';
 import type {MonitorInfo, MonitorPlacement} from '../api/Interface';
+import {asEdited, placementsForEditor, type EditorPlacement} from '../commons/layout';
 import {
     LAYOUT_EDITOR_EVENTS,
     type LayoutEditorInitPayload,
@@ -80,6 +83,9 @@ import {Window} from '@tauri-apps/api/window';
 
 export function ServerTab({onStatusChange, state}: ServerTabProps) {
     let previousState = useRef<ServerStatus | null>(null);
+    // Latest STATUS for callbacks registered earlier (editor listeners).
+    const stateRef = useRef(state);
+    stateRef.current = state;
 
     const [runningPending, setRunningPending] = useState(false);
     const [lifecycleReady, setLifecycleReady] = useState(false);
@@ -157,12 +163,9 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
     const [otpRemaining, setOtpRemaining] = useState(0);
     const [pairingRequester, setPairingRequester] = useState('');
     // Pending client-approval prompts: unknown clients trying to connect that
-    // the admin must allow/deny. Keyed by peer_ip so duplicate handshakes
+    // the admin must allow/deny. Keyed by device id so duplicate handshakes
     // collapse onto the same prompt.
     const [pendingApprovals, setPendingApprovals] = useState<ClientApprovalRequest[]>([]);
-    const [clientIpTags, setClientIpTags] = useState<string[]>([]);
-    const [clientIpInput, setClientIpInput] = useState('');
-    const [isAddingClient, setIsAddingClient] = useState(false);
 
     const [uptime, setUptime] = useState(() => {
         if (state.start_time) {
@@ -192,7 +195,6 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     const otpFocus = useRef<HTMLDivElement>(null);
     const saveOptionsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const ipInputRef = useRef<HTMLInputElement>(null);
     const portInputRef = useRef<HTMLInputElement>(null);
 
     // Live mirror of the options, so a debounced save always ships the current
@@ -265,21 +267,21 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
     useEffect(() => {
         const snapshot = state.pending_approvals ?? [];
         setPendingApprovals((prev) => {
-            const byIp = new Map<string, ClientApprovalRequest>();
+            const byUid = new Map<string, ClientApprovalRequest>();
             for (const r of snapshot) {
-                if (r && r.peer_ip) byIp.set(r.peer_ip, r);
+                if (r && r.uid) byUid.set(r.uid, r);
             }
             // Live entries win on overlap - they carry the freshest request_id.
             for (const r of prev) {
-                if (r && r.peer_ip) byIp.set(r.peer_ip, r);
+                if (r && r.uid) byUid.set(r.uid, r);
             }
-            const merged = Array.from(byIp.values());
+            const merged = Array.from(byUid.values());
             if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
             return merged;
         });
     }, [state.pending_approvals]);
 
-    const addNotification = (type: Notification['type'], message: string, description?: string) => {
+    const addNotification = (type: Notification['type'], message: string, description?: string, durationMs = 4000) => {
         if (!notificationsMounted.current) return;
         const newNotification: Notification = {
             id: `server-notification-${++notificationSequence.current}`,
@@ -291,18 +293,23 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         const timer = setTimeout(() => {
             notificationTimers.current.delete(timer);
             if (notificationsMounted.current) setNotifications(prev => prev.filter(n => n.id !== newNotification.id));
-        }, 4000);
+        }, durationMs);
         notificationTimers.current.add(timer);
     };
 
     // Tracks the open editor session so upstream changes (new client, monitor list grew) can be pushed live.
+    // ``seed`` reopens the editor on a rejected save with what the admin had.
     const [editorSession, setEditorSession] = useState<{
         open: boolean;
         preselectClientUid?: string;
+        seed?: EditorPlacement[];
     }>({open: false});
+    // The listeners of the open editor session: one set, or a save would be sent once per open.
+    const editorUnlistenRef = useRef<UnlistenFn[] | null>(null);
 
     const buildLayoutEditorPayload = (
         preselectClientUid?: string,
+        seed?: EditorPlacement[],
     ): LayoutEditorInitPayload => {
         const rawServer = serverMonitors.length > 0
             ? serverMonitors
@@ -327,7 +334,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             scaling_factor: m.scaling_factor ?? 1,
         });
 
-        const stripPlacement = (p: any) => ({
+        const stripBox = (p: any): MonitorPlacement => ({
             client_uid: p.client_uid ?? '',
             client_monitor_id: p.client_monitor_id ?? 0,
             workspace_x: p.workspace_x ?? 0,
@@ -335,6 +342,12 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             width: p.width ?? 0,
             height: p.height ?? 0,
         });
+        const stripPlacement = (p: EditorPlacement): EditorPlacement => ({
+            ...stripBox(p),
+            ...(p.state ? {state: p.state} : {}),
+            ...(p.intent ? {intent: stripBox(p.intent)} : {}),
+        });
+        const status = stateRef.current;
 
         return {
             serverMonitors: rawServer.map(stripMonitor),
@@ -343,7 +356,8 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                 name: c.name || (c.ips ? c.ips.join(', ') : '') || c.id || '',
                 monitors: c.monitors ? c.monitors.map(stripMonitor) : [],
             })),
-            placements: layoutPlacements.map(stripPlacement),
+            placements: (seed ?? placementsForEditor(layoutPlacements, status)).map(stripPlacement),
+            issues: (status.layout_issues ?? []).map((i) => ({...i})),
             preselectClientUid:
                 typeof preselectClientUid === 'string'
                     ? preselectClientUid
@@ -356,7 +370,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         if (!editorSession.open) return;
         emit(
             LAYOUT_EDITOR_EVENTS.INIT,
-            buildLayoutEditorPayload(editorSession.preselectClientUid),
+            buildLayoutEditorPayload(editorSession.preselectClientUid, editorSession.seed),
         ).catch((err) => {
             console.error('Failed to refresh layout editor payload', err);
         });
@@ -367,119 +381,92 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         clientManager.clients,
         serverMonitors,
         layoutPlacements,
+        state.layout_resolution_id,
     ]);
 
+    // One SetLayout for every known client (an empty list clears a stored layout), validated as one picture.
+    // The toast waits for the daemon's answer; a rejection reopens the editor with what the admin had.
+    const saveLayout = (next: EditorPlacement[]) => {
+        const layout: Record<string, MonitorPlacement[]> = {};
+        for (const c of clientsRef.current) {
+            if (c.uid) layout[c.uid] = [];
+        }
+        for (const p of next) {
+            if (!(p.client_uid in layout)) {
+                addNotification('error', 'Layout not saved', `Unknown client ${p.client_uid || '(no device id)'}`);
+                return;
+            }
+            layout[p.client_uid].push(asEdited(p));
+        }
+        const done = () => {
+            listeners.removeListener('set-layout');
+            listeners.removeListener('set-layout-error');
+        };
+        listenCommand(EventType.CommandSuccess, CommandType.SetLayout, () => {
+            done();
+            setLayoutPlacements(Object.values(layout).flat());
+            addNotification('info', 'Layout saved');
+        }).then((unlisten) => listeners.addListener('set-layout', unlisten));
+        listenCommand(EventType.CommandError, CommandType.SetLayout, (event) => {
+            done();
+            addNotification('error', 'Layout not saved', event.data?.error || '');
+            openLayoutEditorWindow(undefined, next).catch((err) => {
+                console.error('Failed to reopen the layout editor', err);
+            });
+        }).then((unlisten) => listeners.addListener('set-layout-error', unlisten));
+        setLayout(layout).catch((err) => {
+            console.error('Error invoking setLayout:', err);
+            addNotification('error', 'Layout not saved', String(err));
+            listeners.forceRemoveListener('set-layout');
+            listeners.forceRemoveListener('set-layout-error');
+        });
+    };
+
+    // What READY sends: the payload of the latest open, since the session's listeners outlive it.
+    const buildPayloadRef = useRef(() => buildLayoutEditorPayload());
+
     // Opens the layout-editor window (declared statically in tauri.conf.json - avoids create-window perms).
-    const openLayoutEditorWindow = async (preselectClientUid?: string) => {
+    const openLayoutEditorWindow = async (preselectClientUid?: string, seed?: EditorPlacement[]) => {
         const editorWindow = await Window.getByLabel('layout-editor');
         if (!editorWindow) {
             addNotification('error', 'Layout editor window not available');
             return;
         }
 
-        const buildPayload = () => buildLayoutEditorPayload(preselectClientUid);
+        const buildPayload = () => buildLayoutEditorPayload(preselectClientUid, seed);
+        buildPayloadRef.current = buildPayload;
 
-        // Wire listeners before show() so the editor's READY emit is never lost.
-        const unlistenFns: UnlistenFn[] = [];
         const cleanup = () => {
-            for (const u of unlistenFns) {
+            const fns = editorUnlistenRef.current ?? [];
+            editorUnlistenRef.current = null;
+            for (const u of fns) {
                 try { u(); } catch { /* ignore */ }
             }
             setEditorSession({open: false});
         };
 
-        unlistenFns.push(
-            await listen(LAYOUT_EDITOR_EVENTS.READY, async () => {
-                await emit(LAYOUT_EDITOR_EVENTS.INIT, buildPayload());
-            }),
-        );
-        unlistenFns.push(
-            await listen<LayoutEditorSavePayload>(
-                LAYOUT_EDITOR_EVENTS.SAVE,
-                async (event) => {
-                    const next = event.payload.placements || [];
-                    setLayoutPlacements(next);
-
-                    // Dispatch one SetClientLayout per known client (empty list clears a stored layout).
-                    const currentClients = clientsRef.current;
-                    const groupKey = (c: typeof currentClients[number]) =>
-                        c.uid || c.id;
-                    const grouped = new Map<string, MonitorPlacement[]>();
-                    for (const c of currentClients) {
-                        grouped.set(groupKey(c), []);
-                    }
-                    for (const p of next) {
-                        const key = p.client_uid || '';
-                        const existing = grouped.get(key) ?? [];
-                        existing.push(p);
-                        grouped.set(key, existing);
-                    }
-
-                    const entries = Array.from(grouped).filter(
-                        ([clientKey, placements]) => {
-                            const client = currentClients.find(
-                                (c) => groupKey(c) === clientKey,
-                            );
-                            return Boolean(client) || placements.length > 0;
-                        },
-                    );
-                    const results = await Promise.allSettled(
-                        entries.map(([clientKey, placements]) => {
-                            const client = currentClients.find(
-                                (c) => groupKey(c) === clientKey,
-                            );
-                            return setClientLayout(
-                                client?.uid || undefined,
-                                placements,
-                                {
-                                    hostname: client?.name,
-                                    ipAddress: client?.ips?.[0],
-                                },
-                            );
-                        }),
-                    );
-
-                    let saved = 0;
-                    let failed = 0;
-                    results.forEach((res, i) => {
-                        if (res.status === 'fulfilled') {
-                            saved += 1;
-                            return;
-                        }
-                        failed += 1;
-                        const [clientKey] = entries[i];
-                        const client = currentClients.find(
-                            (c) => groupKey(c) === clientKey,
-                        );
-                        console.error(
-                            'SetClientLayout failed for',
-                            clientKey,
-                            res.reason,
-                        );
-                        addNotification(
-                            'error',
-                            `Layout rejected for ${client?.name ?? clientKey}`,
-                            String(res.reason),
-                        );
-                    });
-
-                    if (failed === 0) {
-                        addNotification(
-                            'info',
-                            saved === 1
-                                ? 'Layout saved'
-                                : `Layout saved (${saved} clients)`,
-                        );
-                    }
-                    cleanup();
-                },
-            ),
-        );
-        unlistenFns.push(
-            await listen(LAYOUT_EDITOR_EVENTS.CANCEL, () => {
+        // Wire listeners before show() so the editor's READY emit is never lost. An editor already
+        // open keeps its listeners: READY reads the latest payload, so a reopen only pushes INIT again.
+        // Claimed before the first await so two opens in a row cannot both wire.
+        if (!editorUnlistenRef.current) {
+            const session: UnlistenFn[] = [];
+            editorUnlistenRef.current = session;
+            const keep = (u: UnlistenFn) => {
+                if (editorUnlistenRef.current === session) session.push(u);
+                else u();
+            };
+            keep(await listen(LAYOUT_EDITOR_EVENTS.READY, async () => {
+                await emit(LAYOUT_EDITOR_EVENTS.INIT, buildPayloadRef.current());
+            }));
+            keep(await listen<LayoutEditorSavePayload>(LAYOUT_EDITOR_EVENTS.SAVE, async (event) => {
+                const next = event.payload.placements || [];
                 cleanup();
-            }),
-        );
+                saveLayout(next);
+            }));
+            keep(await listen(LAYOUT_EDITOR_EVENTS.CANCEL, () => {
+                cleanup();
+            }));
+        }
 
         try {
             await editorWindow.show();
@@ -487,13 +474,25 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             // The window is created at boot (visible:false) so its READY emit fires once and is long lost
             // by the time the user opens it - push INIT directly. The READY listener handles re-mount (HMR).
             await emit(LAYOUT_EDITOR_EVENTS.INIT, buildPayload());
-            setEditorSession({open: true, preselectClientUid});
+            setEditorSession({open: true, preselectClientUid, seed});
+            // Opening the editor is seeing the automatic changes: drop the blue dot.
+            const status = stateRef.current;
+            if (status.layout_alert === 'update' && status.layout_resolution_id) {
+                ackLayoutUpdate(status.layout_resolution_id).catch((err) => {
+                    console.error('Failed to acknowledge the layout update', err);
+                });
+            }
         } catch (err) {
             console.error('Failed to show layout editor window', err);
             addNotification('error', 'Failed to open layout editor');
             cleanup();
         }
     };
+
+    const layoutAlert = useMemo(
+        () => (state.layout_alert ? {level: state.layout_alert, title: state.layout_summary ?? ''} : undefined),
+        [state.layout_alert, state.layout_summary],
+    );
 
     const handleToggleClients = () => {
         setShowClients(!showClients);
@@ -672,7 +671,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             // handshake open until we allow or deny via the inline card.
             subscribe(EventType.ClientApprovalRequested, false, (event) => {
                 const info = event.data as ClientApprovalRequest | undefined;
-                if (!info || !info.peer_ip) return;
+                if (!info || !info.uid) return;
                 clientCallbacks.current?.approval(info);
             });
 
@@ -680,7 +679,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             // window, etc.). Drop the inline card if it's still up.
             subscribe(EventType.ClientApprovalResolved, false, (event) => {
                 const info = event.data as ClientApprovalResolved | undefined;
-                if (!info || !info.peer_ip) return;
+                if (!info || !info.uid) return;
                 clientCallbacks.current?.resolved(info);
             });
 
@@ -695,27 +694,35 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                 clientCallbacks.current?.rejected(info);
             });
 
-            // Server monitor hot-plug/topology change. The daemon already
-            // auto-prunes placements that no longer touch any server monitor;
-            // surface the orphans (if any) so the admin can re-place them.
-            subscribe(EventType.MonitorTopologyChanged, true, (event: any) => {
-                const data = event?.data || {};
-                const orphans = Array.isArray(data.orphans) ? data.orphans : [];
-                if (orphans.length > 0) {
-                    const affected = new Set<string>();
-                    for (const o of orphans) {
-                        const who = o?.client_net_id || o?.client_uid;
-                        if (who) affected.add(String(who));
-                    }
-                    const list = Array.from(affected).join(', ');
-                    addNotification(
-                        'warning',
-                        'Monitor layout changed',
-                        `${orphans.length} placement(s) dropped${list ? ` for ${list}` : ''} - re-position via Layout Editor`,
-                    );
-                } else {
-                    addNotification('info', 'Monitor layout changed');
+            // A Wayland client is asking, or was asked, for remote input
+            // consent. The dialog is on the client, the admin is usually here.
+            subscribe(EventType.InputConsent, false, (event) => {
+                const info = event.data as InputConsent | undefined;
+                if (!info) return;
+                const who = info.client_name || 'Client';
+                if (info.state === 'pending') {
+                    addNotification('warning', `${who} needs permission`, 'Accept the remote control dialog on that computer (first time only).', 15000);
+                } else if (info.state === 'granted') {
+                    addNotification('success', `${who}: remote control allowed`);
+                } else if (info.state === 'denied') {
+                    addNotification('error', `${who}: remote control not allowed`, `${info.reason || 'Permission denied'}. Reconnect the client to ask again.`, 10000);
                 }
+            });
+
+            // Server monitor hot-plug/topology change. Nothing is dropped:
+            // what the layout in force did arrives as LayoutStatusChanged.
+            subscribe(EventType.MonitorTopologyChanged, true, () => {
+                addNotification('info', 'Monitor layout changed');
+            });
+
+            // The issues of the layout in force changed: same payload as STATUS.
+            subscribe(EventType.LayoutStatusChanged, true, (event: any) => {
+                const status = (event?.data || {}) as Partial<LayoutStatus>;
+                if (!status.layout_summary) return;
+                addNotification(
+                    status.layout_alert === 'error' ? 'warning' : 'info',
+                    status.layout_summary,
+                );
             });
 
             return () => {
@@ -732,9 +739,9 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     const handleApprovalRequest = (info: ClientApprovalRequest) => {
         setPendingApprovals((prev) => {
-            // Collapse repeated requests from the same IP onto the latest
+            // Collapse repeated requests from the same device onto the latest
             // request_id so the card always reflects the most recent attempt.
-            const filtered = prev.filter((r) => r.peer_ip !== info.peer_ip);
+            const filtered = prev.filter((r) => r.uid !== info.uid);
             return [...filtered, info];
         });
         const who = info.hostname || info.peer_ip;
@@ -747,22 +754,19 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     const handleApprovalResolved = (info: ClientApprovalResolved) => {
         setPendingApprovals((prev) =>
-            prev.filter((r) => r.peer_ip !== info.peer_ip)
+            prev.filter((r) => r.uid !== info.uid)
         );
     };
 
     const handleClientRejected = (info: ClientRejected) => {
         const who = info.hostname || info.peer_ip;
-        // A UID/certificate mismatch is the classic "re-paired client" case:
-        // the client holds a fresh identity the server never learned. Point the
-        // admin at the fix (remove & re-pair) instead of a bare reason string.
-        const isIdentityMismatch =
-            info.reason.includes('UID') ||
-            info.reason.includes('certificate') ||
-            info.reason.includes('hostname');
-        const detail = isIdentityMismatch
-            ? `${info.reason} - remove this client and pair it again to trust its new identity`
-            : info.reason;
+        // An unpaired device needs the OTP; one presenting another identity
+        // has to be removed and paired again.
+        const detail = info.reason === 'untrusted device'
+            ? 'this device is not paired - pair it with the OTP first'
+            : info.reason === 'device identity mismatch'
+                ? `${info.reason} - remove this client and pair it again`
+                : info.reason;
         addNotification(
             'error',
             `Connection from ${who} rejected`,
@@ -774,9 +778,9 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         // Optimistically remove the card; the resolved-event will also remove
         // it but we want immediate UI feedback.
         setPendingApprovals((prev) =>
-            prev.filter((r) => r.peer_ip !== req.peer_ip)
+            prev.filter((r) => r.uid !== req.uid)
         );
-        approveClientCommand(req.peer_ip).then(() => {
+        approveClientCommand(req.uid).then(() => {
             // Auto-open the Layout Editor so the admin can place the new client's monitors right away.
             openLayoutEditorWindow(req.uid || undefined).catch((err) => {
                 console.error('Failed to auto-open layout editor', err);
@@ -786,16 +790,16 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             addNotification('error', 'Failed to approve client');
             // Restore the card so the admin can retry.
             setPendingApprovals((prev) =>
-                prev.some((r) => r.peer_ip === req.peer_ip) ? prev : [...prev, req]
+                prev.some((r) => r.uid === req.uid) ? prev : [...prev, req]
             );
         });
     };
 
     const handleDenyClient = (req: ClientApprovalRequest) => {
         setPendingApprovals((prev) =>
-            prev.filter((r) => r.peer_ip !== req.peer_ip)
+            prev.filter((r) => r.uid !== req.uid)
         );
-        denyClientCommand(req.peer_ip).catch((err) => {
+        denyClientCommand(req.uid).catch((err) => {
             console.error('Error denying client:', err);
             addNotification('error', 'Failed to deny client');
         });
@@ -957,134 +961,6 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         setOtpRequested(true);
     };
 
-    /**
-     * Try to confirm the current input as a tag (IP or hostname).
-     * Returns true if a tag was added.
-     */
-    const confirmIpTag = (value?: string): boolean => {
-        const raw = (value ?? clientIpInput).trim();
-        if (!raw) return false;
-
-        // Accept valid IPs directly
-        if (isValidIpAddress(raw)) {
-            if (clientIpTags.includes(raw)) {
-                addNotification('warning', 'IP already added');
-                setClientIpInput('');
-                return false;
-            }
-            setClientIpTags(prev => [...prev, raw]);
-            setClientIpInput('');
-            return true;
-        }
-
-        // Non-IP entry -> treat as hostname (allow max 1)
-        const existingHostname = clientIpTags.find(t => !isValidIpAddress(t));
-        if (existingHostname) {
-            addNotification('warning', 'Hostname already set');
-            setClientIpInput('');
-            return false;
-        }
-
-        setClientIpTags(prev => [...prev, raw]);
-        setClientIpInput('');
-        return true;
-    };
-
-    const removeIpTag = (index: number) => {
-        setClientIpTags(prev => prev.filter((_, i) => i !== index));
-    };
-
-    const handleIpInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-        if (e.key === 'Enter' || e.key === ',' || e.key === 'Tab') {
-            e.preventDefault();
-            confirmIpTag();
-        }
-        // Backspace on empty input removes last tag
-        if (e.key === 'Backspace' && clientIpInput === '' && clientIpTags.length > 0) {
-            setClientIpTags(prev => prev.slice(0, -1));
-        }
-    };
-
-    const addClient = () => {
-        if (isAddingClient) {
-            return;
-        }
-
-        // Confirm any pending input before submitting
-        let tags = [...clientIpTags];
-        const pendingRaw = clientIpInput.trim();
-        if (pendingRaw) {
-            if (isValidIpAddress(pendingRaw)) {
-                if (!tags.includes(pendingRaw)) tags.push(pendingRaw);
-            } else if (!tags.some(t => !isValidIpAddress(t))) {
-                // Add as hostname only if no hostname tag exists yet
-                tags.push(pendingRaw);
-            }
-        }
-
-        if (tags.length === 0) {
-            addNotification('error', 'Add a hostname or at least one IP');
-            return;
-        }
-
-        // Separate hostname (first non-IP tag) from IPs
-        const ips = tags.filter(isValidIpAddress);
-        const hostname = tags.find(t => !isValidIpAddress(t)) || '';
-
-        // Check if a client with any of the same IPs or hostname already exists
-        let existing = clientManager.clients.find(c =>
-            ips.length > 0
-                ? ips.some(ip => c.ips?.includes(ip))
-                : hostname !== '' ? c.name === hostname : false
-        );
-        if (existing) {
-            addNotification('error', 'Client already exists');
-            return;
-        }
-
-        setIsAddingClient(true)
-
-        listenCommand(EventType.CommandSuccess, CommandType.AddClient, (event) => {
-            console.log(`Client added successfully: ${event.message}`);
-            let result = event.data?.result as ClientEditObj;
-            if (result) {
-                addNotification(
-                    'info',
-                    'Client added',
-                    `${hostname || ips.join(', ')} added manually`,
-                );
-                setClientIpTags([]);
-                setClientIpInput('');
-
-                clientManager.addClient(hostname, ips);
-
-                listeners.removeListener('add-client');
-                listeners.removeListener('add-client-error');
-            }
-            setIsAddingClient(false);
-        }).then(unlisten => {
-            listeners.addListenerOnce('add-client', unlisten);
-        });
-
-        listenCommand(EventType.CommandError, CommandType.AddClient, (event) => {
-            addNotification('error', 'Failed to add client', event.data?.error || '');
-            setIsAddingClient(false);
-            listeners.removeListener('add-client-error');
-            listeners.removeListener('add-client');
-        }).then(unlisten => {
-            listeners.addListenerOnce('add-client-error', unlisten);
-        });
-
-        addClientCommand(hostname, ips.length > 0 ? ips : []).catch((err) => {
-            console.error('Error adding client:', err);
-            addNotification('error', err.toString());
-            setIsAddingClient(false);
-            listeners.forceRemoveListener('add-client');
-            listeners.forceRemoveListener('add-client-error');
-        });
-
-    };
-
     const removeClient = (id: string) => {
         const client = clientManager.clients.find(c => c.id === id);
 
@@ -1106,7 +982,11 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             listeners.addListener('remove-client-error', unlisten);
         });
 
-        removeClientCommand(client?.uid || '', client?.name || '', client?.ips?.[0] || '').catch((err) => {
+        if (!client?.uid) {
+            addNotification('error', 'This client has no device id and cannot be removed');
+            return;
+        }
+        removeClientCommand(client.uid).catch((err) => {
             console.error('Error removing client:', err);
             addNotification('error', err.toString());
             listeners.forceRemoveListener('remove-client');
@@ -1179,7 +1059,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                 disabled={!lifecycleReady}
                 stoppedLabel="Server Stopped"
                 runningLabel="Server Running"
-                uid={isRunning ? uid : undefined}
+                uid={state.security_info?.device_id || uid}
             />
 
             {/* OTP Display Panel - mirrors the client-side OtpInputPanel
@@ -1283,7 +1163,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             <AnimatePresence>
                 {pendingApprovals.map((req) => (
                     <PendingApprovalCard
-                        key={`${req.peer_ip}-${req.request_id}`}
+                        key={`${req.uid}-${req.request_id}`}
                         request={req}
                         onApprove={() => handleApproveClient(req)}
                         onDeny={() => handleDenyClient(req)}
@@ -1368,7 +1248,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                     <span className="text-xs">Clients</span>
                 </ActionButton>
 
-                <ActionButton onClick={openLayoutEditorWindow} clicked={false}>
+                <ActionButton onClick={() => openLayoutEditorWindow()} clicked={false} alert={layoutAlert}>
                     <LayoutIcon size={20}/>
                     <span className="text-xs">Layout</span>
                 </ActionButton>
@@ -1407,108 +1287,12 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                 Manage Clients
                             </h3>
 
-                            <div className="space-y-2">
-                                <AnimatePresence mode="wait">
-                                    {clientIpTags.length === 0 && clientIpInput === '' && (
-                                        <motion.div
-                                            initial={{opacity: 0, height: 0, scale: 0.95}}
-                                            animate={{opacity: 1, height: 'auto', scale: 1}}
-                                            exit={{opacity: 0, height: 0, scale: 0.95}}
-                                            transition={{duration: 0.2, ease: 'easeOut'}}
-                                            className="flex items-start gap-3 p-3 rounded-lg border overflow-hidden"
-                                            style={{
-                                                backgroundColor: 'var(--app-bg-secondary)',
-                                                borderColor: 'var(--app-primary)',
-                                                borderWidth: '1px'
-                                            }}
-                                        >
-                                            <Info size={18}
-                                                  style={{color: 'var(--app-primary)', marginTop: '2px', flexShrink: 0}}/>
-                                            <p className="text-xs leading-relaxed"
-                                               style={{color: 'var(--app-text-secondary)'}}>
-                                                Enter one or more <strong style={{color: 'var(--app-text-primary)'}}>IP addresses</strong> and optionally one <strong style={{color: 'var(--app-text-primary)'}}>hostname</strong> to identify this client. Confirm each entry with <kbd className="px-1 py-0.5 rounded font-mono" style={{backgroundColor: 'var(--app-bg-tertiary)', border: '1px solid var(--app-border)'}}>Enter</kbd>, <kbd className="px-1 py-0.5 rounded font-mono" style={{backgroundColor: 'var(--app-bg-tertiary)', border: '1px solid var(--app-border)'}}>Space</kbd> or <kbd className="px-1 py-0.5 rounded font-mono" style={{backgroundColor: 'var(--app-bg-tertiary)', border: '1px solid var(--app-border)'}}>,</kbd>
-                                            </p>
-                                        </motion.div>
-                                    )}
-                                </AnimatePresence>
-                                <div
-                                    className="flex flex-wrap items-center gap-1.5 cursor-text app-input"
-                                    onClick={() => ipInputRef.current?.focus()}
-                                >
-                                    <AnimatePresence mode="popLayout">
-                                        {clientIpTags.map((tag, index) => (
-                                            <motion.span
-                                                key={tag}
-                                                initial={{opacity: 0, scale: 0.8}}
-                                                animate={{opacity: 1, scale: 1}}
-                                                exit={{opacity: 0, scale: 0.8}}
-                                                transition={{duration: 0.15}}
-                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-sm"
-                                                style={{
-                                                    backgroundColor: isValidIpAddress(tag) ? 'var(--app-primary)' : 'var(--app-bg-tertiary)',
-                                                    color: isValidIpAddress(tag) ? 'white' : 'var(--app-text-primary)',
-                                                    border: isValidIpAddress(tag) ? 'none' : '1px solid var(--app-border)',
-                                                }}
-                                            >
-                                                {tag}
-                                                <button
-                                                    type="button"
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        removeIpTag(index);
-                                                    }}
-                                                    className="cursor-pointer p-0 leading-none rounded-full transition-opacity hover:opacity-70"
-                                                    style={{color: 'inherit'}}
-                                                >
-                                                    <X size={12}/>
-                                                </button>
-                                            </motion.span>
-                                        ))}
-                                    </AnimatePresence>
-                                    <input
-                                        ref={ipInputRef}
-                                        type="text"
-                                        placeholder={clientIpTags.length === 0 ? 'IP address(es) or hostname' : clientIpTags.some(t => !isValidIpAddress(t)) ? 'Add IP...' : 'Add IP or hostname...'}
-                                        value={clientIpInput}
-                                        onChange={(e) => {
-                                            // Auto-confirm on comma or space after a valid IP
-                                            const val = e.target.value;
-                                            if (val.endsWith(',') || val.endsWith(' ')) {
-                                                const cleaned = val.slice(0, -1).trim();
-                                                if (cleaned && isValidIpAddress(cleaned)) {
-                                                    confirmIpTag(cleaned);
-                                                    return;
-                                                }
-                                            }
-                                            setClientIpInput(val);
-                                        }}
-                                        onKeyDown={handleIpInputKeyDown}
-                                        onBlur={() => {
-                                            // On blur, try to confirm pending input
-                                            if (clientIpInput.trim()) {
-                                                confirmIpTag();
-                                            }
-                                        }}
-                                        className="flex-1 min-w-[120px] bg-transparent border-none outline-none"
-                                    />
-                                </div>
-                                <motion.button
-                                    whileHover={{scale: 1.02}}
-                                    whileTap={{scale: 0.98}}
-                                    onClick={addClient}
-                                    disabled={isAddingClient}
-                                    className="cursor-pointer w-full p-3 rounded-lg transition-all flex items-center justify-center gap-2"
-                                    style={{
-                                        backgroundColor: isAddingClient ? 'var(--app-bg-tertiary)' : 'var(--app-primary)',
-                                        color: 'white',
-                                        opacity: isAddingClient ? 0.6 : 1,
-                                        cursor: isAddingClient ? 'not-allowed' : 'pointer'
-                                    }}
-                                >
-                                    <Plus size={20}/>
-                                    Add Client
-                                </motion.button>
-                            </div>
+                            {clientManager.clients.length === 0 && (
+                                <p className="text-xs leading-relaxed"
+                                   style={{color: 'var(--app-text-secondary)'}}>
+                                    No clients yet. Connect and pair with a client to see it here.
+                                </p>
+                            )}
 
                             <ScrollArea
                                 extraPadding='pl-2.5'
@@ -1520,7 +1304,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                         initial={{opacity: 0, x: -20}}
                                         animate={{opacity: 1, x: 0}}
                                         exit={{opacity: 0, x: 20}}
-                                        className="p-3 rounded-lg border grid grid-cols-[1fr_auto_auto] gap-3 items-center"
+                                        className="p-3 rounded-lg border grid grid-cols-[minmax(0,1fr)_auto_auto] gap-3 items-center"
                                         style={{
                                             backgroundColor: client.status === 'online' ? 'var(--app-success-bg)' : 'var(--app-input-bg)',
                                             borderColor: client.status === 'online' ? 'var(--app-success)' : 'var(--app-input-bg)'
@@ -1539,7 +1323,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                         </div>
 
                                         {/* Badges Section */}
-                                        <div className="flex flex-col items-end gap-2">
+                                        <div className="flex flex-col min-w-0 items-end gap-2">
                                             <div className="flex items-center gap-2">
                                                 {(() => {
                                                     const placementCount = client.placements?.length ?? 0;
@@ -1595,9 +1379,8 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                                 <CopyableBadge
                                                     key={client.uid}
                                                     fullText={client.uid}
-                                                    displayText={abbreviateText(client.uid, 4, 4)}
                                                     label=""
-                                                    titleText={`Click to copy Client UID: ${client.uid}`}
+                                                    titleText={`Click to copy the client Device ID: ${client.uid}`}
                                                     style={
                                                         {
                                                             width: "100%",
@@ -1646,28 +1429,21 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                 style={{color: 'var(--app-text-primary)'}}
                             >
                                 <Shield size={18}/>
-                                Security Settings
+                                Security
                             </h3>
 
-                            <div className="space-y-3">
-                                <div className="flex items-center justify-between">
-                                    <label className="flex items-center gap-2"
-                                           style={{color: 'var(--app-text-primary)'}}
-                                    >
-                                        <Lock size={18}/>
-                                        <span>Secure connection</span>
-                                    </label>
-                                    <Switch
-                                        id="requireSSL"
-                                        checked={requireSSL}
-                                        disabled={otp !== '' || otpRequested}
-                                        onCheckedChange={(checked) => {
-                                            if (otp !== '' || otpRequested) return;
-                                            setRequireSSL(checked);
-                                            scheduleOptionsSave({requireSSL: checked});
-                                        }}
-                                    />
-                                </div>
+                            <EncryptionStatus secure={requireSSL}/>
+
+                            <div className="space-y-2">
+                                <SecurityRow label="This device">
+                                    <DeviceIdBadge deviceId={state.security_info?.device_id || uid} owner="server"/>
+                                </SecurityRow>
+                                <SecurityRow label="Key">
+                                    {formatKey(state.security_info?.key_algorithm, state.security_info?.key_size)}
+                                </SecurityRow>
+                                <SecurityRow label="Paired clients">
+                                    {state.security_info?.paired_clients ?? 0}
+                                </SecurityRow>
                             </div>
 
                             {requireSSL && isRunning && (
@@ -1827,6 +1603,26 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                                         setOtpTimeout(parseInt(e.target.value));
                                     }}
                                     className="app-input"
+                                />
+                            </div>
+
+                            <div className="flex items-center justify-between">
+                                <label className="flex items-center gap-2"
+                                       style={{color: 'var(--app-text-primary)'}}
+                                       title="Encrypts every connection and lets only paired devices in"
+                                >
+                                    <Lock size={18}/>
+                                    <span>Secure connection</span>
+                                </label>
+                                <Switch
+                                    id="requireSSL"
+                                    checked={requireSSL}
+                                    disabled={otp !== '' || otpRequested}
+                                    onCheckedChange={(checked) => {
+                                        if (otp !== '' || otpRequested) return;
+                                        setRequireSSL(checked);
+                                        scheduleOptionsSave({requireSSL: checked});
+                                    }}
                                 />
                             </div>
                         </div>

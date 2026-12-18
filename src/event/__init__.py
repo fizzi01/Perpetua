@@ -18,14 +18,12 @@
 from abc import ABC
 from enum import IntEnum
 from time import time
-from typing import Optional, Self, TYPE_CHECKING
+from typing import ClassVar, Optional, Self, TYPE_CHECKING
 
 from network.protocol.message import ProtocolMessage, MessageType
 
 if TYPE_CHECKING:
-    # Keep ``ScreenEdge`` out of the runtime import graph to preserve
-    # the event-layer / input-layer separation.
-    from input.utils import ScreenEdge
+    from model.geometry import Edge
 
 
 class BusEventType(IntEnum):
@@ -65,6 +63,23 @@ class BusEventType(IntEnum):
     # so cached geometry doesn't go stale after a hotplug. No payload:
     # handlers re-read ``Screen`` directly (``data=None``).
     LOCAL_MONITORS_UPDATED = 13
+
+    # Client side: the compositor will not let us inject input (consent
+    # refused, dialog unanswered, or repeated failures). ``data`` is the
+    # reason string. The client service stops; only the user can retry.
+    CLIENT_INPUT_PERMISSION_DENIED = 14
+
+    # Client side: the RemoteDesktop consent dialog is open (``"pending"``)
+    # or was just accepted (``"granted"``). ``data`` is that state string.
+    CLIENT_INPUT_CONSENT = 15
+
+    # Server side: a client reported its consent state over the command
+    # stream. ``data`` is a ``ClientInputConsentEvent``.
+    CLIENT_INPUT_CONSENT_CHANGED = 16
+
+    # Either side: the peer speaks an older protocol for a feature, so that
+    # feature is off until it updates. ``data`` names the feature.
+    PEER_OUTDATED = 17
 
 
 class BusEvent(ABC):
@@ -117,7 +132,7 @@ class ActiveScreenChangedEvent(BusEvent):
 class ScreenSwitchDirectionalRequestEvent(BusEvent):
     """Dispatched when the user presses a directional spatial hotkey."""
 
-    def __init__(self, edge: "ScreenEdge"):
+    def __init__(self, edge: "Edge"):
         super().__init__()
         self.edge = edge
 
@@ -155,6 +170,8 @@ class ClientConnectedEvent(BusEvent):
         streams: Optional[list[int]] = None,
         edge_bindings: Optional[list[dict]] = None,
         intra_client_bindings: Optional[list[dict]] = None,
+        client_monitors: Optional[list[dict]] = None,
+        cursor_feedback: bool = True,
     ):
         self.client_uid = client_uid
         self.streams = streams
@@ -162,6 +179,10 @@ class ClientConnectedEvent(BusEvent):
         self.intra_client_bindings: list[dict] = (
             list(intra_client_bindings) if intra_client_bindings else []
         )
+        # Client-space monitor rects, and whether the client can read its own
+        # cursor; False makes the server track it (``AbsolutePointerTracker``).
+        self.client_monitors: list[dict] = list(client_monitors or [])
+        self.cursor_feedback = cursor_feedback
 
     def to_dict(self) -> dict:
         return {
@@ -209,12 +230,14 @@ class ClientLayoutUpdatedEvent(BusEvent):
         client_uid: str,
         edge_bindings: Optional[list[dict]] = None,
         intra_client_bindings: Optional[list[dict]] = None,
+        client_monitors: Optional[list[dict]] = None,
     ):
         self.client_uid = client_uid
         self.edge_bindings: list[dict] = list(edge_bindings) if edge_bindings else []
         self.intra_client_bindings: list[dict] = (
             list(intra_client_bindings) if intra_client_bindings else []
         )
+        self.client_monitors: list[dict] = list(client_monitors or [])
 
     def to_dict(self) -> dict:
         return {
@@ -239,6 +262,30 @@ class ClientMonitorsUpdatedEvent(BusEvent):
         return {
             "client_uid": self.client_uid,
             "monitors": list(self.monitors),
+        }
+
+
+class ClientInputConsentEvent(BusEvent):
+    """Server side: a client's RemoteDesktop consent state.
+
+    ``state`` is ``"pending"`` (dialog open on the client), ``"granted"`` or
+    ``"denied"``; ``reason`` is set only for ``"denied"``.
+    """
+
+    PENDING = "pending"
+    GRANTED = "granted"
+    DENIED = "denied"
+
+    def __init__(self, client_uid: str, state: str, reason: Optional[str] = None):
+        self.client_uid = client_uid
+        self.state = state
+        self.reason = reason
+
+    def to_dict(self) -> dict:
+        return {
+            "client_uid": self.client_uid,
+            "state": self.state,
+            "reason": self.reason,
         }
 
 
@@ -301,6 +348,9 @@ class MouseEvent(Event):
 
     MOVE_ACTION = "move"
     POSITION_ACTION = "position"
+    # x/y in the client's desktop pixels, sent only to a client without cursor
+    # feedback: the server owns that cursor (``AbsolutePointerTracker``).
+    ABSOLUTE_ACTION = "absolute"
     CLICK_ACTION = "click"
     RCLICK_ACTION = "rclick"
     SCROLL_ACTION = "scroll"
@@ -337,20 +387,103 @@ class MouseEvent(Event):
 
 
 class KeyboardEvent(Event):
-    """Keyboard event data structure. Slot-based; allocated on every key event."""
+    """A keyboard stream message; ``op`` names its kind.
 
-    __slots__ = ("key", "action", "timestamp")
+    The server opens a session with ``enter`` and closes it with ``leave``,
+    in band, so no key can overtake a focus change. Keys are physical (HID
+    usages, see ``input.keyboard.keys``), never characters.
+    """
 
-    PRESS_ACTION = "press"
-    RELEASE_ACTION = "release"
+    __slots__ = ()
 
-    def __init__(self, key: str, action: str):
-        self.key = key
-        self.action = action
-        self.timestamp = time()
+    OP: ClassVar[str] = ""
 
     def to_dict(self) -> dict:
-        return {"key": self.key, "event": self.action}
+        return {"op": self.OP}
+
+    @staticmethod
+    def from_payload(payload: dict) -> Optional["KeyboardEvent"]:
+        """The message in ``payload``, or None if unknown or malformed."""
+        cls = _KEYBOARD_OPS.get(payload.get("op"))
+        if cls is None:
+            return None
+        try:
+            return cls._from_payload(payload)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _from_payload(cls, payload: dict) -> "KeyboardEvent":
+        return cls()
+
+
+class KeyEnterEvent(KeyboardEvent):
+    """Session opened, with the server's lock state.
+
+    ``known`` holds the locks the server can read: the client aligns only
+    those, so a server without NumLock never turns the client's off.
+    """
+
+    __slots__ = ("locks", "known")
+    OP = "enter"
+
+    def __init__(self, locks: int = 0, known: int = 0):
+        self.locks = locks
+        self.known = known
+
+    def to_dict(self) -> dict:
+        return {"op": self.OP, "locks": self.locks, "known": self.known}
+
+    @classmethod
+    def _from_payload(cls, payload: dict) -> "KeyEnterEvent":
+        return cls(int(payload.get("locks", 0)), int(payload.get("known", 0)))
+
+
+class KeyEvent(KeyboardEvent):
+    """One transition of one physical key."""
+
+    __slots__ = ("code", "action")
+    OP = "key"
+
+    def __init__(self, code: int, action: int):
+        self.code = code
+        self.action = action
+
+    def to_dict(self) -> dict:
+        return {"op": self.OP, "code": self.code, "action": self.action}
+
+    @classmethod
+    def _from_payload(cls, payload: dict) -> "KeyEvent":
+        return cls(int(payload["code"]), int(payload["action"]))
+
+
+class KeySyncEvent(KeyboardEvent):
+    """The keys the server still holds on this client; others must go up."""
+
+    __slots__ = ("held",)
+    OP = "sync"
+
+    def __init__(self, held: tuple[int, ...] = ()):
+        self.held = held
+
+    def to_dict(self) -> dict:
+        return {"op": self.OP, "held": list(self.held)}
+
+    @classmethod
+    def _from_payload(cls, payload: dict) -> "KeySyncEvent":
+        return cls(tuple(int(c) for c in payload["held"]))
+
+
+class KeyLeaveEvent(KeyboardEvent):
+    """Session closed: release everything, ignore keys until the next enter."""
+
+    __slots__ = ()
+    OP = "leave"
+
+
+_KEYBOARD_OPS: dict[str, type[KeyboardEvent]] = {
+    cls.OP: cls for cls in (KeyEnterEvent, KeyEvent, KeySyncEvent, KeyLeaveEvent)
+}
 
 
 class CommandEvent(Event):
@@ -358,9 +491,9 @@ class CommandEvent(Event):
 
     CROSS_SCREEN = "cross_screen"
     FORCE_SCREEN_CHANGE = "force_screen_change"
-    KEYBOARD_STATE_SYNC = "keyboard_state_sync"
     CLIENT_TOPOLOGY = "client_topology"
     CLIENT_MONITORS_UPDATE = "client_monitors_update"
+    CLIENT_INPUT_CONSENT = "client_input_consent"
 
     def __init__(
         self,
@@ -508,27 +641,20 @@ class ClientTopologyCommandEvent(CommandEvent):
 
 
 class ClientMonitorsUpdateCommandEvent(CommandEvent):
-    """Client-to-server monitor list change; ``client_uid`` routes to the right ClientObj."""
+    """Client-to-server monitor list change; the server knows the sender."""
 
     def __init__(
         self,
         source: str = "",
         target: str = "server",
-        client_uid: str = "",
         monitors: Optional[list[dict]] = None,
     ):
         super().__init__(
             command=CommandEvent.CLIENT_MONITORS_UPDATE,
             source=source,
             target=target,
-            params={
-                "client_uid": client_uid,
-                "monitors": list(monitors) if monitors else [],
-            },
+            params={"monitors": list(monitors) if monitors else []},
         )
-
-    def get_client_uid(self) -> str:
-        return str(self.params.get("client_uid", ""))
 
     def get_monitors(self) -> list[dict]:
         return list(self.params.get("monitors") or [])
@@ -538,18 +664,48 @@ class ClientMonitorsUpdateCommandEvent(CommandEvent):
         return cls(
             source=event.source,
             target=event.target,
-            client_uid=str(event.params.get("client_uid", "")),
             monitors=list(event.params.get("monitors") or []),
         )
 
     def to_dict(self) -> dict:
         return {
             "command": self.command,
-            "params": {
-                "client_uid": self.params.get("client_uid", ""),
-                "monitors": list(self.params.get("monitors") or []),
-            },
+            "params": {"monitors": list(self.params.get("monitors") or [])},
         }
+
+
+class ClientInputConsentCommandEvent(CommandEvent):
+    """Client-to-server RemoteDesktop consent state (see ``ClientInputConsentEvent``)."""
+
+    def __init__(
+        self,
+        source: str = "",
+        target: str = "server",
+        state: str = "",
+        reason: Optional[str] = None,
+    ):
+        super().__init__(
+            command=CommandEvent.CLIENT_INPUT_CONSENT,
+            source=source,
+            target=target,
+            params={"state": state, "reason": reason},
+        )
+
+    def get_state(self) -> str:
+        return str(self.params.get("state") or "")
+
+    def get_reason(self) -> Optional[str]:
+        reason = self.params.get("reason")
+        return str(reason) if reason else None
+
+    @classmethod
+    def from_command_event(cls, event: CommandEvent) -> Self:
+        return cls(
+            source=event.source,
+            target=event.target,
+            state=str(event.params.get("state") or ""),
+            reason=event.params.get("reason"),
+        )
 
 
 class ForceScreenChangeCommandEvent(CommandEvent):
@@ -571,40 +727,6 @@ class ForceScreenChangeCommandEvent(CommandEvent):
         return {
             "command": self.command,
             "params": {"force": True},
-        }
-
-
-class KeyboardStateSyncCommandEvent(CommandEvent):
-    """Keyboard state sync command event."""
-
-    def __init__(
-        self,
-        source: str = "",
-        target: str = "",
-        pressed_keys: Optional[list[str]] = None,
-    ):
-        super().__init__(
-            command=CommandEvent.KEYBOARD_STATE_SYNC,
-            source=source,
-            target=target,
-            params={"pressed_keys": pressed_keys if pressed_keys else []},
-        )
-
-    def get_pressed_keys(self) -> list[str]:
-        return self.params.get("pressed_keys", [])
-
-    @classmethod
-    def from_command_event(cls, event: CommandEvent) -> Self:
-        return cls(
-            source=event.source,
-            target=event.target,
-            pressed_keys=event.params.get("pressed_keys", []),
-        )
-
-    def to_dict(self) -> dict:
-        return {
-            "command": self.command,
-            "params": {"pressed_keys": self.params.get("pressed_keys", [])},
         }
 
 
@@ -656,10 +778,7 @@ class EventMapper:
                 params=message_payload.get("params", {}),
             )
         elif event_type == MessageType.KEYBOARD:
-            return KeyboardEvent(
-                key=message_payload.get("key", ""),
-                action=message_payload.get("event", ""),
-            )
+            return KeyboardEvent.from_payload(message_payload)
         elif event_type == MessageType.CLIPBOARD:
             return ClipboardEvent(
                 content=message_payload.get("content", None),

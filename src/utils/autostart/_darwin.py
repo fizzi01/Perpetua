@@ -30,6 +30,8 @@ import subprocess
 from pathlib import Path
 from typing import List, Optional
 
+from utils.fs import atomic_write_bytes
+
 from ._base import DEFAULT_ARGS, AutostartManager, AutostartStatus
 
 
@@ -108,9 +110,7 @@ class _MacAutostartManager(AutostartManager):
             "LimitLoadToSessionType": "Aqua",
         }
         path = self._plist_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("wb") as f:
-            plistlib.dump(plist, f)
+        atomic_write_bytes(path, plistlib.dumps(plist), mode=0o644, make_parents=True)
         # ``bootstrap`` is a no-op (and leaves the *old* command loaded) if a
         # service with this label is already registered — which is exactly the
         # case when the user switches launch mode. Bootout first so the new

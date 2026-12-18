@@ -16,7 +16,8 @@
 #
 
 import asyncio
-from typing import Any, Optional
+from time import monotonic
+from typing import Any, Optional, Protocol
 
 from event import (
     BusEventType,
@@ -28,10 +29,23 @@ from event import (
 )
 from event.bus import EventBus
 from model.client import ClientsManager, ClientObj
-from network.data import MissingTransportError
+from network.connection.streams import Connections
+from network.data import SERVER_PEER_ID, MissingTransportError
 from network.data.exchange import MessageExchange, MessageExchangeConfig
 from utils.logging import get_logger
 from utils.metrics import MetricsCollector
+
+
+class StreamFraming(Protocol):
+    """Messages that open and close a stream session with one target.
+
+    ``opening`` goes first to a new target, ``closing`` last to the one being
+    left, both in band with the data; None means nothing to send.
+    """
+
+    def opening(self) -> Any | None: ...
+
+    def closing(self) -> Any | None: ...
 
 
 class StreamHandler:
@@ -43,6 +57,7 @@ class StreamHandler:
         self,
         stream_type: int,
         clients: ClientsManager,
+        connections: Connections,
         event_bus: EventBus,
         sender: bool = True,
         buffer_size: int = 1000,
@@ -51,11 +66,13 @@ class StreamHandler:
         Attributes:
             stream_type (int): The type of stream (e.g., mouse, keyboard, command).
             clients (ClientsManager): Manager for connected clients.
+            connections (Connections): Open connections by peer id, read only.
             event_bus (EventBus): Event bus for handling events.
             sender (bool): If True, the stream sends data.
         """
         self.stream_type = stream_type
         self.clients = clients
+        self.connections = connections
         self.event_bus = event_bus
         self._send_queue: asyncio.Queue = asyncio.Queue(maxsize=buffer_size)
         self._active = False
@@ -66,6 +83,28 @@ class StreamHandler:
         self._waiting_time = 0  # Time to wait in loops to prevent busy waiting
 
         self._logger = get_logger(self.__class__.__name__)
+        # Monotonic timestamp of the last transport-loss warning, for the
+        # rate limit in ``_log_transport_loss``.
+        self._last_transport_warning = 0.0
+
+    # Minimum pause after an error in the sender loop. ``_waiting_time`` is 0
+    # for the happy path, and reusing it on error turned every failure into a
+    # zero-delay spin: the queue keeps being drained, each item fails the same
+    # way, and the loop burns a core while flooding the log. Small enough to
+    # stay responsive once the transport comes back.
+    _error_backoff = 0.05
+    # One transport-loss warning per this many seconds. The condition persists
+    # for as long as the peer is gone, and one line per queued event says
+    # nothing the first line didn't.
+    _TRANSPORT_WARNING_INTERVAL = 5.0
+
+    def _log_transport_loss(self, message: str):
+        """Warn about a lost transport, at most once per interval."""
+        now = monotonic()
+        if now - self._last_transport_warning < self._TRANSPORT_WARNING_INTERVAL:
+            return
+        self._last_transport_warning = now
+        self._logger.warning(message, stream_type=self.stream_type)
 
     def register_receive_callback(self, receive_callback, message_type: str):
         """
@@ -142,6 +181,21 @@ class StreamHandler:
         except asyncio.QueueFull:
             return False
 
+    async def flush(self, timeout: float = 1.0) -> bool:
+        """Wait until the send queue is empty; False if ``timeout`` ran out first.
+
+        For a last message before ``stop()``, which drops whatever is queued.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not self._send_queue.empty():
+            if not self._active or loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.01)
+        # The sender has dequeued the last item; let it reach the transport.
+        await asyncio.sleep(0.05)
+        return True
+
     def _clear_buffer(self):
         """
         Clears the send queue.
@@ -158,12 +212,15 @@ class StreamHandler:
         """
         raise NotImplementedError
 
+    def _peer_id(self, client: ClientObj) -> str:
+        """Transport id of the peer that ``client`` stands for."""
+        raise NotImplementedError
+
     async def _configure_stream_transport_for_client(
         self,
         client: ClientObj,
         stream_type: int,
         msg_exchange: MessageExchange,
-        transport_id: Optional[str],
     ) -> bool:
         """
         Configures the transport settings for a client stream and manages the
@@ -180,12 +237,12 @@ class StreamHandler:
                 to be checked for the client.
             msg_exchange: The message exchange object responsible for managing
                 communication with the client.
-            transport_id: For multicast configurations, a transport ID must be provided.
 
         Returns:
             bool: True if the transport was successfully configured, False otherwise.
         """
-        cl_conn = client.get_connection()
+        transport_id = self._peer_id(client)
+        cl_conn = self.connections.get(transport_id)
         if cl_conn is None:
             self._logger.debug(
                 f"No valid stream for active client {client.screen_position}"
@@ -241,6 +298,7 @@ class _ServerStreamHandler(StreamHandler):
         self,
         stream_type: int,
         clients: ClientsManager,
+        connections: Connections,
         event_bus: EventBus,
         handler_id: Optional[str] = None,
         source: str = "server",
@@ -257,6 +315,7 @@ class _ServerStreamHandler(StreamHandler):
         Args:
             stream_type (int): Represents the type of the stream being managed.
             clients (ClientsManager): Instance managing client connections and their state.
+            connections (Connections): Open connections by peer id, read only.
             event_bus (EventBus): Centralized event bus for subscribing and broadcasting events.
             handler_id (Optional[str]): Unique identifier for the handler; defaults to a derived
                 value based on class name and stream type if not provided.
@@ -287,12 +346,14 @@ class _ServerStreamHandler(StreamHandler):
         super().__init__(
             stream_type=stream_type,
             clients=clients,
+            connections=connections,
             event_bus=event_bus,
             sender=sender,
             buffer_size=buffer_size,
         )
 
         self._active_client: Optional[ClientObj] = None
+        self._outbound_filter = None
         self._send_ready: asyncio.Event = asyncio.Event()
         self.handler_id = (
             handler_id
@@ -386,6 +447,18 @@ class _ServerStreamHandler(StreamHandler):
         """
         pass
 
+    def set_outbound_filter(self, outbound_filter) -> None:
+        """Install ``async (data, client) -> data | None`` before every send.
+
+        It may rewrite an event for the target client or drop it (``None``).
+        """
+        self._outbound_filter = outbound_filter
+
+    @property
+    def active_client_uid(self) -> Optional[str]:
+        """Uid of the client this stream sends to, or None."""
+        return self._active_client.uid if self._active_client is not None else None
+
     async def _send_logic(self):
         """
         Core sending logic for the stream handler.
@@ -395,26 +468,29 @@ class _ServerStreamHandler(StreamHandler):
         if self._active_client is None:
             raise AttributeError("Client is not active")
 
-        screen = (
-            self._active_client.get_screen_position()
-        )  # Before the first await to avoid missing active client
+        client = self._active_client  # Before the first await
         data = await self._send_queue.get()
-        # Retake screen in case active client changed during await
-        # Only a switch to None can occur here,
-        # because we have screen A -> None -> screen B,
-        screen = (
-            self._active_client.get_screen_position()
-            if self._active_client is not None
-            else screen
-        )
+        if self._outbound_filter is not None:
+            # Runs in the one sender task, so it sees events in send order.
+            data = await self._outbound_filter(data, client)
+            if data is None:
+                return
+        # Retake the client in case it changed during await; if it went to
+        # None (screen A -> None -> screen B) keep the one we had.
+        if self._active_client is not None:
+            client = self._active_client
         if not isinstance(data, dict) and hasattr(data, "to_dict"):
             data = data.to_dict()
         await self.msg_exchange.send_stream_type_message(
             stream_type=self.stream_type,
             source=self.source,
-            target=screen,
+            target=client.get_screen_position(),
+            route=self._peer_id(client),
             **data,
         )
+
+    def _peer_id(self, client: ClientObj) -> str:
+        return client.uid
 
     def _send_clause(self) -> bool:
         """
@@ -468,21 +544,29 @@ class _ServerStreamHandler(StreamHandler):
                 self._notify_send_not_ready()
                 await asyncio.sleep(0)  # yield control
             except MissingTransportError:
-                self._logger.warning("Missing transport")
-                await asyncio.sleep(0)  # yield control
+                # The active client's transport is gone. Treat it exactly like
+                # a connection error: standing down is what stops this loop
+                # spinning. Keeping ``_active_client`` set here meant every
+                # queued event re-raised immediately, at zero delay, logging a
+                # warning per iteration - a hot loop that pegged a core and
+                # buried the log while the service looked merely "noisy".
+                self._log_transport_loss("Missing transport")
+                self._active_client = None
+                self._notify_send_not_ready()
+                await asyncio.sleep(self._error_backoff)
             except RuntimeError as e:
                 # uv/winloop runtime error on closed tcp transport
                 if "closed=True" in str(e):
-                    self._logger.warning("Transport closed")
-                    await asyncio.sleep(0)  # yield control
+                    self._log_transport_loss("Transport closed")
+                    await asyncio.sleep(self._error_backoff)
                 else:
                     self._logger.error("Runtime error in core loop", error=str(e))
-                    await asyncio.sleep(self._waiting_time)
+                    await asyncio.sleep(self._error_backoff)
                 self._active_client = None
                 self._notify_send_not_ready()
             except Exception as e:
                 self._logger.error("Error in core loop", error=str(e))
-                await asyncio.sleep(self._waiting_time)
+                await asyncio.sleep(self._error_backoff)
 
     async def stop(self):
         self._send_ready.set()  # Unblock _core_sender so it can exit
@@ -499,6 +583,7 @@ class _ClientStreamHandler(StreamHandler):
         self,
         stream_type: int,
         clients: ClientsManager,
+        connections: Connections,
         event_bus: EventBus,
         handler_id: Optional[str] = None,
         sender: bool = True,
@@ -512,6 +597,7 @@ class _ClientStreamHandler(StreamHandler):
         Args:
             stream_type (int): Identifier for the type of stream used.
             clients (ClientsManager): Object responsible for managing client connections (just one in client mode).
+            connections (Connections): Open connections by peer id, read only.
             event_bus (EventBus): A bus that broadcasts events and enables subscriptions to events.
             handler_id (Optional[str]): Unique identifier for the handler, autogenerated if not provided.
             sender (bool): Indicates if the instance should initiate sending operations. Defaults to True.
@@ -522,6 +608,7 @@ class _ClientStreamHandler(StreamHandler):
         super().__init__(
             stream_type=stream_type,
             clients=clients,
+            connections=connections,
             event_bus=event_bus,
             sender=sender,
             buffer_size=buffer_size,
@@ -617,6 +704,10 @@ class _ClientStreamHandler(StreamHandler):
             **data,
         )
 
+    def _peer_id(self, client: ClientObj) -> str:
+        # The client's own object: its only peer is the server.
+        return SERVER_PEER_ID
+
     def _send_clause(self) -> bool:
         """
         Determine if sending is allowed.
@@ -654,7 +745,7 @@ class _ClientStreamHandler(StreamHandler):
         self._clear_buffer()
         # try to close client stream
         if self._main_client is not None:
-            cl_conn = self._main_client.get_connection()
+            cl_conn = self.connections.get(self._peer_id(self._main_client))
             if cl_conn is not None:
                 cl_stream = cl_conn.get_stream(self.stream_type)
                 if cl_stream is not None:
@@ -674,22 +765,26 @@ class _ClientStreamHandler(StreamHandler):
                 await asyncio.sleep(self._waiting_time)
                 continue
             except MissingTransportError:
-                self._logger.warning("Missing transport")
-                await asyncio.sleep(0)  # yield control
+                # Same reasoning as the server handler: without a real pause
+                # this is a zero-delay spin for as long as the peer is gone.
+                # No ``_active_client`` to clear on this side - the client's
+                # own reconnect logic owns recovery.
+                self._log_transport_loss("Missing transport")
+                await asyncio.sleep(self._error_backoff)
             except (ConnectionResetError, BrokenPipeError) as e:
                 self._logger.error("Connection error", error=str(e))
                 # if connection lost error, close the stream
                 if "connection lost" in str(e).lower() or self._active_only:
                     await self._handle_disconnection()
-                await asyncio.sleep(self._waiting_time)
+                await asyncio.sleep(self._error_backoff)
             except RuntimeError as e:
                 # uv/winloop runtime error on closed tcp transport
                 if "closed=True" in str(e):
-                    self._logger.warning("Transport closed")
-                    await asyncio.sleep(0)  # yield control
+                    self._log_transport_loss("Transport closed")
+                    await asyncio.sleep(self._error_backoff)
                 else:
                     self._logger.error("Runtime error in core loop", error=str(e))
-                    await asyncio.sleep(self._waiting_time)
+                    await asyncio.sleep(self._error_backoff)
                 if self._active_only:
                     self._is_active = False
                     self._notify_send_not_ready()

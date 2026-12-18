@@ -42,11 +42,36 @@ from event.bus import EventBus
 from network.stream import StreamType
 from network.stream.handler import StreamHandler
 
-from utils.logging import get_logger
+from utils.logging import Logger, RateLimit, get_logger
 from utils.screen import Screen
-from input.utils import ScreenEdge, EdgeDetector, ButtonMapping
+from input.utils import EdgeDetector, ButtonMapping
+from model.geometry import Edge
 
 from .backend import MouseListener, MouseController, Button, BACKEND
+from ._routing import (
+    EDGE_PUSH_MARGIN,
+    AbsolutePointerTracker,
+    EdgeGate,
+    Position,
+    Return,
+    lookup_return_to_server,
+    resolve_intra_warp,
+)
+from model.monitor import MonitorInfo
+
+
+def _parse_monitors(raw) -> list[MonitorInfo]:
+    monitors = []
+    for entry in raw or []:
+        try:
+            monitors.append(
+                entry
+                if isinstance(entry, MonitorInfo)
+                else MonitorInfo.from_dict(entry)
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return monitors
 
 
 class ServerMouseListener(object):
@@ -60,6 +85,10 @@ class ServerMouseListener(object):
     # (px) the server cursor must move inward off the just-returned edge
     # before a crossing through it is allowed again.
     RECROSS_UNLOCK_MARGIN = 12
+    # Minimum spacing between the recurring ``[CROSS_GATE]`` and
+    # ``[RECROSS_GATE]`` lines. Both are evaluated on every cursor tick
+    # (>100 Hz); transitions are logged regardless of it.
+    GATE_LOG_INTERVAL = 0.25
 
     def __init__(
         self,
@@ -80,6 +109,15 @@ class ServerMouseListener(object):
         # against the same data.
         self._edge_bindings_by_client: dict[str, list[dict]] = {}
         self._intra_bindings_by_client: dict[str, list[dict]] = {}
+
+        # Clients that can't read their own cursor (Wayland): the server keeps
+        # their cursor and the mouse stream sends them absolute positions.
+        self._client_monitors: dict[str, list[MonitorInfo]] = {}
+        self._no_feedback_clients: set[str] = set()
+        self._pointer_tracker = AbsolutePointerTracker()
+        self._tracked_client: Optional[str] = None
+        if hasattr(type(self.stream), "set_outbound_filter"):
+            self.stream.set_outbound_filter(self._route_for_client)
 
         # Copy-on-write snapshots consumed by the pynput-thread hot path
         # (on_move -> _resolve_cross_screen_target) without locking. Writers
@@ -103,7 +141,6 @@ class ServerMouseListener(object):
             self._monitor_layout,
             self._screen_bbox,
         ) = self._load_local_geometry()
-        self._cross_screen_lock = asyncio.Lock()
         # Set synchronously on the pynput thread the instant a crossing is
         # scheduled, and reset by ``_handle_cross_screen`` when it finishes
         # (or here if scheduling fails). This is the ONLY guard against a
@@ -136,13 +173,17 @@ class ServerMouseListener(object):
 
         self._movement_history = deque(maxlen=self.MOVEMENT_HISTORY_LEN)
         self._is_dragging = False
-        # Server edge the cursor just returned to; crossings through it are
-        # suppressed until the cursor moves inward (see the re-cross guard in
-        # ``on_move`` / ``_on_active_screen_changed``). ``None`` = no lock.
+        # The server edge the cursor returned through is the gate's entry: a
+        # crossing through it needs a full outward device push, or the cursor
+        # moving inward first (``_release_recross_lock``). The gate also
+        # measures the push on backends that report a delta.
         # ``_recross_locked_monitor`` pins the monitor whose edge is locked so
         # the inward check uses the right bbox on multi-monitor servers.
-        self._recross_locked_edge: Optional[ScreenEdge] = None
+        self._edge_gate = EdgeGate()
         self._recross_locked_monitor = None
+        # Rate limits for the recurring gate diagnostics.
+        self._cross_gate_log = RateLimit(self.GATE_LOG_INTERVAL)
+        self._recross_gate_log = RateLimit(self.GATE_LOG_INTERVAL)
 
         self._logger = get_logger(self.__class__.__name__)
 
@@ -159,10 +200,9 @@ class ServerMouseListener(object):
         self._hotkey_cycle_index = -1
 
         self._active_client_uid: Optional[str] = None
-        # Fallback "from" anchor for the directional hotkey resolver when
-        # ``MouseController().position`` fails or the cursor is on a
-        # client (OS position is stale). Seeded to the virtual desktop
-        # centre so the first press has a plausible default.
+        # "From" anchor for the directional hotkey resolver (see
+        # ``_note_server_cursor``). Seeded to the virtual desktop centre so the
+        # first press, before any observation, has a plausible default.
         cx = (self._screen_bbox[0] + self._screen_bbox[2]) // 2
         cy = (self._screen_bbox[1] + self._screen_bbox[3]) // 2
         self._last_server_cursor_pos: tuple[float, float] = (float(cx), float(cy))
@@ -324,6 +364,13 @@ class ServerMouseListener(object):
                     getattr(data, "intra_client_bindings", []) or []
                 )
                 self._rebuild_snapshots()
+            self._client_monitors[client_uid] = _parse_monitors(
+                getattr(data, "client_monitors", None)
+            )
+            if getattr(data, "cursor_feedback", True):
+                self._no_feedback_clients.discard(client_uid)
+            else:
+                self._no_feedback_clients.add(client_uid)
 
         await asyncio.sleep(0)
 
@@ -338,6 +385,10 @@ class ServerMouseListener(object):
             self._edge_bindings_by_client.pop(client_uid, None)
             self._intra_bindings_by_client.pop(client_uid, None)
             self._rebuild_snapshots()
+            self._client_monitors.pop(client_uid, None)
+            self._no_feedback_clients.discard(client_uid)
+            if self._tracked_client == client_uid:
+                self._stop_tracking()
 
             if not self._active_clients:
                 self._listening = False
@@ -361,6 +412,11 @@ class ServerMouseListener(object):
                     getattr(data, "intra_client_bindings", []) or []
                 )
                 self._rebuild_snapshots()
+                monitors = getattr(data, "client_monitors", None)
+                if monitors:
+                    self._client_monitors[data.client_uid] = _parse_monitors(monitors)
+        if self._tracked_client == data.client_uid:
+            self._load_tracker_topology(data.client_uid)
 
         # Stranded-active recovery: if the client the cursor is CURRENTLY
         # on just lost every server-abutting edge binding (a placed
@@ -430,23 +486,10 @@ class ServerMouseListener(object):
         if data is None:
             return
 
-        # When a client is active the OS cursor position is stale (it
-        # holds the server's last position before the crossing); refresh
-        # from the controller only while the server still owns the cursor.
+        # The anchor, never a live read: the controller this replaced was
+        # consulted only while a client was active, i.e. only while the OS
+        # position is stale. See ``_note_server_cursor``.
         x, y = self._last_server_cursor_pos
-        if self._listening:
-            try:
-                from input.mouse.backend import MouseController
-
-                pos = MouseController().position
-                if pos and len(pos) == 2:
-                    x, y = float(pos[0]), float(pos[1])
-                    self._last_server_cursor_pos = (x, y)
-            except Exception as e:
-                self._logger.debug(
-                    "hotkey resolver controller refresh failed",
-                    error=str(e),
-                )
 
         client_uid = self.resolve_neighbour(data.edge, x, y)
         if not client_uid:
@@ -495,15 +538,14 @@ class ServerMouseListener(object):
             return
 
         active_screen = data.active_screen
+        if self._tracked_client is not None and active_screen != self._tracked_client:
+            self._stop_tracking()
 
         if active_screen is not None:
             with self._server_state_lock:
                 self._movement_history.clear()
             self._listening = True
             self._active_client_uid = active_screen
-            # Crossing forward clears any pending return-lock.
-            self._recross_locked_edge = None
-            self._recross_locked_monitor = None
         else:
             # Don't clear movement history on return-to-server: the
             # samples accumulated before the original crossing describe
@@ -512,74 +554,207 @@ class ServerMouseListener(object):
             # generates 1-2 ``on_move`` events before the OS clamps
             # against the screen bound, so requiring fresh samples would
             # starve the edge detector.
-            self._listening = False
-            self._active_client_uid = None
             # ...but that retained, edge-ward history means the very next
             # ``on_move`` could re-cross on the same edge. Lock re-crossing
             # through the returned-to edge until the cursor moves inward.
-            self._arm_recross_lock(data.x, data.y)
+            # Armed before ``_listening`` drops: ``on_move`` runs on the
+            # listener thread and checks edges as soon as it reads False.
+            landing_x, landing_y = self._absolute_landing(data.x, data.y)
+            self._arm_recross_lock(landing_x, landing_y)
+            if landing_x >= 0:
+                self._note_server_cursor(landing_x, landing_y)
+            self._listening = False
+            self._active_client_uid = None
 
         await asyncio.sleep(0)
+
+    def _absolute_landing(self, x: float, y: float) -> tuple[float, float]:
+        """The client's return landing, in absolute desktop pixels.
+
+        It arrives normalised over the server's virtual desktop - the same value
+        ``ServerMouseController.position_cursor`` denormalises to place the
+        cursor. ``(-1, -1)`` means "no landing" and passes through.
+        """
+        if x < 0 or y < 0:
+            return -1.0, -1.0
+        min_x, min_y, max_x, max_y, width, height = self._bbox_span()
+        return (
+            max(min_x, min(max_x - 1, min_x + x * width)),
+            max(min_y, min(max_y - 1, min_y + y * height)),
+        )
+
+    def _note_server_cursor(self, x: float, y: float) -> None:
+        """Record the position the directional hotkey resolves from.
+
+        Only called while the server owns the cursor: on a client the local
+        position means nothing, and the pre-crossing point is the right anchor.
+        """
+        self._last_server_cursor_pos = (float(x), float(y))
 
     def _arm_recross_lock(self, x: float, y: float) -> None:
         """Lock re-crossing through the server edge the cursor returned to.
 
         ``(x, y)`` is the absolute return-landing point supplied by the
         client. Resolves the nearest server monitor and the edge the point
-        sits against (within ``RECROSS_UNLOCK_MARGIN``); a no-op when the
-        landing carries no coords (legacy path) or isn't near an edge.
+        sits against (within ``RECROSS_UNLOCK_MARGIN``). Every return calls
+        it, so it also drops the gate state of the previous session: no lock
+        when the landing carries no coords (legacy path) or isn't near an edge.
         """
-        if x < 0 or y < 0:
-            self._recross_locked_edge = None
-            self._recross_locked_monitor = None
-            return
-        monitor = self._monitor_layout.nearest_monitor(x, y)
+        monitor = None
+        if x >= 0 and y >= 0:
+            monitor = self._monitor_layout.nearest_monitor(x, y)
         if monitor is None:
-            self._recross_locked_edge = None
+            self._edge_gate.enter(None)
             self._recross_locked_monitor = None
             return
         m = self.RECROSS_UNLOCK_MARGIN
         edge = None
         if x <= monitor.min_x + m:
-            edge = ScreenEdge.LEFT
+            edge = Edge.LEFT
         elif x >= monitor.max_x - 1 - m:
-            edge = ScreenEdge.RIGHT
+            edge = Edge.RIGHT
         elif y <= monitor.min_y + m:
-            edge = ScreenEdge.TOP
+            edge = Edge.TOP
         elif y >= monitor.max_y - 1 - m:
-            edge = ScreenEdge.BOTTOM
-        self._recross_locked_edge = edge
+            edge = Edge.BOTTOM
+        self._edge_gate.enter(edge)
         self._recross_locked_monitor = monitor if edge is not None else None
+        self._log_recross_gate("ARMED" if edge else "not armed", x, y, throttle=False)
 
-    def _recross_lock_blocks(self, edge: ScreenEdge, x: float, y: float) -> bool:
-        """Whether a crossing through ``edge`` is currently suppressed.
+    def _log_recross_gate(
+        self, state: str, x: float, y: float, *, throttle: bool = True
+    ) -> None:
+        """Emit the discriminating state of the re-cross lock.
 
-        Clears the lock once the cursor has moved inward past
-        ``RECROSS_UNLOCK_MARGIN`` from the locked edge (so a later
-        deliberate re-cross through the same edge works), then reports
-        whether the pending crossing is the still-locked edge.
+        The lock decides from the locked edge, the locked monitor and the
+        cursor position, and logged none of them - so an edge that had gone
+        uncrossable was indistinguishable from one with no binding behind it.
+        The counterpart of ``[RETURN_GATE]`` on the client.
+
+        Reading the line, in the order the values fail:
+
+        - ``ARMED`` naming an edge the cursor did not return through - the
+          landing coords are wrong (they arrive normalised; see
+          ``_absolute_landing``) or the wrong monitor was resolved.
+        - ``BLOCKED`` repeating while the user pushes at the locked edge with
+          no ``RELEASED`` in between - the cursor never went ``margin`` px
+          inward, which is the only thing that clears the lock.
+        - no line at all while a crossing does not fire - the lock is not the
+          reason; look at edge detection and the binding lookup.
         """
-        locked = self._recross_locked_edge
+        if not self._logger.is_enabled_for(Logger.DEBUG):
+            return
+        if throttle and not self._recross_gate_log.allow():
+            return
+        monitor = self._recross_locked_monitor
+        self._logger.debug(
+            f"[RECROSS_GATE] {state} locked={self._edge_gate.entry} "
+            f"pos=({int(x)}, {int(y)}) margin={self.RECROSS_UNLOCK_MARGIN} "
+            f"monitor={getattr(monitor, 'monitor_id', None)}"
+        )
+
+    def _log_cross_gate(
+        self,
+        state: str,
+        x: float,
+        y: float,
+        vote: Optional[Edge],
+        *,
+        throttle: bool = True,
+    ) -> None:
+        """Emit why the server cursor held on an outer edge did or did not cross.
+
+        The counterpart of ``[RETURN_GATE]`` for the crossing out of the server.
+        A crossing needs the direction vote or a full device push (``vote``,
+        ``pushing``, ``push``), an open re-cross lock (``entry``; the
+        ``[RECROSS_GATE]`` line says why it holds) and a client bound to the
+        edge. Logged while the cursor is held on an outer edge, rate-limited
+        except for ``CROSS``.
+
+        Reading the line, in the order the values fail:
+
+        - ``held`` with ``push`` short of the margin and no ``CROSS`` after it -
+          the gesture ended first: the cursor slid along the edge or pulled
+          back. ``vote=None`` here is the clamped position at work.
+        - ``NO TARGET`` - the edge was decided but no client is bound there;
+          look at the layout placements.
+        - ``CROSS`` followed by ``OVERTAKEN`` - a switch gave the cursor to a
+          client before the handler ran; no line after ``CROSS`` at all means
+          the handler failed (error log) or the loop never ran it.
+        - no line while the cursor sits on the edge - the backend reports no
+          delta and the vote did not fire, or the edge has a neighbour monitor.
+        """
+        if not self._logger.is_enabled_for(Logger.DEBUG):
+            return
+        if throttle and not self._cross_gate_log.allow():
+            return
+        gate = self._edge_gate
+        self._logger.debug(
+            f"[CROSS_GATE] {state}",
+            vote=vote,
+            pushing=gate.pushing,
+            push=f"{gate.push:g}/{gate.margin:g}",
+            entry=gate.entry,
+            pos=(int(x), int(y)),
+        )
+
+    def _release_recross_lock(self, x: float, y: float) -> None:
+        """Clear the lock once the cursor has moved inward off the locked edge.
+
+        Evaluated on every move, not only at an edge: mid-screen is where
+        "moved inward" first becomes true, and mid-screen is not an edge.
+        Releasing it only on an edge-detected tick made the edge the cursor
+        returned through uncrossable until some *other* edge was touched.
+        """
+        locked = self._edge_gate.entry
         if locked is None:
-            return False
+            return
         monitor = self._recross_locked_monitor
         m = self.RECROSS_UNLOCK_MARGIN
-        moved_inward = False
         if monitor is None:
             moved_inward = True
-        elif locked == ScreenEdge.LEFT:
+        elif locked == Edge.LEFT:
             moved_inward = x > monitor.min_x + m
-        elif locked == ScreenEdge.RIGHT:
+        elif locked == Edge.RIGHT:
             moved_inward = x < monitor.max_x - 1 - m
-        elif locked == ScreenEdge.TOP:
+        elif locked == Edge.TOP:
             moved_inward = y > monitor.min_y + m
-        elif locked == ScreenEdge.BOTTOM:
+        else:  # BOTTOM
             moved_inward = y < monitor.max_y - 1 - m
-        if moved_inward:
-            self._recross_locked_edge = None
-            self._recross_locked_monitor = None
-            return False
-        return edge == locked
+        if not moved_inward:
+            self._log_recross_gate("still locked", x, y)
+            return
+        # Log before clearing, so the line still names the edge it released.
+        self._log_recross_gate("RELEASED", x, y, throttle=False)
+        self._edge_gate.release()
+        self._recross_locked_monitor = None
+
+    def _recross_lock_blocks(self, edge: Edge) -> bool:
+        """Whether a crossing through ``edge`` is currently suppressed."""
+        return edge is not None and not self._edge_gate.allows(edge)
+
+    def _track_edge_push(
+        self, x: float, y: float, delta: Optional[tuple[int, int]]
+    ) -> Optional[Edge]:
+        """The outer edge a held outward push has crossed, if any.
+
+        The OS clamps the cursor at a bound, so the position history stops
+        moving there and the direction vote gets a single sample to decide.
+        The device delta keeps reporting the push. One continuous push of
+        ``EDGE_PUSH_MARGIN`` against the edge the cursor is held on crosses
+        it; leaving the edge or pulling back starts over.
+        """
+        gate = self._edge_gate
+        if delta is None or self._is_dragging:
+            gate.track(None, 0, 0)
+            return None
+        dx, dy = delta
+        held = EdgeDetector.outer_edges(self._monitor_layout, x, y)
+        edge = gate.pushing
+        if edge is None or edge not in held:
+            edge = EdgeDetector.pushed_edge(held, dx, dy)
+        gate.track(edge, dx, dy)
+        return gate.pushed
 
     def _screen_size_valid(self) -> bool:
         return self._screen_size[0] > 0 and self._screen_size[1] > 0
@@ -589,16 +764,9 @@ class ServerMouseListener(object):
         min_x, min_y, max_x, max_y = self._screen_bbox
         return min_x, min_y, max_x, max_y, max(1, max_x - min_x), max(1, max_y - min_y)
 
-    _EDGE_TO_STRING: dict = {
-        ScreenEdge.LEFT: "left",
-        ScreenEdge.RIGHT: "right",
-        ScreenEdge.TOP: "top",
-        ScreenEdge.BOTTOM: "bottom",
-    }
-
     def _resolve_cross_screen_target(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         cursor_x: float,
         cursor_y: float,
     ) -> Optional[tuple[str, dict, float]]:
@@ -612,7 +780,7 @@ class ServerMouseListener(object):
         active_snapshot = self._active_clients_snapshot
         if not edge_snapshot:
             return None
-        edge_str = self._EDGE_TO_STRING.get(edge)
+        edge_str = Edge.parse(edge)
         if not edge_str:
             return None
 
@@ -622,7 +790,7 @@ class ServerMouseListener(object):
 
         m_w = max(1, monitor.max_x - monitor.min_x)
         m_h = max(1, monitor.max_y - monitor.min_y)
-        if edge == ScreenEdge.LEFT or edge == ScreenEdge.RIGHT:
+        if edge == Edge.LEFT or edge == Edge.RIGHT:
             axis_norm = (cursor_y - monitor.min_y) / m_h
         else:
             axis_norm = (cursor_x - monitor.min_x) / m_w
@@ -642,7 +810,13 @@ class ServerMouseListener(object):
                     continue
                 s_start = b.get("server_axis_start", 0.0)
                 s_end = b.get("server_axis_end", 0.0)
-                if s_start <= axis_norm < s_end:
+                # ``axis_norm`` is clamped to [0, 1], so a binding spanning the
+                # whole edge (``s_end == 1.0``) must treat its end as
+                # inclusive: an activation reported at the far corner yields
+                # exactly 1.0 and a half-open test rejects it - releasing the
+                # cursor at the one point the user most obviously meant to
+                # cross.
+                if s_start <= axis_norm and (axis_norm < s_end or s_end >= 1.0):
                     matches.append(client_uid)
                     if first_match is None:
                         first_match = (client_uid, b, axis_norm)
@@ -660,9 +834,188 @@ class ServerMouseListener(object):
                 )
         return first_match
 
+    def _apply_landing_to_event(
+        self,
+        mouse_event: MouseEvent,
+        edge: Edge,
+        binding: dict,
+        server_axis_norm: float,
+    ) -> tuple[Optional[int], Optional[str]]:
+        """Fill ``mouse_event`` with the client-space landing for a crossing.
+
+        Shared by every backend that resolves a crossing through an
+        EdgeBinding: the pynput ``on_move`` path and the Wayland
+        InputCapture barrier path. Returns
+        ``(client_monitor_id, client_entry_edge)`` for the activation packet.
+
+        Kept free of any import beyond what ``on_move`` already needs: it
+        runs on the pynput listener thread, which must stay off the
+        EdgeBinding import path.
+        """
+        target_monitor_id = binding.get("client_monitor_id")
+        if target_monitor_id is not None:
+            target_monitor_id = int(target_monitor_id)
+
+        # Linear map from server-edge axis_norm to client-edge axis_norm.
+        c_start = binding.get("client_axis_start", 0.0)
+        c_end = binding.get("client_axis_end", 0.0)
+        s_start = binding.get("server_axis_start", 0.0)
+        s_end = binding.get("server_axis_end", 0.0)
+        span = s_end - s_start
+        if span > 0:
+            local = (server_axis_norm - s_start) / span
+            if local < 0.0:
+                local = 0.0
+            elif local > 1.0:
+                local = 1.0
+            client_axis_norm = c_start + local * (c_end - c_start)
+        else:
+            client_axis_norm = c_start
+
+        # ``(x, y)`` is normalised over the destination client monitor's
+        # bbox, not the full client virtual desktop - the client
+        # denormalises against ``_active_target_bbox``. The landing sits
+        # exactly ON the entry edge (0 / 1): the client's outward-push
+        # gate, not an inset, is what stops it bouncing straight back
+        # (see ``_accumulate_outward_push``).
+        if edge == Edge.LEFT:
+            mouse_event.x = 1
+            mouse_event.y = client_axis_norm
+        elif edge == Edge.RIGHT:
+            mouse_event.x = 0
+            mouse_event.y = client_axis_norm
+        elif edge == Edge.TOP:
+            mouse_event.x = client_axis_norm
+            mouse_event.y = 1
+        elif edge == Edge.BOTTOM:
+            mouse_event.x = client_axis_norm
+            mouse_event.y = 0
+
+        # ``client_edge`` is the client-space edge the cursor enters
+        # through; forwarded to the client so it can lock return-to-server
+        # against that edge until the cursor moves inward.
+        return target_monitor_id, binding.get("client_edge")
+
+    # -- clients without cursor feedback ------------------------------------
+
+    def _load_tracker_topology(self, client_uid: str) -> None:
+        self._pointer_tracker.set_topology(
+            self._client_monitors.get(client_uid) or [],
+            self._edge_bindings_by_client.get(client_uid) or [],
+            self._intra_bindings_by_client.get(client_uid) or [],
+            self._screen_bbox,
+        )
+
+    def _start_tracking(
+        self,
+        client_uid: str,
+        client_monitor_id: Optional[int],
+        x_norm: float,
+        y_norm: float,
+        entry_edge: Optional[str],
+    ) -> None:
+        self._load_tracker_topology(client_uid)
+        self._pointer_tracker.activate(client_monitor_id, x_norm, y_norm, entry_edge)
+        self._tracked_client = client_uid if self._pointer_tracker.active else None
+
+    def _stop_tracking(self) -> None:
+        self._pointer_tracker.deactivate()
+        self._tracked_client = None
+
+    async def _route_for_client(self, data, client):
+        """Mouse-stream filter: relative moves become absolute for a client
+        without cursor feedback, and the server decides when it returns.
+
+        Runs in the stream's single sender task, so moves are applied in order.
+        Everything else passes through untouched.
+        """
+        if (
+            client is None
+            or client.uid not in self._no_feedback_clients
+            or not isinstance(data, MouseEvent)
+            or data.action != MouseEvent.MOVE_ACTION
+        ):
+            return data
+        if self._tracked_client != client.uid:
+            # Activations that bypass _send_activation_packets (hotkey
+            # cycle) start at the centre of the client's first monitor.
+            self._start_tracking(client.uid, None, -1, -1, None)
+            if self._tracked_client is None:
+                return None  # no monitor known yet: nowhere to put it
+        result = self._pointer_tracker.move(data.dx, data.dy)
+        if isinstance(result, Position):
+            return MouseEvent(x=result.x, y=result.y, action=MouseEvent.ABSOLUTE_ACTION)
+        if isinstance(result, Return):
+            self._tracked_client = None
+            # The same two steps as the return hotkey, with the landing the
+            # client would have sent itself.
+            await self.event_bus.dispatch(
+                event_type=BusEventType.SCREEN_CHANGE_GUARD,
+                data=ActiveScreenChangedEvent(
+                    active_screen=None,
+                    source=client.uid,
+                    position=(result.x, result.y),
+                ),
+            )
+            await self.command_stream.send(ForceScreenChangeCommandEvent())
+        return None
+
+    async def _send_activation_packets(
+        self,
+        screen: str,
+        mouse_event: MouseEvent,
+        client_monitor_id: Optional[int] = None,
+        client_entry_edge: Optional[str] = None,
+    ):
+        """Send everything a client needs to become the active screen.
+
+        The topology push is NOT optional: without ``edge_bindings`` and
+        ``server_bbox`` the client's ``_lookup_return_to_server`` bails on
+        its first guard and the cursor can never come back to the server.
+        Every crossing path must go through here - the Wayland barrier path
+        used to hand-roll the two sends below and omit the topology, which
+        is exactly how it lost its return path.
+        """
+        bindings = self._edge_bindings_by_client.get(screen) or []
+        intra_bindings = self._intra_bindings_by_client.get(screen) or []
+        if screen in self._no_feedback_clients:
+            self._start_tracking(
+                screen,
+                client_monitor_id,
+                mouse_event.x,
+                mouse_event.y,
+                client_entry_edge,
+            )
+        if bindings or intra_bindings:
+            await self.command_stream.send(
+                ClientTopologyCommandEvent(
+                    target=screen,
+                    edge_bindings=bindings,
+                    server_bbox=self._screen_bbox,
+                    intra_client_bindings=intra_bindings,
+                )
+            )
+
+        # Carry the landing coords on the activation packet itself: the
+        # mouse stream can outrun the command stream and a POSITION_ACTION
+        # delivered before ``_is_active`` flips True is silently dropped,
+        # leaving the cursor at screen centre. The parallel POSITION_ACTION
+        # below is kept for old clients that don't read ``position_x/_y``
+        # off CLIENT_ACTIVE - idempotent on new clients.
+        await self.command_stream.send(
+            CrossScreenCommandEvent(
+                target=screen,
+                client_monitor_id=client_monitor_id,
+                x=mouse_event.x,
+                y=mouse_event.y,
+                entry_edge=client_entry_edge,
+            )
+        )
+        await self.stream.send(mouse_event)
+
     def resolve_neighbour(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         cursor_x: float,
         cursor_y: float,
     ) -> Optional[str]:
@@ -681,6 +1034,13 @@ class ServerMouseListener(object):
         raise NotImplementedError("Mouse suppress filter not implemented yet.")
 
     def on_move(self, x, y):
+        return self._on_server_motion(x, y)
+
+    def _on_server_motion(self, x, y, delta: Optional[tuple[int, int]] = None) -> bool:
+        """Track the server cursor and cross when it leaves through an edge.
+
+        ``delta`` is the device delta ``(dx, dy)``, from backends that read it.
+        """
         if not self._screen_size_valid():
             return True
         # Snapshot the cross-screen guard atomically: ``_handling_cross_screen``
@@ -695,203 +1055,131 @@ class ServerMouseListener(object):
                     self._movement_history.append((x, y))
                 except Exception:
                     pass
-                # Only update the cached anchor while NOT listening: when
-                # the cursor is on a client the OS position is the
-                # server's last-known-before-crossing position, not the
-                # client's live cursor.
-                self._last_server_cursor_pos = (float(x), float(y))
+                self._note_server_cursor(x, y)
             history_ready = (
                 should_buffer
                 and len(self._movement_history) >= self.MOVEMENT_HISTORY_N_THRESHOLD
             )
 
         if not self._listening:
+            # Unconditionally, and before the edge test: the lock is released by
+            # moving inward, which happens where no edge is detected.
+            self._release_recross_lock(x, y)
+            pushed = self._track_edge_push(x, y, delta)
+            vote = None
             if history_ready:
-                edge = EdgeDetector.is_at_edge(
+                vote = EdgeDetector.is_at_edge(
                     movement_history=self._movement_history,
                     x=x,
                     y=y,
-                    screen_size=self._monitor_layout,
+                    layout=self._monitor_layout,
                     is_dragging=self._is_dragging,
                 )
-                if edge is None:
-                    return True
+            edge = vote if vote is not None else pushed
+            if edge is None:
+                if self._edge_gate.pushing is not None:
+                    self._log_cross_gate("held", x, y, vote)
+                return True
 
-                # Suppress an immediate re-cross through the edge the cursor
-                # just returned to (the retained history is still edge-ward);
-                # the lock clears once the cursor has moved inward off it.
-                if self._recross_lock_blocks(edge, x, y):
-                    return True
+            # Suppress an immediate re-cross through the edge the cursor
+            # just returned to: the retained history is still edge-ward.
+            if self._recross_lock_blocks(edge):
+                self._log_recross_gate(f"BLOCKED edge={edge}", x, y)
+                return True
 
-                mouse_event = MouseEvent(x=x, y=y, action=MouseEvent.POSITION_ACTION)
+            mouse_event = MouseEvent(x=x, y=y, action=MouseEvent.POSITION_ACTION)
 
-                resolved = self._resolve_cross_screen_target(
-                    edge=edge,
-                    cursor_x=x,
-                    cursor_y=y,
+            resolved = self._resolve_cross_screen_target(
+                edge=edge,
+                cursor_x=x,
+                cursor_y=y,
+            )
+            if resolved is None:
+                self._log_cross_gate(f"NO TARGET edge={edge}", x, y, vote)
+                return True
+            target_screen, binding, server_axis_norm = resolved
+            target_monitor_id, client_entry_edge = self._apply_landing_to_event(
+                mouse_event, edge, binding, server_axis_norm
+            )
+
+            # Mark the crossing in-flight synchronously BEFORE
+            # scheduling: pynput fires ``on_move`` back to back, and
+            # the coroutine only flips this flag once it actually
+            # runs on the loop. Setting it here closes the window in
+            # which a second sample could schedule a duplicate
+            # handler. ``_handle_cross_screen`` resets it when done;
+            # we reset it here only if scheduling fails, otherwise a
+            # dead loop would leave the listener wedged.
+            self._log_cross_gate(f"CROSS edge={edge}", x, y, vote, throttle=False)
+            with self._server_state_lock:
+                self._handling_cross_screen = True
+            if not self._schedule_async(
+                self._handle_cross_screen(
+                    edge,
+                    mouse_event,
+                    target_screen,
+                    target_monitor_id,
+                    client_entry_edge,
                 )
-                if resolved is None:
-                    return True
-                target_screen, binding, server_axis_norm = resolved
-                target_monitor_id = binding.get("client_monitor_id")
-                if target_monitor_id is not None:
-                    target_monitor_id = int(target_monitor_id)
-
-                # Linear map from server-edge axis_norm to client-edge
-                # axis_norm. Inlined here to keep the pynput thread off
-                # the EdgeBinding import path.
-                c_start = binding.get("client_axis_start", 0.0)
-                c_end = binding.get("client_axis_end", 0.0)
-                s_start = binding.get("server_axis_start", 0.0)
-                s_end = binding.get("server_axis_end", 0.0)
-                span = s_end - s_start
-                if span > 0:
-                    local = (server_axis_norm - s_start) / span
-                    if local < 0.0:
-                        local = 0.0
-                    elif local > 1.0:
-                        local = 1.0
-                    client_axis_norm = c_start + local * (c_end - c_start)
-                else:
-                    client_axis_norm = c_start
-
-                # ``(x, y)`` is normalised over the destination
-                # client monitor's bbox, not the full client virtual
-                # desktop - the client denormalises against
-                # ``_active_target_bbox``.
-                if edge == ScreenEdge.LEFT:
-                    mouse_event.x = 1
-                    mouse_event.y = client_axis_norm
-                elif edge == ScreenEdge.RIGHT:
-                    mouse_event.x = 0
-                    mouse_event.y = client_axis_norm
-                elif edge == ScreenEdge.TOP:
-                    mouse_event.x = client_axis_norm
-                    mouse_event.y = 1
-                elif edge == ScreenEdge.BOTTOM:
-                    mouse_event.x = client_axis_norm
-                    mouse_event.y = 0
-
-                # Mark the crossing in-flight synchronously BEFORE
-                # scheduling: pynput fires ``on_move`` back to back, and
-                # the coroutine only flips this flag once it actually
-                # runs on the loop. Setting it here closes the window in
-                # which a second sample could schedule a duplicate
-                # handler. ``_handle_cross_screen`` resets it when done;
-                # we reset it here only if scheduling fails, otherwise a
-                # dead loop would leave the listener wedged.
+            ):
                 with self._server_state_lock:
-                    self._handling_cross_screen = True
-                # ``client_edge`` is the client-space edge the cursor enters
-                # through; forwarded to the client so it can lock return-to-
-                # server against that edge until the cursor moves inward.
-                client_entry_edge = binding.get("client_edge")
-                if not self._schedule_async(
-                    self._handle_cross_screen(
-                        edge,
-                        mouse_event,
-                        target_screen,
-                        target_monitor_id,
-                        client_entry_edge,
-                    )
-                ):
-                    with self._server_state_lock:
-                        self._handling_cross_screen = False
+                    self._handling_cross_screen = False
 
         return True
 
     def _schedule_async(self, coro) -> bool:
-        """Schedule an async coroutine from the pynput thread.
+        """Schedule an async coroutine on the service loop from the pynput thread.
 
-        Returns ``True`` when the coroutine was handed to a running loop,
-        ``False`` otherwise - the cross-screen guard relies on this to
-        avoid wedging itself when no loop is available.
+        The loop is the one ``start()`` captured: the listener thread has none
+        of its own. Returns ``True`` when the coroutine was handed over,
+        ``False`` otherwise - the cross-screen guard relies on this to avoid
+        wedging itself when no loop is available.
         """
-        if self._loop is not None and not self._loop.is_closed():
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            self._logger.warning("no event loop to schedule on")
+        else:
             try:
-                asyncio.run_coroutine_threadsafe(coro, self._loop)
+                asyncio.run_coroutine_threadsafe(coro, loop)
                 return True
             except Exception as e:
                 self._logger.error("failed to schedule coroutine", error=str(e))
-
-        try:
-            loop = asyncio.get_running_loop()
-            asyncio.run_coroutine_threadsafe(coro, loop)
-            return True
-        except RuntimeError:
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    asyncio.run_coroutine_threadsafe(coro, loop)
-                    return True
-                else:
-                    self._logger.warning(
-                        "Event loop not running. Cannot schedule async operation"
-                    )
-            except Exception as e:
-                self._logger.warning(
-                    f"No event loop available for async operation ({e})"
-                )
+        coro.close()
         return False
 
     async def _handle_cross_screen(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         mouse_event: MouseEvent,
         screen: str,
         client_monitor_id: Optional[int] = None,
         client_entry_edge: Optional[str] = None,
     ):
-        with self._server_state_lock:
-            self._handling_cross_screen = True
+        # ``_handling_cross_screen`` is already set by the caller, before
+        # scheduling: it is what keeps a second handler from being scheduled.
         try:
-            async with self._cross_screen_lock:
-                with self._server_state_lock:
-                    history_len = len(self._movement_history)
-                if history_len < self.MOVEMENT_HISTORY_N_THRESHOLD:
-                    return
+            # A switch that landed after scheduling already gave the cursor
+            # to a client.
+            if self._listening:
+                self._logger.debug(f"[CROSS_GATE] OVERTAKEN edge={edge}")
+                return
 
-                with self._server_state_lock:
-                    self._movement_history.clear()
+            with self._server_state_lock:
+                self._movement_history.clear()
 
-                await self.event_bus.dispatch(
-                    event_type=BusEventType.SCREEN_CHANGE_GUARD,
-                    data=ActiveScreenChangedEvent(active_screen=screen),
-                )
+            await self.event_bus.dispatch(
+                event_type=BusEventType.SCREEN_CHANGE_GUARD,
+                data=ActiveScreenChangedEvent(active_screen=screen),
+            )
 
-                # Push the topology to the activating client so it can
-                # resolve return-to-server crossings AND enforce the
-                # workspace topology over its OS-level monitor adjacency.
-                bindings = self._edge_bindings_by_client.get(screen) or []
-                intra_bindings = self._intra_bindings_by_client.get(screen) or []
-                if bindings or intra_bindings:
-                    await self.command_stream.send(
-                        ClientTopologyCommandEvent(
-                            target=screen,
-                            edge_bindings=bindings,
-                            server_bbox=self._screen_bbox,
-                            intra_client_bindings=intra_bindings,
-                        )
-                    )
-
-                # Carry the landing coords on the activation packet
-                # itself: the mouse stream can outrun the command stream
-                # and a POSITION_ACTION delivered before ``_is_active``
-                # flips True is silently dropped, leaving the cursor at
-                # screen centre. The parallel POSITION_ACTION below is
-                # kept for old clients that don't read ``position_x/_y``
-                # off CLIENT_ACTIVE - idempotent on new clients.
-                await self.command_stream.send(
-                    CrossScreenCommandEvent(
-                        target=screen,
-                        client_monitor_id=client_monitor_id,
-                        x=mouse_event.x,
-                        y=mouse_event.y,
-                        entry_edge=client_entry_edge,
-                    )
-                )
-                await self.stream.send(mouse_event)
-                await asyncio.sleep(0)
+            # Topology push + activation packet + landing position.
+            await self._send_activation_packets(
+                screen,
+                mouse_event,
+                client_monitor_id,
+                client_entry_edge,
+            )
+            await asyncio.sleep(0)
 
         except Exception as e:
             self._logger.error("failed to handle cross-screen", error=str(e))
@@ -954,7 +1242,7 @@ class ServerMouseController(object):
         # any of them when control returns from a client.
         self._screen_bbox: tuple[int, int, int, int] = Screen.get_virtual_bbox()
 
-        self._controller = MouseController()
+        self._controller = self._create_controller()
         self._logger = get_logger(self.__class__.__name__)
 
         self._logger.info(
@@ -970,6 +1258,16 @@ class ServerMouseController(object):
             event_type=BusEventType.LOCAL_MONITORS_UPDATED,
             callback=self._on_local_monitors_updated,
         )
+
+    def _create_controller(self):
+        """The controller used to place the server cursor on a return.
+
+        A hook so a backend that never positions the cursor itself can skip
+        building one - on Wayland that avoids opening a RemoteDesktop portal
+        session (and its dispatch thread) that would go completely unused.
+        Returning ``None`` is allowed; ``position_cursor`` no-ops then.
+        """
+        return MouseController()
 
     async def _on_local_monitors_updated(self, data):
         """Refresh the virtual-desktop bbox after a local monitor hotplug.
@@ -1008,6 +1306,8 @@ class ServerMouseController(object):
 
     def position_cursor(self, x: float | int, y: float | int):
         """Place the cursor from normalised ``(x, y)`` over the virtual desktop bbox."""
+        if self._controller is None:
+            return
         try:
             min_x, min_y, max_x, max_y = self._screen_bbox
             width = max_x - min_x
@@ -1038,34 +1338,36 @@ class ClientMouseController(object):
     # Gap (seconds) in the incoming move stream beyond which the position
     # history is dropped. The history only grows while moves arrive, so a
     # pause (typing with the mouse still, a game grab) would otherwise leave
-    # it frozen with pre-pause samples and let ``_detect_directed_edge`` vote
-    # on a direction that no longer applies on the very next move.
-    # ``_detect_edge_via_delta`` still covers the current tick.
+    # it frozen with pre-pause samples and let the direction vote decide on
+    # a direction that no longer applies on the very next move. The delta
+    # check (``EdgeDetector.pushed_edge``) still covers the current tick.
     MOVE_STREAM_GAP_SECONDS = 0.15
     # Consecutive forwarded moves that the OS did not apply to the cursor
     # before edge routing is suspended. A foreground app holding the pointer
     # (a game's cursor grab) produces an unbounded run of these: the cursor is
-    # not where routing thinks it is, and ``_detect_edge_via_delta`` would
+    # not where routing thinks it is, and ``EdgeDetector.pushed_edge`` would
     # happily read "pushing at the edge" from deltas that move nothing, then
     # clamp - warping the cursor the game is trying to keep still. Routing
     # resumes the moment the cursor moves again. Backends that always apply
     # the delta (Windows, Linux, the macOS CGEvent fallback) never reach this.
     IMMOBILE_MOVES_BEFORE_HOLD = 3
-    # Hysteresis for the entry-edge return lock. After a crossing the cursor
-    # lands ON the entry edge, which is also the edge used to return to the
-    # server; a single reverse HID jitter would otherwise bounce control
-    # straight back. Return-to-server through the entry edge is gated by the
-    # LAG-FREE ``_inward_travel`` (net perpendicular offset from that edge,
-    # accumulated from the injected deltas - not the async, laggy cursor
-    # read-back that misleads edge detection on fast motion):
-    #   - it arms only once the cursor has genuinely moved inward past
-    #     ``RETURN_ARM_MARGIN`` (kills the at-landing jitter);
-    #   - once armed, the return fires only when the cursor has come back to
-    #     within ``RETURN_RELEASE_MARGIN`` of the edge (so a cursor sitting far
-    #     inside can't be bounced back by a stray reverse delta while the OS
-    #     read-back still reports the edge).
-    RETURN_ARM_MARGIN = 12
-    RETURN_RELEASE_MARGIN = 4
+    # Pixels of outward push, REQUESTED while the cursor is already held against
+    # the entry edge, that hand control back to the server. It is a physical
+    # quantity: how hard the user has to lean into the wall, in the units the
+    # server speaks. At a typical 6 px per move that is two deliberate ticks -
+    # far more than the single stray reverse delta a landing can produce.
+    #
+    # See ``_accumulate_outward_push`` for why the *requested* delta is the
+    # signal and the applied one cannot be.
+    RETURN_PUSH_MARGIN = EDGE_PUSH_MARGIN
+    #: Whether ``_cursor_position()`` reads the real cursor. False (Wayland)
+    #: means the server tracks it, sends ABSOLUTE positions and decides the
+    #: return, so ``_check_edge`` never runs on a position we can't see.
+    CURSOR_FEEDBACK = True
+    # Minimum spacing between ``[RETURN_GATE]`` lines. The gate is evaluated on
+    # every cursor tick (>100 Hz), and the point of the line is the state, not
+    # the count.
+    RETURN_GATE_LOG_INTERVAL = 0.25
 
     def __init__(
         self,
@@ -1112,18 +1414,11 @@ class ClientMouseController(object):
         # the cursor pinned at ``x = monitor.min_x`` can't trigger the
         # return-to-server crossing.
         self._last_move_delta: tuple[int, int] = (0, 0)
-        # Return-to-server lockout (hysteretic). After a crossing the cursor
-        # lands ON the entry edge, which is also the edge used to return to the
-        # server. ``_return_locked_edge`` names that edge; ``_inward_travel`` is
-        # the lag-free net perpendicular offset from it (accumulated from the
-        # injected HID deltas, never the async cursor read-back), and
-        # ``_return_armed`` latches once the cursor has genuinely entered past
-        # ``RETURN_ARM_MARGIN``. The entry-edge return then fires only when the
-        # offset falls back to ``RETURN_RELEASE_MARGIN`` - see
-        # ``_accumulate_inward_travel`` and the gate in ``_check_edge``.
-        self._return_locked_edge: Optional[ScreenEdge] = None
-        self._inward_travel: int = 0
-        self._return_armed: bool = False
+        # Return-to-server lockout on the edge the cursor entered through,
+        # fed with the requested delta (see ``_accumulate_outward_push``).
+        self._edge_gate = EdgeGate(self.RETURN_PUSH_MARGIN)
+        # Rate limit for the ``[RETURN_GATE]`` diagnostic.
+        self._return_gate_log = RateLimit(self.RETURN_GATE_LOG_INTERVAL)
         # Server's virtual desktop bbox - return-to-server (x, y) is
         # normalised over this.
         self._server_bbox: Optional[tuple[int, int, int, int]] = None
@@ -1334,8 +1629,14 @@ class ClientMouseController(object):
                     self._move_cursor(event.x, event.y, event.dx, event.dy)
                     # Routing is meaningless while the OS is withholding our
                     # motion - see ``IMMOBILE_MOVES_BEFORE_HOLD``.
-                    if self._immobile_moves < self.IMMOBILE_MOVES_BEFORE_HOLD:
+                    if (
+                        self.CURSOR_FEEDBACK
+                        and self._immobile_moves < self.IMMOBILE_MOVES_BEFORE_HOLD
+                    ):
                         await self._check_edge()
+                elif event.action == MouseEvent.ABSOLUTE_ACTION:
+                    # The server owns this cursor and has already routed it.
+                    self._warp_cursor(event.x, event.y)
                 elif event.action == MouseEvent.POSITION_ACTION:
                     # Position multiple times so absolute placement
                     # converges across platforms. A read-back check can't
@@ -1344,7 +1645,8 @@ class ClientMouseController(object):
                     # note in ServerMouseController._on_active_screen_changed).
                     for _ in range(10):
                         await self._position_cursor(event.x, event.y)
-                    await self._check_edge()
+                    if self.CURSOR_FEEDBACK:
+                        await self._check_edge()
                 elif event.action == MouseEvent.CLICK_ACTION:
                     self._click(event.button, event.is_pressed)
                 elif event.action == MouseEvent.SCROLL_ACTION:
@@ -1384,9 +1686,9 @@ class ClientMouseController(object):
         self._immobile_moves = 0
 
         # Lock return-to-server against the edge the cursor entered through
-        # (server-supplied, else inferred from the landing coords) until it
-        # travels inward - see ``_accumulate_inward_travel``.
-        self._return_locked_edge = (
+        # (server-supplied, else inferred from the landing coords) until the
+        # user pushes back out through it - see ``_accumulate_outward_push``.
+        self._edge_gate.enter(
             self._resolve_entry_edge(
                 getattr(data, "entry_edge", None),
                 data.position_x,
@@ -1395,8 +1697,6 @@ class ClientMouseController(object):
             if data is not None
             else None
         )
-        self._inward_travel = 0
-        self._return_armed = False
 
         self._is_active = True
         self._cross_screen_event.clear()
@@ -1423,23 +1723,14 @@ class ClientMouseController(object):
         self._active_target_bbox = self._screen_bbox
         self._last_known_monitor_id = None
         self._last_move_delta = (0, 0)
-        self._return_locked_edge = None
-        self._inward_travel = 0
-        self._return_armed = False
+        self._edge_gate.enter(None)
         self._last_move_ts = 0.0
         self._last_seen_pos = None
         self._immobile_moves = 0
 
-    _STRING_TO_EDGE_CLIENT: dict = {
-        "left": ScreenEdge.LEFT,
-        "right": ScreenEdge.RIGHT,
-        "top": ScreenEdge.TOP,
-        "bottom": ScreenEdge.BOTTOM,
-    }
-
     def _resolve_entry_edge(
         self, entry_edge: Optional[str], pos_x: float, pos_y: float
-    ) -> Optional[ScreenEdge]:
+    ) -> Optional[Edge]:
         """Client-space edge the cursor entered through.
 
         Prefers the server-supplied ``entry_edge`` (authoritative); falls
@@ -1448,74 +1739,30 @@ class ClientMouseController(object):
         only the axis pinned to 0/1 identifies it. Returns ``None`` when no
         explicit landing was requested (legacy / hotkey path).
         """
-        edge = self._STRING_TO_EDGE_CLIENT.get(entry_edge or "")
+        edge = Edge.parse(entry_edge)
         if edge is not None:
             return edge
         if pos_x < 0 or pos_y < 0:
             return None
         eps = 1e-3
         if pos_x <= eps:
-            return ScreenEdge.LEFT
+            return Edge.LEFT
         if pos_x >= 1.0 - eps:
-            return ScreenEdge.RIGHT
+            return Edge.RIGHT
         if pos_y <= eps:
-            return ScreenEdge.TOP
+            return Edge.TOP
         if pos_y >= 1.0 - eps:
-            return ScreenEdge.BOTTOM
+            return Edge.BOTTOM
         return None
 
-    def _accumulate_inward_travel(self, dx: int, dy: int) -> None:
-        """Track the cursor's offset from the entry edge from a lag-free delta.
+    def _accumulate_outward_push(self, dx: int, dy: int) -> None:
+        """Record how hard the user is asking to leave through the entry edge.
 
-        Maintains ``_inward_travel`` = net signed displacement along the axis
-        perpendicular to ``_return_locked_edge`` (direction/angle-agnostic: a
-        diagonal move contributes only its perpendicular component, movement
-        parallel to the edge contributes nothing). Because the landing sits on
-        the edge, this IS the cursor's perpendicular offset from it - clamped to
-        ``[0, monitor span]`` so it stays faithful to the OS-clamped cursor
-        (never reset to 0 by a margin): an edge-ward jitter reduces the net so
-        the offset keeps tracking the true distance from the edge. Once it reaches
-        ``RETURN_ARM_MARGIN`` the cursor has genuinely entered, so the return
-        lock is *armed*; the actual return is then gated on the offset falling
-        back to ``RETURN_RELEASE_MARGIN`` in ``_check_edge`` (hysteresis). This
-        never trusts the async, laggy OS read-back, so a fast crossing that
-        parks the cursor far inside can't be bounced back to the server.
+        ``_check_edge`` only lets it survive while the cursor is actually held
+        against the entry edge. A move that points back inside is the user
+        changing their mind and zeroes it, as does leaving the edge at all.
         """
-        edge = self._return_locked_edge
-        if edge is None:
-            return
-        min_x, min_y, max_x, max_y = self._active_target_bbox
-        if edge == ScreenEdge.LEFT:
-            self._inward_travel += dx
-            span = max_x - min_x
-        elif edge == ScreenEdge.RIGHT:
-            self._inward_travel -= dx
-            span = max_x - min_x
-        elif edge == ScreenEdge.TOP:
-            self._inward_travel += dy
-            span = max_y - min_y
-        elif edge == ScreenEdge.BOTTOM:
-            self._inward_travel -= dy
-            span = max_y - min_y
-        else:
-            return
-        # Clamp to the perpendicular extent of the active monitor. The ceiling
-        # is load-bearing for the backends that credit the RAW delta (Windows,
-        # Linux): the cursor is pinned by the OS at the screen edges, but the
-        # server keeps forwarding deltas while the user pushes, so without it
-        # the offset diverges far past the monitor and a real return sweep can
-        # never bring it back into the release band (control gets stuck on the
-        # client). Where the applied displacement is MEASURED instead (macOS)
-        # the offset stops growing on its own - the OS swallows the delta at
-        # the edge, so ``applied`` is (0, 0) - and the ceiling is belt and
-        # braces. The 0 floor is needed everywhere: it self-resyncs, since
-        # pushing into the entry edge drives the offset to 0 so the return gate
-        # reliably opens there. Skip on a degenerate bbox, else the floor would
-        # cap arming at 0.
-        if span > 0:
-            self._inward_travel = max(0, min(span, self._inward_travel))
-        if self._inward_travel >= self.RETURN_ARM_MARGIN:
-            self._return_armed = True
+        self._edge_gate.track(self._edge_gate.entry, dx, dy)
 
     async def _on_client_topology_updated(
         self, data: Optional[ClientTopologyUpdatedEvent]
@@ -1551,13 +1798,6 @@ class ClientMouseController(object):
                 self._server_bbox = None
         await asyncio.sleep(0)
 
-    _EDGE_TO_STRING_CLIENT: dict = {
-        ScreenEdge.LEFT: "left",
-        ScreenEdge.RIGHT: "right",
-        ScreenEdge.TOP: "top",
-        ScreenEdge.BOTTOM: "bottom",
-    }
-
     def _find_monitor_for_cursor(self, x: float, y: float):
         """Monitor containing ``(x, y)``, or the nearest one for L-shape dead zones."""
         cached = self._cached_monitor
@@ -1568,114 +1808,9 @@ class ClientMouseController(object):
             self._cached_monitor = m
         return m
 
-    def _detect_edge_via_delta(
-        self,
-        x: float,
-        y: float,
-        monitor,
-    ) -> Optional[ScreenEdge]:
-        """Edge detection via the latest forwarded delta.
-
-        Fallback for when the OS clamps the cursor against a monitor
-        bound - the position history stalls but the delta still reveals
-        which edge the user is pushing toward.
-
-        Boundary convention: "cursor sits ON the inner edge pixel, still
-        inside the monitor" - ``x <= min_x`` (column 0) / ``x >= max_x-1``
-        (last valid column, since a monitor occupies ``[min, max)``). This
-        is deliberately different from :meth:`_infer_exit_edge`, which
-        tests "already OUTSIDE the box". Do not unify the two - they run
-        in different contexts and merging the comparisons breaks the drift
-        handler.
-        """
-        if monitor is None:
-            return None
-        dx, dy = self._last_move_delta
-        if dx == 0 and dy == 0:
-            return None
-        if x <= monitor.min_x and dx < 0:
-            return ScreenEdge.LEFT
-        if x >= monitor.max_x - 1 and dx > 0:
-            return ScreenEdge.RIGHT
-        if y <= monitor.min_y and dy < 0:
-            return ScreenEdge.TOP
-        if y >= monitor.max_y - 1 and dy > 0:
-            return ScreenEdge.BOTTOM
-        return None
-
-    @staticmethod
-    def _detect_directed_edge(
-        movement_history,
-        x: float,
-        y: float,
-        monitor,
-        direction_ratio: float = 0.85,
-    ) -> Optional[ScreenEdge]:
-        """Edge approach detection on a single monitor, ignoring OS adjacency.
-
-        :meth:`EdgeDetector.is_at_edge` filters edges with an OS-level
-        neighbour, which is right on the server (OS layout = intent)
-        but wrong on the client when the workspace topology contradicts
-        the OS one.
-
-        Boundary convention: "cursor ON the inner edge pixel, still
-        inside" (``x <= min_x`` / ``x >= max_x-1``) - same as
-        :meth:`_detect_edge_via_delta` and distinct from
-        :meth:`_infer_exit_edge` (which tests "already outside").
-        """
-        size = len(movement_history)
-        if size < 2 or monitor is None:
-            return None
-
-        x_edge = None
-        x_axis_sign = 0
-        if x <= monitor.min_x:
-            x_edge = ScreenEdge.LEFT
-            x_axis_sign = -1
-        elif x >= monitor.max_x - 1:
-            x_edge = ScreenEdge.RIGHT
-            x_axis_sign = 1
-
-        y_edge = None
-        y_axis_sign = 0
-        if y <= monitor.min_y:
-            y_edge = ScreenEdge.TOP
-            y_axis_sign = -1
-        elif y >= monitor.max_y - 1:
-            y_edge = ScreenEdge.BOTTOM
-            y_axis_sign = 1
-
-        if x_edge is None and y_edge is None:
-            return None
-
-        pairs = size - 1
-        min_agreements = int(pairs * direction_ratio)
-
-        if x_edge is not None:
-            agreements = 0
-            for i in range(pairs):
-                if (
-                    movement_history[i + 1][0] - movement_history[i][0]
-                ) * x_axis_sign > 0:
-                    agreements += 1
-            if agreements >= min_agreements:
-                return x_edge
-
-        if y_edge is not None:
-            agreements = 0
-            for i in range(pairs):
-                if (
-                    movement_history[i + 1][1] - movement_history[i][1]
-                ) * y_axis_sign > 0:
-                    agreements += 1
-            if agreements >= min_agreements:
-                return y_edge
-
-        return None
-
     def _resolve_intra_client_warp(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         x: float,
         y: float,
         monitor,
@@ -1688,67 +1823,12 @@ class ClientMouseController(object):
         """
         if monitor is None:
             return None
-        candidates = self._intra_by_src.get(monitor.monitor_id)
-        if not candidates:
-            return None
-        edge_str = self._EDGE_TO_STRING_CLIENT.get(edge)
+        edge_str = Edge.parse(edge)
         if edge_str is None:
             return None
-
-        m_w = max(1, monitor.max_x - monitor.min_x)
-        m_h = max(1, monitor.max_y - monitor.min_y)
-        if edge == ScreenEdge.LEFT or edge == ScreenEdge.RIGHT:
-            axis_norm = (y - monitor.min_y) / m_h
-        else:
-            axis_norm = (x - monitor.min_x) / m_w
-        axis_norm = max(0.0, min(1.0, axis_norm))
-
-        for b in candidates:
-            if b.get("src_edge") != edge_str:
-                continue
-            s_start = b.get("src_axis_start", 0.0)
-            s_end = b.get("src_axis_end", 0.0)
-            if s_end <= s_start or not (s_start <= axis_norm < s_end):
-                continue
-
-            local = (axis_norm - s_start) / (s_end - s_start)
-            if local < 0.0:
-                local = 0.0
-            elif local > 1.0:
-                local = 1.0
-            d_start = b.get("dst_axis_start", 0.0)
-            d_end = b.get("dst_axis_end", 0.0)
-            dst_axis = d_start + local * (d_end - d_start)
-
-            dst_id = int(b.get("dst_monitor_id", -1))
-            dst_edge = b.get("dst_edge")
-            d_min_x = int(b.get("dst_monitor_min_x", 0))
-            d_min_y = int(b.get("dst_monitor_min_y", 0))
-            d_max_x = int(b.get("dst_monitor_max_x", 0))
-            d_max_y = int(b.get("dst_monitor_max_y", 0))
-            d_w = max(1, d_max_x - d_min_x)
-            d_h = max(1, d_max_y - d_min_y)
-
-            # Land JUST INSIDE the destination edge so the next tick
-            # doesn't re-trigger the same warp from the other side.
-            if dst_edge == "right":
-                target_x = d_max_x - 2
-                target_y = d_min_y + dst_axis * d_h
-            elif dst_edge == "left":
-                target_x = d_min_x + 1
-                target_y = d_min_y + dst_axis * d_h
-            elif dst_edge == "bottom":
-                target_x = d_min_x + dst_axis * d_w
-                target_y = d_max_y - 2
-            elif dst_edge == "top":
-                target_x = d_min_x + dst_axis * d_w
-                target_y = d_min_y + 1
-            else:
-                continue
-
-            return dst_id, target_x, target_y, dst_edge
-
-        return None
+        return resolve_intra_warp(
+            self._intra_by_src.get(monitor.monitor_id) or (), monitor, edge_str, x, y
+        )
 
     def _has_intra_binding_between(
         self, src_monitor_id: int, dst_monitor_id: int
@@ -1757,7 +1837,7 @@ class ClientMouseController(object):
         return (src_monitor_id, dst_monitor_id) in self._intra_pairs
 
     @staticmethod
-    def _infer_exit_edge(previous, x: float, y: float) -> Optional[ScreenEdge]:
+    def _infer_exit_edge(previous, x: float, y: float) -> Optional[Edge]:
         """Infer which edge of ``previous`` the cursor crossed to reach (x, y).
 
         When the OS warps the cursor across physically-adjacent monitors
@@ -1769,28 +1849,27 @@ class ClientMouseController(object):
         Boundary convention: "cursor is already OUTSIDE ``previous``" -
         ``x < min_x`` / ``x >= max_x`` (the box is half-open ``[min,
         max)``, so ``max`` itself is outside). This is intentionally NOT
-        the same as :meth:`_detect_edge_via_delta` /
-        :meth:`_detect_directed_edge` ("at the inner edge, still inside",
-        ``x >= max-1``): this helper only runs after the OS has already
+        the same as :meth:`EdgeDetector.monitor_edges` ("at the inner
+        edge, still inside", ``x >= max-1``): this helper only runs after the OS has already
         moved the cursor onto an adjacent monitor, so ``x == min_x`` is
         still inside ``previous`` and correctly returns no edge here.
         """
         if previous is None:
             return None
         if x < previous.min_x:
-            return ScreenEdge.LEFT
+            return Edge.LEFT
         if x >= previous.max_x:
-            return ScreenEdge.RIGHT
+            return Edge.RIGHT
         if y < previous.min_y:
-            return ScreenEdge.TOP
+            return Edge.TOP
         if y >= previous.max_y:
-            return ScreenEdge.BOTTOM
+            return Edge.BOTTOM
         return None
 
     def _lookup_return_to_server(
         self,
         monitor,
-        edge: ScreenEdge,
+        edge: Edge,
         x: float,
         y: float,
     ) -> Optional[tuple[float, float]]:
@@ -1800,75 +1879,12 @@ class ClientMouseController(object):
         ``monitor`` in the OS, so ``find_monitor_at(x, y)`` would return
         the WRONG monitor for the lookup.
         """
-        if not self._edge_bindings or monitor is None or self._server_bbox is None:
-            return None
-        edge_str = self._EDGE_TO_STRING_CLIENT.get(edge)
+        edge_str = Edge.parse(edge)
         if edge_str is None:
             return None
-
-        m_w = max(1, monitor.max_x - monitor.min_x)
-        m_h = max(1, monitor.max_y - monitor.min_y)
-        if edge == ScreenEdge.LEFT or edge == ScreenEdge.RIGHT:
-            axis_norm = (y - monitor.min_y) / m_h
-        else:
-            axis_norm = (x - monitor.min_x) / m_w
-        axis_norm = max(0.0, min(1.0, axis_norm))
-
-        for b in self._edge_bindings:
-            if b.get("client_monitor_id") != monitor.monitor_id:
-                continue
-            if b.get("client_edge") != edge_str:
-                continue
-            c_start = b.get("client_axis_start", 0.0)
-            c_end = b.get("client_axis_end", 0.0)
-            c_span = c_end - c_start
-            if c_span <= 0 or not (c_start <= axis_norm < c_end):
-                continue
-
-            local_norm = (axis_norm - c_start) / c_span
-            s_start = b.get("server_axis_start", 0.0)
-            s_end = b.get("server_axis_end", 0.0)
-            server_axis = s_start + local_norm * (s_end - s_start)
-
-            s_min_x = int(b.get("server_monitor_min_x", 0))
-            s_min_y = int(b.get("server_monitor_min_y", 0))
-            s_max_x = int(b.get("server_monitor_max_x", 0))
-            s_max_y = int(b.get("server_monitor_max_y", 0))
-            s_edge = b.get("server_edge")
-            s_w = max(1, s_max_x - s_min_x)
-            s_h = max(1, s_max_y - s_min_y)
-            edge_margin = 6
-            if s_edge == "right":
-                target_x = s_max_x - edge_margin
-                target_y = s_min_y + server_axis * s_h
-            elif s_edge == "left":
-                target_x = s_min_x + edge_margin
-                target_y = s_min_y + server_axis * s_h
-            elif s_edge == "bottom":
-                target_x = s_min_x + server_axis * s_w
-                target_y = s_max_y - edge_margin
-            elif s_edge == "top":
-                target_x = s_min_x + server_axis * s_w
-                target_y = s_min_y + edge_margin
-            else:
-                continue
-
-            bx0, by0, bx1, by1 = self._server_bbox
-            bw = max(1, bx1 - bx0)
-            bh = max(1, by1 - by0)
-            x_norm = (target_x - bx0) / bw
-            y_norm = (target_y - by0) / bh
-            if x_norm < 0.0:
-                x_norm = 0.0
-            elif x_norm > 1.0:
-                x_norm = 1.0
-            if y_norm < 0.0:
-                y_norm = 0.0
-            elif y_norm > 1.0:
-                y_norm = 1.0
-            return x_norm, y_norm
-
-        return None
+        return lookup_return_to_server(
+            self._edge_bindings, self._server_bbox, monitor, edge_str, x, y
+        )
 
     def _clamp_cursor_to_monitor(self, monitor) -> None:
         """Bring the cursor back INSIDE ``monitor`` when it has actually left it.
@@ -1901,7 +1917,7 @@ class ClientMouseController(object):
 
     def _resolve_return_to_server(
         self,
-        edge: ScreenEdge,
+        edge: Edge,
         x: float,
         y: float,
     ) -> Optional[tuple[float, float]]:
@@ -1963,42 +1979,44 @@ class ClientMouseController(object):
                 if current_monitor is not None:
                     self._last_known_monitor_id = current_monitor.monitor_id
 
+                # Every edge of the current monitor: the workspace topology,
+                # not the OS layout, decides where an edge leads.
+                held = EdgeDetector.monitor_edges(current_monitor, x, y)
                 edge = None
                 if len(self._movement_history) >= self.MOVEMENT_HISTORY_N_THRESHOLD:
-                    edge = self._detect_directed_edge(
-                        movement_history=self._movement_history,
-                        x=x,
-                        y=y,
-                        monitor=current_monitor,
-                    )
+                    edge = EdgeDetector.voted_edge(self._movement_history, held)
                 if edge is None:
-                    edge = self._detect_edge_via_delta(x, y, current_monitor)
+                    edge = EdgeDetector.pushed_edge(held, *self._last_move_delta)
+
+                # The push only counts while the cursor is still held against
+                # the edge it was asked to leave through. ``edge`` says exactly
+                # that - both detectors report an edge only for a cursor at the
+                # bound moving that way - so anywhere else (mid-screen, or a
+                # different edge) the gesture is over and starts from zero.
+                # This is the whole reset rule: no decay, no threshold.
+                if edge != self._edge_gate.entry:
+                    self._edge_gate.reset()
 
                 if edge is None or self._is_dragging:
                     return None
 
-                # Gate return-to-server through the entry edge on the lag-free
-                # ``_inward_travel`` (see ``_accumulate_inward_travel``), NOT the
-                # laggy OS read-back that drives ``edge``: allow it only once the
-                # cursor has genuinely entered (armed) AND has come back to
-                # within ``RETURN_RELEASE_MARGIN`` of the edge. This kills both
-                # the at-landing jitter and the fast-motion bounce (cursor far
-                # inside while the read-back still says the edge). Returns
-                # through any OTHER edge fire immediately. The OS-drift path
-                # (``_handle_os_drift`` above) and intra-client warps below are
-                # intentionally NOT gated - drift is a real OS transition and
-                # warps route within this client, not back to the server.
-                entry_gate_open = edge != self._return_locked_edge or (
-                    self._return_armed
-                    and self._inward_travel <= self.RETURN_RELEASE_MARGIN
-                )
+                # Returning through the ENTRY edge needs a deliberate push
+                # against it, because the crossing left the cursor sitting on
+                # that same edge and the leftover motion must not read as an
+                # attempt to leave. Returns through any OTHER edge fire
+                # immediately - the user walked there, which is deliberate
+                # enough. The OS-drift path (``_handle_os_drift`` above) and
+                # intra-client warps below are intentionally NOT gated: drift is
+                # a real OS transition and warps route within this client.
+                entry_gate_open = self._edge_gate.allows(edge)
+                self._log_return_gate(edge, x, y, entry_gate_open)
                 if entry_gate_open and await self._try_return_to_server(edge, x, y):
                     return await asyncio.sleep(0)
 
                 if self._try_intra_client_warp_sync(edge, x, y, current_monitor):
                     return None
 
-                if current_monitor is not None:
+                if current_monitor is not None and not self._pushing_out_at_edge(edge):
                     self._clamp_cursor_to_monitor(current_monitor)
                     self._movement_history.clear()
                 return None
@@ -2008,11 +2026,67 @@ class ClientMouseController(object):
         finally:
             self._checking_edge = False
 
+    def _pushing_out_at_edge(self, edge: Optional[Edge]) -> bool:
+        """True while the user is pushing OUTWARD against the locked entry edge.
+
+        There is nothing to correct in that state and correcting it is actively
+        harmful: the OS is already holding the cursor at the desktop bound, and
+        ``_clamp_cursor_to_monitor`` warping it back inside emits - on libei,
+        where a warp is a real motion rather than a silent placement - an inward
+        move that physically cancels the user's outward push, every tick. Which
+        is exactly the rule ``input/mouse/CLAUDE.md`` states: never contend with
+        the OS for the cursor at a desktop bound, it shows.
+
+        On a Wayland client this is also the difference between a reachable and
+        an unreachable return gate: the position ``_check_edge`` reads there is
+        libei's virtual accumulator, so a clamp keeps undoing the very push
+        push needs in order to reach the margin.
+        """
+        gate = self._edge_gate
+        return edge is not None and edge == gate.entry and gate.push > 0
+
+    def _log_return_gate(self, edge: Edge, x: float, y: float, gate_open: bool) -> None:
+        """Emit the discriminating state of the return-to-server gate.
+
+        The gate decides from four values and used to log none of them, so a
+        return that never fires was indistinguishable from a return whose
+        binding lookup came back empty. Rate-limited, and only while an entry
+        edge is locked, so it can ship enabled at debug level.
+
+        Reading the line, in the order the values fail:
+
+        - ``edge`` never showing the locked edge while the user pushes at it -
+          the problem is edge detection, not the gate, and ``push`` staying 0
+          is a *symptom* of that (it resets on every tick that reports another
+          edge or none).
+        - ``edge`` correct but ``push`` not climbing - the relative branch of
+          ``_move_cursor`` isn't running, or the server is sending no outward
+          component on the perpendicular axis.
+        - ``push`` at the margin with ``open=True`` but ``resolved=None`` - no
+          edge binding matched, typically the binding's ``client_monitor_id``
+          not matching this client's real ``monitor``.
+        """
+        if self._edge_gate.entry is None or not self._return_gate_log.allow():
+            return
+        try:
+            resolved = self._resolve_return_to_server(edge, x, y)
+        except Exception:
+            resolved = None
+        self._logger.debug(
+            "[RETURN_GATE] "
+            f"edge={edge} locked={self._edge_gate.entry} "
+            f"push={self._edge_gate.push}/{self._edge_gate.margin} "
+            f"open={gate_open} "
+            f"resolved={resolved} pos=({int(x)}, {int(y)}) "
+            f"bindings={len(self._edge_bindings)} "
+            f"monitor={self._active_monitor_id}"
+        )
+
     async def _handle_os_drift(self, x: float, y: float, current_monitor) -> bool:
         """Detect/consume unauthorised OS-driven monitor transitions.
 
         ``True`` ⇒ drift was handled (caller must return). The fast-motion
-        case bypasses ``_detect_directed_edge`` so the exit edge has to be
+        case bypasses the direction vote so the exit edge has to be
         re-inferred to honour workspace return-to-server/intra-warp bindings.
         """
         if not (
@@ -2093,7 +2167,7 @@ class ClientMouseController(object):
             self._active_monitor_id = previous.monitor_id
         return True
 
-    async def _try_return_to_server(self, edge: ScreenEdge, x: float, y: float) -> bool:
+    async def _try_return_to_server(self, edge: Edge, x: float, y: float) -> bool:
         """Return True if a cross-screen binding consumed the edge approach."""
         resolved = self._resolve_return_to_server(edge, x, y)
         if resolved is None:
@@ -2103,7 +2177,7 @@ class ClientMouseController(object):
         return True
 
     def _try_intra_client_warp_sync(
-        self, edge: ScreenEdge, x: float, y: float, current_monitor
+        self, edge: Edge, x: float, y: float, current_monitor
     ) -> bool:
         """Execute an intra-client warp if a binding covers the edge."""
         warp = self._resolve_intra_client_warp(edge, x, y, current_monitor)
@@ -2132,9 +2206,22 @@ class ClientMouseController(object):
         # A warp parks the cursor just inside ``dst_edge`` - the same
         # on-the-edge situation as a fresh landing - so re-arm the
         # return lock against it until the cursor travels inward again.
-        self._return_locked_edge = self._STRING_TO_EDGE_CLIENT.get(dst_edge)
-        self._inward_travel = 0
-        self._return_armed = False
+        #
+        # An unmapped ``dst_edge`` must NOT clear the lock: ``None`` disables the
+        # entry gate entirely, so the gate would then be unconditionally open and
+        # the return would ride on a missing mapping rather than on the user's
+        # push. Keep the previous edge locked and say so.
+        mapped_dst_edge = Edge.parse(dst_edge)
+        if mapped_dst_edge is None:
+            self._logger.debug(
+                "intra-client warp destination edge not recognised; "
+                "keeping the current return lock",
+                dst_edge=str(dst_edge),
+                locked_edge=str(self._edge_gate.entry),
+            )
+            self._edge_gate.reset()
+        else:
+            self._edge_gate.enter(mapped_dst_edge)
         return True
 
     async def _position_cursor(self, x: float | int, y: float | int):
@@ -2171,16 +2258,11 @@ class ClientMouseController(object):
 
             # Cached so ``_check_edge`` can detect a push toward an edge
             # when OS clamping has stalled the position history. Stays the
-            # RAW delta: it is a direction hint for ``_detect_edge_via_delta``,
+            # RAW delta: it is a direction hint for ``EdgeDetector.pushed_edge``,
             # not a measure of displacement.
             self._last_move_delta = (dx, dy)
-            # Inject first, then advance the return lockout from what the
-            # backend actually applied to the cursor - under a pointer lock
-            # macOS pins the event, so the raw delta would credit travel the
-            # cursor never made, saturate ``_inward_travel`` and latch
-            # ``_return_armed`` (see ``_accumulate_inward_travel``).
-            applied = self._inject_relative(dx, dy)
-            self._accumulate_inward_travel(*applied)
+            self._inject_relative(dx, dy)
+            self._accumulate_outward_push(dx, dy)
         else:
             try:
                 min_x, min_y, max_x, max_y = self._active_target_bbox
@@ -2268,14 +2350,8 @@ class ClientMouseController(object):
         self._immobile_moves = 0
         self._controller.position = (x, y)
 
-    def _inject_relative(self, dx: int, dy: int) -> tuple[int, int]:
+    def _inject_relative(self, dx: int, dy: int) -> None:
         """Inject a relative pointer motion of ``(dx, dy)``.
-
-        Returns the displacement actually applied to the visible cursor,
-        which is what ``_move_cursor`` feeds to ``_accumulate_inward_travel``
-        - a backend whose motion the OS may withhold (macOS under a game's
-        cursor grab) must report what really happened, or the return-lock
-        offset drifts away from the real cursor position.
 
         The default implementation delegates to pynput's ``Controller.move``.
         On macOS and Windows pynput implements this as an *absolute* warp
@@ -2288,7 +2364,6 @@ class ClientMouseController(object):
         (libei) already moves relatively and uses this default.
         """
         self._controller.move(dx=dx, dy=dy)
-        return (dx, dy)
 
     def _click(self, button: int | None, is_pressed: bool):
         """Forward press/release to the OS, tagging multi-click sequences.

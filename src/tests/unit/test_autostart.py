@@ -21,6 +21,10 @@ The mode helpers are pure and run everywhere. The Linux backend only touches
 (no launchctl / winreg involved) — we point ``XDG_CONFIG_HOME`` at a tmp dir.
 """
 
+import os
+import stat
+import sys
+
 import pytest
 
 from utils.autostart import (
@@ -205,3 +209,62 @@ def test_mac_parse_program_arguments(argv, expected_exec, expected_args):
     exec_path, args = _MacAutostartManager._parse_program_arguments(argv, {})
     assert exec_path == expected_exec
     assert args == expected_args
+
+
+# --- Writes are atomic and keep their permissions ------------------------
+#
+# launchd and the desktop session read these files on their own schedule: a
+# failed write must leave the previous entry whole, never a truncated one.
+
+
+def _crash_before_rename(monkeypatch):
+    def boom(_src, _dst):
+        raise OSError("simulated crash before rename")
+
+    monkeypatch.setattr(os, "replace", boom)
+
+
+def test_linux_failed_enable_keeps_previous_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    mgr = _LinuxAutostartManager()
+    mgr.enable("/opt/Perpetua/Perpetua", args=args_for_mode(MODE_SERVER))
+    before = mgr._desktop_path.read_bytes()
+
+    _crash_before_rename(monkeypatch)
+    with pytest.raises(OSError):
+        mgr.enable("/opt/Other/Perpetua", args=args_for_mode(MODE_CLIENT))
+
+    assert mgr._desktop_path.read_bytes() == before
+    assert os.listdir(mgr._desktop_path.parent) == [mgr._desktop_path.name]
+
+
+def test_mac_failed_enable_keeps_previous_plist(mac_manager, monkeypatch):
+    mac_manager.enable("/Applications/Perpetua.app", args=args_for_mode(MODE_SERVER))
+    before = mac_manager._plist_path.read_bytes()
+
+    _crash_before_rename(monkeypatch)
+    with pytest.raises(OSError):
+        mac_manager.enable("/Applications/Other.app", args=args_for_mode(MODE_CLIENT))
+
+    assert mac_manager._plist_path.read_bytes() == before
+    leftovers = [
+        n for n in os.listdir(mac_manager._plist_path.parent) if n.endswith(".tmp")
+    ]
+    assert leftovers == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_linux_entry_is_world_readable(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    mgr = _LinuxAutostartManager()
+
+    mgr.enable("/opt/Perpetua/Perpetua", args=args_for_mode(MODE_SERVER))
+
+    assert stat.S_IMODE(os.stat(mgr._desktop_path).st_mode) == 0o644
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_mac_plist_is_world_readable(mac_manager):
+    mac_manager.enable("/Applications/Perpetua.app", args=args_for_mode(MODE_SERVER))
+
+    assert stat.S_IMODE(os.stat(mac_manager._plist_path).st_mode) == 0o644

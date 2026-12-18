@@ -18,16 +18,19 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-import re
 from enum import StrEnum
 
 from typing import Optional
 
-from model.connection import ClientConnection
 from model.monitor import MonitorInfo
+from model.placement import Placement
 
-# Compiled once: hostname validation runs on every client (dis)connect.
-_HOSTNAME_LABEL_RE = re.compile(r"(?!-)[A-Z\d-]{1,63}(?<!-)$", re.IGNORECASE)
+# The client name is a label shown to the user, not a DNS name. The cap only
+# guards against a peer sending huge strings; it matches the old hostname limit.
+MAX_NAME_LEN = 255
+# Addresses remembered per client, oldest dropped first. Information only:
+# identity is the device id.
+MAX_KNOWN_IPS = 8
 
 
 class ScreenPosition(StrEnum):
@@ -72,10 +75,9 @@ class ClientObj:
         screen_position: str = ScreenPosition.CENTER,
         screen_resolution: str = "1x1",
         ssl: bool = False,
-        conn_socket: Optional[ClientConnection] = None,
         additional_params: Optional[dict] = None,
         monitors: Optional[list[dict | MonitorInfo]] = None,
-        placements: Optional[list[dict]] = None,
+        placements: Optional[list[dict | Placement]] = None,
     ):
         # Accept raw dicts so legacy config files and the network
         # ingress path round-trip without forcing call sites to convert.
@@ -96,16 +98,27 @@ class ClientObj:
                         continue
             return out
 
+        def _coerce_placements(
+            raw: Optional[list[dict | Placement]],
+        ) -> list[Placement]:
+            out: list[Placement] = []
+            for p in raw or ():
+                try:
+                    out.append(Placement.coerce(p))
+                except ValueError:
+                    continue
+            return out
+
         self.uid = uid
 
-        if hostname is not None and not self._check_hostname(hostname):
-            raise ValueError(f"Invalid hostname: {hostname}")
-        self.host_name = hostname
+        self.host_name = self.clean_name(hostname)
 
         # Normalize ip_addresses: accept a single str (backward compat) or a list
         if isinstance(ip_addresses, str):
             ip_addresses = [ip_addresses]
-        self.ip_addresses: list[str] = list(ip_addresses) if ip_addresses else []
+        self.ip_addresses: list[str] = (
+            list(ip_addresses)[-MAX_KNOWN_IPS:] if ip_addresses else []
+        )
 
         # Validate all IPs (only when hostname is not set as fallback)
         if not self.host_name:
@@ -129,15 +142,15 @@ class ClientObj:
         # Empty = legacy client that didn't advertise its layout;
         # fallback is ``screen_resolution``.
         self.monitors: list[MonitorInfo] = _coerce_monitors(monitors)
-        # Per-monitor placements in the SERVER's virtual workspace, each
-        # dict of shape
-        # ``{client_monitor_id, workspace_x, workspace_y, width, height}``.
+        # Per-monitor placements in the SERVER's virtual workspace.
         # Runtime adjacency is derived on demand via
         # :meth:`get_edge_bindings` so the source of truth stays simple.
-        self.placements: list[dict] = list(placements) if placements else []
+        self.placements: list[Placement] = _coerce_placements(placements)
         self.ssl = ssl
-        self.conn_socket = conn_socket
         self.is_connected = is_connected
+        # Set from the handshake on every connection, never persisted: False
+        # means the client can't read its cursor and the server tracks it.
+        self.cursor_feedback: bool = True
         self.additional_params = (
             additional_params if additional_params is not None else {}
         )
@@ -159,10 +172,12 @@ class ClientObj:
         return ip in self.ip_addresses
 
     def add_ip(self, ip: str) -> None:
+        """Remember an address; past MAX_KNOWN_IPS the oldest one is dropped."""
         if ip not in self.ip_addresses:
             if not self._check_ip(ip):
                 raise ValueError(f"Invalid IP address: {ip}")
             self.ip_addresses.append(ip)
+            del self.ip_addresses[:-MAX_KNOWN_IPS]
 
     def set_connection_status(self, status: bool) -> None:
         self.is_connected = status
@@ -178,12 +193,6 @@ class ClientObj:
         from datetime import datetime
 
         self.last_connection_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    def get_connection(self) -> Optional["ClientConnection"]:
-        return self.conn_socket
-
-    def set_connection(self, connection: Optional["ClientConnection"]) -> None:
-        self.conn_socket = connection
 
     def get_screen_position(self) -> str:
         return self.screen_position
@@ -204,24 +213,34 @@ class ClientObj:
             return False
 
     @staticmethod
-    def _check_hostname(hostname: str) -> bool:
-        if len(hostname) > 255:
-            return False
-        if hostname[-1] == ".":
-            hostname = hostname[:-1]
-        return all(_HOSTNAME_LABEL_RE.match(x) for x in hostname.split("."))
+    def clean_name(name: Optional[str]) -> Optional[str]:
+        """Normalize a client name: printable text, at most MAX_NAME_LEN chars.
+
+        The name is only a label, so it is fixed instead of rejected.
+        """
+        if not name:
+            return None
+        cleaned = "".join(ch for ch in name if ch.isprintable()).strip()
+        return cleaned[:MAX_NAME_LEN].rstrip() or None
 
     def get_net_id(self) -> Optional[str]:
-        """Stable id: hostname if known, otherwise active IP."""
+        """Readable name for logs: the client name, else the active IP. Not an identity."""
         return self.host_name if self.host_name is not None else self.ip_address
 
-    def get_effective_placements(self, server_monitors) -> list[dict]:
+    @property
+    def monitor_ids(self) -> Optional[frozenset[int]]:
+        """Ids of the monitors the client reported, or None if it never reported them."""
+        if not self.monitors:
+            return None
+        return frozenset(m.monitor_id for m in self.monitors)
+
+    def get_effective_placements(self, server_monitors) -> list[Placement]:
         """Placements driving cross-screen routing; legacy fallback when empty."""
         if self.placements:
             return list(self.placements)
         return self._synthesize_legacy_placement(server_monitors)
 
-    def _synthesize_legacy_placement(self, server_monitors) -> list[dict]:
+    def _synthesize_legacy_placement(self, server_monitors) -> list[Placement]:
         """Single placement synthesised from ``screen_position`` for legacy clients."""
         if not server_monitors:
             return []
@@ -255,21 +274,19 @@ class ClientObj:
             wx, wy = primary.min_x, primary.max_y
         else:
             return []
-        return [
-            {
-                "client_monitor_id": cm_id,
-                "workspace_x": wx,
-                "workspace_y": wy,
-                "width": cw,
-                "height": ch,
-            }
-        ]
+        return [Placement(cm_id, wx, wy, cw, ch)]
 
-    def get_edge_bindings(self, server_monitors) -> list:
-        """Per-placement EdgeBinding list driving cross-screen routing."""
+    def get_edge_bindings(
+        self, server_monitors, placements: Optional[list[Placement]] = None
+    ) -> list:
+        """Per-placement EdgeBinding list driving cross-screen routing.
+
+        ``placements`` is the layout in force; None falls back to the intent.
+        """
         # Local import to keep ``utils.screen`` out of the model layer's
         # import graph.
-        placements = self.get_effective_placements(server_monitors)
+        if placements is None:
+            placements = self.get_effective_placements(server_monitors)
         if not placements:
             return []
         from utils.screen import compute_edge_bindings
@@ -279,13 +296,16 @@ class ClientObj:
             out.extend(compute_edge_bindings(p, server_monitors))
         return out
 
-    def get_intra_client_bindings(self, server_monitors) -> list[dict]:
+    def get_intra_client_bindings(
+        self, server_monitors, placements: Optional[list[Placement]] = None
+    ) -> list[dict]:
         """Intra-client warp bindings between abutting placements.
 
         The client uses these to override OS-level monitor adjacency;
         transitions without a binding get clamped to the source edge.
         """
-        placements = self.get_effective_placements(server_monitors)
+        if placements is None:
+            placements = self.get_effective_placements(server_monitors)
         if not placements or len(placements) < 2:
             return []
         from utils.screen import compute_intra_client_bindings
@@ -338,7 +358,7 @@ class ClientObj:
             # MonitorInfo is a frozen dataclass; JSON/msgpack can't
             # serialise it directly. ``__init__`` re-parses on load.
             "monitors": [m.to_dict() for m in self.monitors],
-            "placements": list(self.placements),
+            "placements": [p.to_dict() for p in self.placements],
         }
 
     def __repr__(self):
@@ -361,69 +381,26 @@ class ClientsManager:
         self._is_client_main = client_mode
 
     def update_client(self, client: "ClientObj") -> "ClientsManager":
-        """Update existing client info.
-
-        Strong identity wins: when both records carry a UID, match only by UID
-        (mirroring ``get_client``'s ``continue`` gate). Fall back to hostname
-        then IP only when a UID is absent on at least one side - to upgrade a
-        still-anonymous record. This never merges two records with conflicting
-        UIDs, which would clobber a distinct client that merely shares an IP or
-        hostname (e.g. two machines behind the same NAT).
-        """
+        """Replace the record with the same uid."""
         for idx, existing_client in enumerate(self.clients):
-            if client.uid and existing_client.uid:
-                if existing_client.uid == client.uid:
-                    self.clients[idx] = client
-                    return self
-                continue
-            if (
-                client.host_name
-                and existing_client.host_name
-                and existing_client.host_name == client.host_name
-            ):
-                self.clients[idx] = client
-                return self
-            if any(ip in existing_client.ip_addresses for ip in client.ip_addresses):
+            if existing_client.uid == client.uid:
                 self.clients[idx] = client
                 return self
         raise ValueError("Client not found to update.")
 
     def add_client(self, client: "ClientObj") -> "ClientsManager":
-        """Register a client, enforcing identity uniqueness only.
+        """Register a client. The uid is its identity and must be unique.
 
         Spatial placement overlaps are checked separately in
-        :meth:`Server.set_client_layout`. Two unplaced clients sharing
-        a legacy ``screen_position`` are allowed: routing goes through
-        the placement-derived EdgeBinding cache.
+        :meth:`Server.set_client_layout`.
         """
-        for existing_client in self.clients:
-            if client.uid and existing_client.uid and existing_client.uid == client.uid:
-                raise ValueError(f"Client with uid '{client.uid}' already exists.")
-            if (
-                client.host_name
-                and existing_client.host_name
-                and existing_client.host_name == client.host_name
-                and any(
-                    ip in existing_client.ip_addresses for ip in client.ip_addresses
-                )
-            ):
-                raise ValueError(
-                    f"Client '{client.host_name}' with overlapping IPs already exists."
-                )
+        if client.uid and any(c.uid == client.uid for c in self.clients):
+            raise ValueError(f"Client with uid '{client.uid}' already exists.")
         self.clients.append(client)
         return self
 
-    def remove_client(
-        self, client: Optional["ClientObj"], position: Optional[str] = None
-    ) -> "ClientsManager":
-        if client:
-            self.clients = [c for c in self.clients if c != client]
-        elif position:
-            self.clients = [c for c in self.clients if c.screen_position != position]
-        else:
-            raise ValueError(
-                "Either client or position must be provided to remove a client."
-            )
+    def remove_client(self, client: "ClientObj") -> "ClientsManager":
+        self.clients = [c for c in self.clients if c is not client]
         return self
 
     def clear(self):
@@ -432,33 +409,10 @@ class ClientsManager:
     def get_clients(self) -> list["ClientObj"]:
         return self.clients
 
-    def get_client(
-        self,
-        ip_address: Optional[str] = None,
-        hostname: Optional[str] = None,
-        screen_position: Optional[str] = None,
-        uid: Optional[str] = None,
-    ) -> Optional["ClientObj"]:
-        """Look up a client by UID (preferred), hostname, IP, or screen_position.
-
-        In client mode returns the sole client regardless of filter.
-        """
+    def get_client(self, uid: Optional[str] = None) -> Optional["ClientObj"]:
+        """Look up a client by uid. In client mode returns the sole client."""
         if self._is_client_main:
             return self.clients[0] if self.clients else None
-
-        for client in self.clients:
-            if uid:
-                if client.uid == uid:
-                    return client
-                continue
-            if hostname:
-                if client.host_name and client.host_name == hostname:
-                    return client
-
-            if ip_address:
-                if client.has_ip(ip_address):
-                    return client
-            elif screen_position:
-                if client.screen_position == screen_position:
-                    return client
-        return None
+        if not uid:
+            return None
+        return next((c for c in self.clients if c.uid == uid), None)

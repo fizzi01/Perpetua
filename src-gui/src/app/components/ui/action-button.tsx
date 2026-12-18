@@ -19,25 +19,30 @@
 
 import {motion} from 'framer-motion';
 
+import type {AlertLevel} from '../../api/Interface';
+import {AlertDot} from './alert-dot';
+
 interface ActionButtonProps {
     clicked: boolean;
     onClick: () => void;
     children: React.ReactNode;
+    alert?: {level: AlertLevel; title: string};
 }
 
-export function ActionButton({clicked, onClick, children}: ActionButtonProps) {
+export function ActionButton({clicked, onClick, children, alert}: ActionButtonProps) {
     return (
         <motion.button
             whileHover={{scale: 1.02}}
             whileTap={{scale: 0.98}}
             onClick={onClick}
-            className="cursor-pointer p-3 rounded-lg transition-all duration-300 flex flex-col items-center gap-1"
+            className="relative cursor-pointer p-3 rounded-lg transition-all duration-300 flex flex-col items-center gap-1"
             style={{
                 backgroundColor: clicked ? 'var(--app-secondary)' : 'var(--app-primary)',
                 color: clicked ? 'var(--app-secondary-light)' : 'white'
             }}
         >
             {children}
+            {alert && <AlertDot level={alert.level} title={alert.title} className="absolute -top-1 -right-1"/>}
         </motion.button>
     );
 }

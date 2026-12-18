@@ -31,6 +31,13 @@ from typing import Optional, Tuple
 
 from utils.fs import atomic_write_text
 
+# Default daemon endpoint. The GUI holds the same values: keep them in step
+# with src-gui/src-tauri/ipc/src/connection.rs (DEFAULT_DAEMON_PORT) and
+# src-gui/src-tauri/ipc/src/paths.rs (DAEMON_SOCKET).
+DAEMON_TCP_HOST = "127.0.0.1"
+DEFAULT_DAEMON_PORT = 55652
+DAEMON_SOCKET_NAME = "perpetua_daemon.sock"
+
 ENDPOINT_DIR_NAME = "runtime"
 ENDPOINT_FILE_NAME = "daemon.endpoint"
 ENDPOINT_TXT_NAME = "daemon.endpoint.txt"
